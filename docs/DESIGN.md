@@ -159,6 +159,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 8.1 ✅ | Automatic git following (no import step), 2× faster import, tracked-but-ignored files |
 | 8.2 ✅ | Token-cheap code reading for agents (`hx grep`, `hx code`, outline filters), GDScript, `hx diff <path>`, rtk filter |
 | 8.3 ✅ | Agents do whole steps in one call: `hx explore`, `hx precedent`, batch `hx edit`; catalog reference churn hidden |
+| 8.4 ✅ | Project memory: facts anchored to symbols (`hx remember`), task trails, recalled by `hx explore` and checked against the code |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -169,7 +170,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 4 | Studio shell | **Tauri desktop app** |
 | 5 | Online | **Self-hosted hub**; real time = **presence + live read-only view** (no shared-buffer co-editing) |
 
-## 8. Implemented (phases 0–8.3)
+## 8. Implemented (phases 0–8.4)
 
 | Crate | Contents |
 |---|---|
@@ -267,6 +268,15 @@ Verified on a large real repository (800+ commits): a fresh `git clone` with onl
 **Phase 8.3c** (fewer calls): traces of the 8.3b runs showed two leftovers. `hx explore` output (~50 KB) was over what Claude Code's tool shows inline, so it was saved to a file and read back in an extra call; and two of three agents made their edits with the built-in editor, one call (plus a Read) per edit. Now `hx explore` stays under ~28 KB (budget 7000 tokens; the precedent is chosen first and the code fills what is left), `hx --help` says why one `hx edit` beats the editor tool, `@@ change FILE::(top level)` (or `FILE::`) means the whole file, and `@@ create` gives a new file the line endings of the files beside it.
 
 **Phase 8.3d** (answer the follow-ups): after `hx explore`, every run made the same lookups: every place the task's rare word occurs, the storage module the precedent created (to copy its shape), and the test that changed with it. `hx explore` now adds WHERE "<rarest word>" IS USED (code lines, comments and debug helpers left out, grouped by definition, 40 lines max, outside tooling/docs folders), and the precedent gets half the budget and shows an outline (top-level signatures) of up to two source files the change created that are part of the recipe, as templates.
+
+**Phase 8.4** (project memory, `hx-engine::memory`): every request of an agent starts with ~64 k tokens of its own setup, so after 8.3 the remaining lever is what each new agent has to rediscover. Memory keeps it, in `.hacx/memory/` (local, not versioned):
+
+| Area | Contents |
+|---|---|
+| Facts | `hx remember "text" --about FILE::NAME --about FILE`: what the code doesn't say (where things live, conventions, pitfalls). Each symbol anchor stores a fingerprint of the symbol's source (FNV-1a over its lines, line-end whitespace ignored); on recall a fact is ✓ when its code is unchanged, "! X changed since; check" when it changed, and an anchor whose symbol is gone is dropped (a fact with no anchor left is no longer shown). `hx memory` lists them, `--forget ID` removes one |
+| Trails | Recorded without asking: `hx explore` opens a session (its words), `hx code` adds what was read, `hx commit` closes it into a trail with the symbols the change touched. A later exploration sharing at least two words is told which change did similar work, what it changed and what it read |
+| Recall | `hx explore` opens with MEMORY: facts anchored to its best definitions (+3 per symbol, +1 per file) or sharing its words, ✓/! marked, and up to three matching trails |
+| Guide | `hx --help` step 5: in the same call as the commit, `hx remember` what the next agent should know |
 
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.

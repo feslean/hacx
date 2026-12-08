@@ -8,6 +8,7 @@ pub mod nav;
 pub mod explore;
 pub mod precedent;
 pub mod edit;
+pub mod memory;
 pub mod coord;
 pub mod graph;
 pub mod heat;

@@ -243,6 +243,12 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         return Ok(out);
     }
 
+    // 0. Memory: what earlier agents learned about this code or these words.
+    let relevant: Vec<(String, String)> =
+        defs.iter().take(24).map(|d| (files[d.file].path.clone(), files[d.file].syms[d.sym].path.clone())).collect();
+    out.push_str(&crate::memory::recall(repo, &terms, &relevant));
+    crate::memory::note_explore(repo, &terms);
+
     // 1. Map, best files first, capped to a fifth of the budget.
     let mut by_file: BTreeMap<usize, (f64, Vec<&Def>)> = BTreeMap::new();
     for d in &defs {
@@ -561,7 +567,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
 /// Most useful sections first, for agents that read only the top of the
 /// output: rules, the recipe, code, tests, docs, then the map.
 fn reorder(out: &str) -> String {
-    const ORDER: &[&str] = &["\nRULES", "\nWHERE", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
+    const ORDER: &[&str] = &["\nMEMORY", "\nRULES", "\nWHERE", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
     let mut starts: Vec<(usize, usize)> = ORDER.iter().enumerate().filter_map(|(k, h)| out.find(h).map(|i| (i, k))).collect();
     starts.sort_unstable();
     let Some(&(first, _)) = starts.first() else { return out.to_string() };

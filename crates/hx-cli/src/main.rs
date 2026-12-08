@@ -21,7 +21,7 @@ use serde_json::json;
 use hx_engine::Side;
 
 const AGENT_WORKFLOW: &str = "\
-AGENTS: do a coding task in 4 calls. Each tool call re-reads your whole context, so
+AGENTS: do a coding task in 4-5 calls. Each tool call re-reads your whole context, so
 fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
   1. hx explore <6-10 words from the task>
        ONE answer: the best-matching code with source and callers, the tests that cover
@@ -37,6 +37,11 @@ fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
        in the error and resend the same script.
   4. the project's own steps from RULES (e.g. a string extractor), then
        hx diff --stat && hx commit -m \"msg\"
+  5. In the same call as the commit, leave the next agent what you learned that the
+     code doesn't say (where things live, conventions, pitfalls), anchored to code:
+       hx remember \"Draft notes live in notes.json under 'x'; forget clears them\" \\
+         --about FILE::NAME --about FILE::NAME
+     hx explore shows it to the next agent (MEMORY), marked when that code changes.
 ";
 
 const AGENT_GUIDE: &str = "\
@@ -242,6 +247,21 @@ enum Cmd {
         /// Read the script from this file instead of stdin.
         #[arg(short = 'f', long)]
         file: Option<PathBuf>,
+    },
+    /// Record something the next agent should know, anchored to code:
+    /// hx remember "notes are saved by the caller" --about FILE::NAME
+    Remember {
+        /// The fact, in a sentence or two.
+        text: String,
+        /// FILE::NAME or FILE it is about (repeatable). The fact is shown
+        /// as changed when that code changes, and dropped when it is gone.
+        #[arg(long, short = 'a', value_name = "FILE::NAME")]
+        about: Vec<String>,
+    },
+    /// List the project memory, or forget a fact.
+    Memory {
+        #[arg(long, value_name = "ID")]
+        forget: Option<String>,
     },
     /// Print one definition's source: FILE::NAME, FILE:LINE or NAME.
     Code {
@@ -843,7 +863,27 @@ fn run(cli: Cli) -> Result<()> {
                 let sep = if hx_engine::trailer(&message, "Picked-From").is_some() { "\n" } else { "\n\n" };
                 message = format!("{}{sep}Verified-On: {}", message.trim_end(), verified_on.join(", "));
             }
+            let summary = message.lines().next().unwrap_or("").to_string();
             let out = hx_engine::commit(&mut repo, message, intent, author, amend)?;
+            if !amend
+                && let Ok(c) = hx_core::change::Change::load(&repo, out.id)
+                && let Ok(files) = hx_engine::change_report(&repo, &c)
+            {
+                let changed: Vec<String> = files
+                    .iter()
+                    .flat_map(|f| {
+                        let syms: Vec<String> = f
+                            .symbols
+                            .iter()
+                            .flatten()
+                            .filter(|s| s.status != hx_symbols::SymbolStatus::Removed)
+                            .map(|s| format!("{}::{}", f.path, s.path))
+                            .collect();
+                        if syms.is_empty() && !hx_engine::is_catalog(&f.path) { vec![f.path.clone()] } else { syms }
+                    })
+                    .collect();
+                let _ = hx_engine::memory::on_commit(&repo, &out.id.short(), &summary, changed);
+            }
             emit(json, serde_json::to_value(&out)?, || {
                 let mut s = format!(
                     "{} {} ({}) {} file(s){}",
@@ -940,9 +980,38 @@ fn run(cli: Cli) -> Result<()> {
             emit(json, serde_json::to_value(&out)?, || hx_engine::edit::text(&out));
         }
 
+        Cmd::Remember { text, about } => {
+            let repo = open()?;
+            let about = about
+                .iter()
+                .map(|a| match a.split_once("::") {
+                    Some((f, s)) => Ok(format!("{}::{s}", hx_engine::repo_rel(&repo, f)?)),
+                    None => hx_engine::repo_rel(&repo, a),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let by = std::env::var("HX_AGENT").unwrap_or_default();
+            let f = hx_engine::memory::remember(&repo, &text, &about, &by)?;
+            emit(json, serde_json::to_value(&f)?, || format!("remembered {} ({} anchor(s))", f.id, f.anchors.len()));
+        }
+
+        Cmd::Memory { forget } => {
+            let repo = open()?;
+            match forget {
+                Some(id) => {
+                    let n = hx_engine::memory::forget(&repo, &id)?;
+                    emit(json, json!({ "forgot": n }), || format!("forgot {n} fact(s)"));
+                }
+                None => {
+                    let t = hx_engine::memory::list_text(&repo);
+                    emit(json, json!({ "facts": hx_engine::memory::facts(&repo), "trails": hx_engine::memory::trails(&repo) }), || t.clone());
+                }
+            }
+        }
+
         Cmd::Code { targets, max_lines } => {
             let repo = open()?;
             let mut all = Vec::new();
+            hx_engine::memory::note_read(&repo, &targets);
             for t in &targets {
                 let t = hx_engine::nav::Target::parse(t, |p| hx_engine::repo_rel(&repo, p))?;
                 all.extend(hx_engine::nav::code(&repo, &t, max_lines)?);
