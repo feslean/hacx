@@ -138,6 +138,19 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
     }
   }
   const lastLive = useRef(-1);
+  // The file an agent touched last (inside `within` when given): where "go to what they're editing" lands.
+  const inside = (within: string, path: string) => {
+    const w = within.split("::")[0].replace(/\/+$/, "");
+    return !w || path === w || path.startsWith(w + "/");
+  };
+  const lastFileOf = (agent: string, within: string | ((path: string) => boolean) = "") => {
+    let best: [string, number] | null = null;
+    const ok = typeof within === "string" ? (p: string) => inside(within, p) : within;
+    for (const [p, e] of local) if (e.agent === agent && ok(p) && (!best || e.at > best[1])) best = [p, e.at];
+    return best?.[0] ?? null;
+  };
+  const lastFileRef = useRef(lastFileOf);
+  lastFileRef.current = lastFileOf;
   const feed = [...local]
     .filter(([, e]) => Date.now() - e.at < FEED_MS)
     .sort((a, b) => b[1].at - a[1].at)
@@ -542,6 +555,16 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           const name = document.createElement("em");
           name.textContent = a;
           chip.appendChild(name);
+          const file = lastFileRef.current(a, (p) => bodyFor(p) === id);
+          if (file) {
+            chip.title = `open ${file}`;
+            chip.classList.add("go");
+            chip.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+            chip.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              handlers.current.onOpen(file);
+            });
+          }
           row.appendChild(chip);
         }
         el.appendChild(row);
@@ -930,6 +953,14 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
               <span>
                 working on <code>{w.target}</code>
                 {w.note && ` · ${w.note}`}
+                {(() => {
+                  const f = lastFileOf(w.agent, w.target) ?? (/\.[a-z0-9]+$/i.test(w.target.split("::")[0]) ? w.target.split("::")[0] : null);
+                  return f ? (
+                    <a className="sys-go" title={`open ${f}`} onClick={() => onOpen(f)}>
+                      → {f}
+                    </a>
+                  ) : null;
+                })()}
               </span>
               <time>{Math.max(0, nowS - w.seen)}s</time>
             </div>
@@ -940,7 +971,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
                 {logoData(e.agent) ? <img src={logoData(e.agent)!} alt="" /> : <i style={{ background: agentColor(e.agent) }}>{e.agent[0]?.toUpperCase()}</i>}
                 {e.agent}
               </span>
-              <a onClick={() => onOpen(path)}>{path}</a>
+              <a title={`open ${path}`} onClick={() => onOpen(path)}>{path}</a>
               {e.symbols.length > 0 && <em>{e.symbols.slice(0, 3).map((s) => s.split("::").pop()).join(", ")}{e.symbols.length > 3 ? ` +${e.symbols.length - 3}` : ""}</em>}
               <time>{Math.max(0, Math.round((Date.now() - e.at) / 1000))}s</time>
             </div>

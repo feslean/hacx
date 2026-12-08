@@ -597,3 +597,8 @@ html:not(.tauri) { background: #000; }
 .sys-label .sys-live span.idle em { color: #ddd; }
 .sys-feed > div.work { color: var(--text); }
 .sys-feed > div.work code { font-family: var(--mono); color: var(--c-live, #fb923c); }
+.sys-label .sys-live span.go { pointer-events: auto; cursor: pointer; }
+.sys-label .sys-live span.go:hover { filter: brightness(1.3); outline: 1px solid var(--c-live, #fb923c); }
+.sys-feed a { color: var(--c-live, #fb923c); text-decoration: none; }
+.sys-feed a:hover { text-decoration: underline; }
+.sys-feed a.sys-go { display: block; font-size: 11px; }
