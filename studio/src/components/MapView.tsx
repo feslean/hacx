@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type FileReport, type Graph } from "../api";
 import { heatColor, useLens } from "../lens";
-import { buildLevel, parseScope, ROOT, scopeFor, type MapNode } from "../mapModel";
+import { beyondByFolder, buildLevel, dirId, expandTowards, parseScope, ROOT, scopeFor, type MapNode } from "../mapModel";
 
 interface Props {
   graph: Graph;
@@ -26,7 +26,33 @@ function nodeColor(n: MapNode): string {
 
 function nodeLabel(n: MapNode): string {
   if (n.kind === "file") return n.label;
-  return `${n.label}${n.kind === "dir" ? "/" : ""}\n${n.files} file${n.files === 1 ? "" : "s"}`;
+  return `${n.label}\n${n.files} file${n.files === 1 ? "" : "s"}`;
+}
+
+/** The folder a scope or node id stands for. */
+const dirOfId = (id: string) => (id.startsWith("dir:") || id.startsWith("grp:") ? parseScope(id).dir : dirOf(id));
+
+/** Close `id` and everything opened inside it. */
+function closeIn(open: ReadonlySet<string>, id: string): Set<string> {
+  const next = new Set(open);
+  next.delete(id);
+  if (id.startsWith("dir:")) {
+    const d = parseScope(id).dir;
+    for (const x of open) {
+      const xd = parseScope(x).dir;
+      if (xd === d || xd.startsWith(`${d}/`)) next.delete(x);
+    }
+  }
+  return next;
+}
+
+/** The deepest folder holding both. */
+function commonDir(a: string, b: string): string {
+  const x = a ? a.split("/") : [];
+  const y = b ? b.split("/") : [];
+  const out: string[] = [];
+  for (let i = 0; i < Math.min(x.length, y.length) && x[i] === y[i]; i++) out.push(x[i]);
+  return out.join("/");
 }
 
 /**
@@ -38,20 +64,28 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
   const cy = useRef<Core | null>(null);
   const { heat } = useLens();
   const [scope, setScope] = useState<string>(ROOT);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [picked, setPicked] = useState<string | null>(null);
-  const handlers = useRef({ onSelect, onOpen, setScope, setPicked });
-  handlers.current = { onSelect, onOpen, setScope, setPicked };
+  const go = (s: string, o: ReadonlySet<string> = new Set()) => {
+    setScope(s);
+    setOpen(o);
+  };
+  const toggle = (id: string) => setOpen((o) => (o.has(id) ? closeIn(o, id) : new Set(o).add(id)));
+  const handlers = useRef({ onSelect, onOpen, toggle, setPicked });
+  handlers.current = { onSelect, onOpen, toggle, setPicked };
 
   // Structure only changes when files/edges change, not on every status tick.
   const shape = useMemo(() => `${graph.files.length}:${graph.edges.length}:${graph.files.map((f) => f.path).join("|")}`, [graph]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const level = useMemo(() => buildLevel(graph, scope), [shape, scope]);
+  const level = useMemo(() => buildLevel(graph, scope, open), [shape, scope, open]);
 
-  // A file chosen elsewhere (file list, code view) brings its folder into view.
+  // A file chosen elsewhere (file list, code view) brings its folder into view:
+  // opened in place when it is under this scope, else as the scope.
   useEffect(() => {
     if (!selected) return;
     if (level.nodes.some((n) => n.paths.includes(selected) && n.kind === "file")) return;
-    setScope(scopeFor(graph, selected));
+    if (level.nodes.some((n) => n.paths.includes(selected)) && open.size > 0) setOpen(expandTowards(graph, scope, open, selected));
+    else go(scopeFor(graph, selected));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected]);
 
@@ -64,7 +98,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
       els.push({
         data: { id: n.id, label: nodeLabel(n), color: nodeColor(n), w, h: n.kind === "file" ? w : 40 + 26 * scale },
         position: { x: n.x, y: n.y },
-        classes: n.kind,
+        classes: `${n.kind}${n.parent ? " inner" : ""}`,
       });
     }
     const maxC = Math.max(1, ...level.edges.map((e) => e.count));
@@ -76,7 +110,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
       const flat = Math.abs(a.y - b.y) < 1;
       els.push({
         data: { id: e.id, source: e.from, target: e.to, w: 1 + 5 * Math.sqrt(e.count / maxC), count: e.count, bend: flat ? -(28 + 0.18 * Math.abs(a.x - b.x)) : 0 },
-        classes: `${e.imports >= e.calls ? "import" : "call"}${e.guess ? " guess" : ""}${flat ? " flat" : ""}`,
+        classes: `${e.imports >= e.calls ? "import" : "call"}${e.guess ? " guess" : ""}${flat ? " flat" : ""}${e.major ? "" : " minor"}`,
       });
     }
     return els;
@@ -119,6 +153,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         { selector: "node.hot", style: { "background-color": "data(heat)", "background-opacity": 0.8, "border-color": "data(heat)" } },
         { selector: "node.cold", style: { "background-color": "#14141a", "background-opacity": 1, "border-color": "#2a2a33" } },
         { selector: "node.live", style: { "background-color": "#fb923c", "border-color": "#fb923c", "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 } },
+        { selector: "node.inner", style: { "border-opacity": 0.75 } },
         { selector: "node.focus", style: { "border-width": 4, "border-color": "#ffffff" } },
         {
           selector: "edge",
@@ -134,6 +169,8 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         { selector: "edge.call", style: { "line-color": "#f472b6", "target-arrow-color": "#f472b6" } },
         { selector: "edge.guess", style: { "line-style": "dashed" } },
         { selector: "edge.flat", style: { "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
+        { selector: "edge.minor", style: { display: "none" } },
+        { selector: "edge.minor.hl", style: { display: "element" } },
         { selector: ".faded", style: { opacity: 0.1 } },
         { selector: "edge.hl", style: { opacity: 0.95, "z-index": 10, label: "data(count)", "font-size": 9, color: "#c8c8d0", "text-background-color": "#0a0a0c", "text-background-opacity": 0.8, "text-background-padding": "2px" } },
       ],
@@ -148,8 +185,9 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
       const id: string = e.target.id();
       if (e.target.hasClass("file")) handlers.current.onOpen(id);
       else {
+        // Folders and groups open in place, next to everything else.
         handlers.current.setPicked(null);
-        handlers.current.setScope(id);
+        handlers.current.toggle(id);
       }
     });
     c.on("tap", (e) => {
@@ -197,6 +235,26 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
   const info = focus ? level.nodes.find((n) => n.id === focus) : null;
   const out = info ? level.edges.filter((e) => e.from === info.id).length : 0;
   const inn = info ? level.edges.filter((e) => e.to === info.id).length : 0;
+  const beyond = info ? beyondByFolder(info) : [];
+
+  // Show a node and the file it talks to beyond the view on one map: the
+  // scope widens to the folder holding both, and both ends are opened.
+  const reach = (n: MapNode, partner: string) => {
+    const s0 = commonDir(parseScope(scope).dir, dirOf(partner));
+    const s = s0 === "" ? ROOT : dirId(s0);
+    let o: ReadonlySet<string> = new Set();
+    // Open the node's ancestors until it shows as itself again.
+    const probe = n.paths[0];
+    for (let i = 0; i < 12; i++) {
+      const at = buildLevel(graph, s, o).nodes.find((x) => x.paths.includes(probe));
+      if (!at || at.id === n.id || at.kind === "file") break;
+      o = new Set(o).add(at.id);
+    }
+    o = expandTowards(graph, s, o, partner);
+    go(s, o);
+    setPicked(n.id);
+  };
+  const shown = (id: string) => (id.startsWith("grp:") ? `${parseScope(id).dir}/${parseScope(id).prefix === "~" ? "other" : `${parseScope(id).prefix}_*`}` : id.slice(4) || "/");
 
   return (
     <>
@@ -205,14 +263,19 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         {level.crumbs.map((c, i) => (
           <span key={c.id}>
             {i > 0 && <i>›</i>}
-            <button className={c.id === scope ? "here" : ""} onClick={() => { setPicked(null); setScope(c.id); }}>
+            <button className={c.id === scope ? "here" : ""} onClick={() => { setPicked(null); go(c.id); }}>
               {c.label}
             </button>
           </span>
         ))}
+        {level.open.map((id) => (
+          <button key={id} className="chip" title="close" onClick={() => { setPicked(null); setOpen((o) => closeIn(o, id)); }}>
+            {shown(id).slice(dirOfId(scope).length ? dirOfId(scope).length + 1 : 0)} ×
+          </button>
+        ))}
         <em>
           {level.nodes.length} item{level.nodes.length === 1 ? "" : "s"}
-          {level.totalEdges > level.edges.length ? ` · ${level.edges.length} strongest of ${level.totalEdges} links` : ` · ${level.totalEdges} links`}
+          {level.edges.some((e) => !e.major) ? ` · strongest ${level.edges.filter((e) => e.major).length} of ${level.totalEdges} links` : ` · ${level.totalEdges} links`}
         </em>
       </nav>
       {info && (
@@ -226,11 +289,29 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
             uses {out} · used by {inn} here
             {(info.outside.out > 0 || info.outside.into > 0) && ` · ${info.outside.out} out / ${info.outside.into} in beyond this folder`}
           </span>
-          {info.kind !== "file" ? (
-            <button onClick={() => { setPicked(null); setScope(info.id); }}>open {info.kind === "dir" ? "folder" : "group"}</button>
-          ) : (
-            <button onClick={() => onOpen(info.id)}>open code</button>
+          {beyond.length > 0 && (
+            <div className="beyond">
+              <span>linked beyond this view (click to show both):</span>
+              {beyond.map((b) => (
+                <button key={b.folder} title={b.top} onClick={() => reach(info, b.top)}>
+                  {b.folder || "/"}/ <em>{b.count}</em>
+                </button>
+              ))}
+            </div>
           )}
+          <div className="acts">
+            {info.kind !== "file" ? (
+              <>
+                <button onClick={() => { setPicked(null); toggle(info.id); }}>expand here</button>
+                <button onClick={() => { setPicked(null); go(info.id); }}>open alone</button>
+              </>
+            ) : (
+              <button onClick={() => onOpen(info.id)}>open code</button>
+            )}
+            {info.parent && (
+              <button onClick={() => { setPicked(null); setOpen((o) => closeIn(o, info.parent!)); }}>collapse</button>
+            )}
+          </div>
         </div>
       )}
       <div className="legend">
@@ -245,7 +326,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
           </span>
         )}
       </div>
-      <div className="map-hint">top: code that uses what is below · click: links · double-click: open · scroll: zoom</div>
+      <div className="map-hint">top: code that uses what is below · click: links · double-click: expand in place · scroll: zoom</div>
     </>
   );
 }

@@ -25,8 +25,12 @@ export interface MapNode {
   symbols: number;
   /** Every file path under it. */
   paths: string[];
+  /** The opened folder or group it was shown from, if any. */
+  parent: string | null;
   /** Links to and from code outside the scope. */
   outside: { into: number; out: number };
+  /** Those links by the file at the other end. */
+  beyond: Map<string, number>;
   x: number;
   y: number;
 }
@@ -40,6 +44,8 @@ export interface MapEdge {
   calls: number;
   /** Only name-matched calls. */
   guess: boolean;
+  /** Among the strongest: drawn without a focus. */
+  major: boolean;
 }
 
 export interface MapLevel {
@@ -47,8 +53,10 @@ export interface MapLevel {
   crumbs: { id: string; label: string }[];
   nodes: MapNode[];
   edges: MapEdge[];
-  /** Links in the scope before trimming to the strongest. */
+  /** Links in the scope (the strongest are `major`). */
   totalEdges: number;
+  /** Folders and groups opened in place. */
+  open: string[];
 }
 
 /** Scope ids: "" (root), "dir:<path>", "grp:<dir>|<prefix>". */
@@ -64,7 +72,7 @@ const ROW_MAX = 8;
 const DX = 200;
 const DY = 150;
 
-const dirId = (d: string) => `dir:${d}`;
+export const dirId = (d: string) => `dir:${d}`;
 const grpId = (d: string, p: string) => `grp:${d}|${p}`;
 
 export function parseScope(scope: string): { dir: string; prefix: string | null } {
@@ -98,53 +106,42 @@ export function scopeFor(graph: Graph, path: string): string {
   return dir === "" ? ROOT : dirId(dir);
 }
 
-export function buildLevel(graph: Graph, scope: string): MapLevel {
-  const { dir, prefix } = parseScope(scope);
-  const symbolsOf = new Map(graph.files.map((f) => [f.path, f.symbols.length]));
+interface Spec {
+  id: string;
+  kind: NodeKind;
+  label: string;
+  paths: string[];
+}
 
-  // 1. Children of the scope.
+/** The children of one scope among `paths` (every path is under it). */
+function childrenOf(paths: string[], scope: string): Spec[] {
+  const { dir, prefix } = parseScope(scope);
   const direct: string[] = [];
   const subdirs = new Map<string, string[]>(); // first segment -> paths
-  for (const f of graph.files) {
-    const rest = under(dir, f.path);
+  for (const path of paths) {
+    const rest = under(dir, path);
     if (rest === null) continue;
     if (prefix !== null) {
-      if (!rest.includes("/") && prefixOf(rest) === prefix) direct.push(f.path);
+      if (!rest.includes("/") && (prefix === "~" || prefixOf(rest) === prefix)) direct.push(path);
       continue;
     }
     const slash = rest.indexOf("/");
-    if (slash < 0) direct.push(f.path);
+    if (slash < 0) direct.push(path);
     else {
       const seg = rest.slice(0, slash);
       const l = subdirs.get(seg) ?? [];
-      l.push(f.path);
+      l.push(path);
       subdirs.set(seg, l);
     }
   }
 
-  const nodes: MapNode[] = [];
-  const owner = new Map<string, string>();
-  const mk = (id: string, kind: NodeKind, label: string, paths: string[]): MapNode => {
-    for (const p of paths) owner.set(p, id);
-    return {
-      id,
-      kind,
-      label,
-      files: paths.length,
-      symbols: paths.reduce((s, p) => s + (symbolsOf.get(p) ?? 0), 0),
-      paths,
-      outside: { into: 0, out: 0 },
-      x: 0,
-      y: 0,
-    };
-  };
-
-  for (const [seg, paths] of subdirs) {
+  const out: Spec[] = [];
+  for (const [seg, ps] of subdirs) {
     // Merge single-folder chains: a/b/c shown as one node.
     let full = dir === "" ? seg : `${dir}/${seg}`;
     let label = seg;
     for (;;) {
-      const rests = paths.map((p) => p.slice(full.length + 1));
+      const rests = ps.map((p) => p.slice(full.length + 1));
       if (rests.some((r) => !r.includes("/"))) break;
       const firsts = new Set(rests.map((r) => r.slice(0, r.indexOf("/"))));
       if (firsts.size !== 1) break;
@@ -152,7 +149,7 @@ export function buildLevel(graph: Graph, scope: string): MapLevel {
       full = `${full}/${next}`;
       label = `${label}/${next}`;
     }
-    nodes.push(mk(dirId(full), "dir", label, paths));
+    out.push({ id: dirId(full), kind: "dir", label: `${label}/`, paths: ps });
   }
 
   let files = direct;
@@ -164,54 +161,140 @@ export function buildLevel(graph: Graph, scope: string): MapLevel {
       l.push(p);
       byPrefix.set(k, l);
     }
-    const grouped = [...byPrefix.values()].filter((l) => l.length >= MIN_GROUP).reduce((s, l) => s + l.length, 0);
+    const grouped = [...byPrefix.values()].filter((l) => l.length >= MIN_GROUP).reduce((n, l) => n + l.length, 0);
     // Names that don't share prefixes (main.gd, notes_panel.gd, ...) are
     // clearer one by one than as one big "other".
     if (grouped >= direct.length * MIN_COVERAGE) {
       files = [];
       const loose: string[] = [];
-      for (const [k, paths] of byPrefix) {
-        if (paths.length >= MIN_GROUP) nodes.push(mk(grpId(dir, k), "group", `${k}_*`, paths));
-        else loose.push(...paths);
+      for (const [k, ps] of byPrefix) {
+        if (ps.length >= MIN_GROUP) out.push({ id: grpId(dir, k), kind: "group", label: `${k}_*`, paths: ps });
+        else loose.push(...ps);
       }
-      if (loose.length > MAX_LOOSE) nodes.push(mk(grpId(dir, "~"), "group", "other", loose));
+      if (loose.length > MAX_LOOSE) out.push({ id: grpId(dir, "~"), kind: "group", label: "other", paths: loose });
       else files = loose;
     }
   }
-  for (const p of files) nodes.push(mk(p, "file", baseName(p), [p]));
+  for (const p of files) out.push({ id: p, kind: "file", label: baseName(p), paths: [p] });
+  return out;
+}
 
-  // 2. Links folded onto the children; links leaving the scope are counted.
+/**
+ * One scope, with the folders and groups in `expanded` opened in place: their
+ * children replace them, so links between a deep folder here and another one
+ * there show up on the same map.
+ */
+export function buildLevel(graph: Graph, scope: string, expanded: ReadonlySet<string> = new Set()): MapLevel {
+  const { dir, prefix } = parseScope(scope);
+  const symbolsOf = new Map(graph.files.map((f) => [f.path, f.symbols.length]));
+  const inScope = graph.files.map((f) => f.path).filter((p) => under(dir, p) !== null);
+
+  const nodes: MapNode[] = [];
+  const owner = new Map<string, string>();
+  const open: string[] = [];
+  const visit = (id: string, paths: string[], labelPrefix: string, parent: string | null, depth: number) => {
+    for (const c of childrenOf(paths, id)) {
+      if (c.kind !== "file" && expanded.has(c.id) && depth < 12) {
+        open.push(c.id);
+        visit(c.id, c.paths, labelPrefix + (c.kind === "dir" ? c.label : `${c.label} `), c.id, depth + 1);
+        continue;
+      }
+      for (const p of c.paths) owner.set(p, c.id);
+      nodes.push({
+        id: c.id,
+        kind: c.kind,
+        label: labelPrefix + c.label,
+        parent,
+        files: c.paths.length,
+        symbols: c.paths.reduce((n, p) => n + (symbolsOf.get(p) ?? 0), 0),
+        paths: c.paths,
+        outside: { into: 0, out: 0 },
+        beyond: new Map(),
+        x: 0,
+        y: 0,
+      });
+    }
+  };
+  visit(scope, inScope, "", null, 0);
+
+  // Links folded onto the visible nodes; links leaving the scope are counted
+  // per file at the other end.
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  // Ends that are not source files (assets, scenes) can't be shown anywhere.
+  const known = new Set(graph.files.map((f) => f.path));
   const agg = new Map<string, MapEdge>();
   for (const e of graph.edges) {
     if (e.from === e.to) continue;
     const a = owner.get(e.from);
     const b = owner.get(e.to);
-    if (a && !b) byId.get(a)!.outside.out += e.count;
-    if (b && !a) byId.get(b)!.outside.into += e.count;
+    if (!known.has(e.from) || !known.has(e.to)) continue;
+    if (a && !b) {
+      const n = byId.get(a)!;
+      n.outside.out += e.count;
+      n.beyond.set(e.to, (n.beyond.get(e.to) ?? 0) + e.count);
+    }
+    if (b && !a) {
+      const n = byId.get(b)!;
+      n.outside.into += e.count;
+      n.beyond.set(e.from, (n.beyond.get(e.from) ?? 0) + e.count);
+    }
     if (!a || !b || a === b) continue;
     const k = `${a}>${b}`;
-    const x = agg.get(k) ?? { id: k, from: a, to: b, count: 0, imports: 0, calls: 0, guess: true };
+    const x = agg.get(k) ?? { id: k, from: a, to: b, count: 0, imports: 0, calls: 0, guess: true, major: false };
     x.count += e.count;
     if (e.kind === "import") x.imports += e.count;
     else x.calls += e.count;
     x.guess = x.guess && e.confidence === "name";
     agg.set(k, x);
   }
-  const all = [...agg.values()];
-  const edges = [...all].sort((p, q) => q.count - p.count || p.id.localeCompare(q.id)).slice(0, MAX_EDGES);
+  const edges = [...agg.values()].sort((p, q) => q.count - p.count || p.id.localeCompare(q.id));
+  edges.forEach((e, i) => (e.major = i < MAX_EDGES));
 
-  layout(nodes, all);
+  layout(nodes, edges);
 
   // Breadcrumbs.
   const crumbs = [{ id: ROOT, label: "/" }];
   if (dir) {
     const segs = dir.split("/");
-    segs.forEach((s, i) => crumbs.push({ id: dirId(segs.slice(0, i + 1).join("/")), label: s }));
+    segs.forEach((seg, i) => crumbs.push({ id: dirId(segs.slice(0, i + 1).join("/")), label: seg }));
   }
   if (prefix !== null) crumbs.push({ id: scope, label: prefix === "~" ? "other" : `${prefix}_*` });
 
-  return { scope, crumbs, nodes, edges, totalEdges: all.length };
+  return { scope, crumbs, nodes, edges, totalEdges: edges.length, open };
+}
+
+/**
+ * Folders and groups to open (added to `expanded`) so that `path` shows as its
+ * own node in `scope`, or as close to it as the scope allows.
+ */
+export function expandTowards(graph: Graph, scope: string, expanded: ReadonlySet<string>, path: string): Set<string> {
+  const next = new Set(expanded);
+  for (let i = 0; i < 12; i++) {
+    const n = buildLevel(graph, scope, next).nodes.find((x) => x.paths.includes(path));
+    if (!n || n.kind === "file") break;
+    next.add(n.id);
+  }
+  return next;
+}
+
+/** Where a node's links beyond the scope go, by folder, strongest first. */
+export function beyondByFolder(n: MapNode, limit = 6): { folder: string; count: number; top: string }[] {
+  const by = new Map<string, { count: number; top: string; topCount: number }>();
+  for (const [p, c] of n.beyond) {
+    const i = p.lastIndexOf("/");
+    const f = i < 0 ? "" : p.slice(0, i);
+    const x = by.get(f) ?? { count: 0, top: p, topCount: 0 };
+    x.count += c;
+    if (c > x.topCount) {
+      x.top = p;
+      x.topCount = c;
+    }
+    by.set(f, x);
+  }
+  return [...by.entries()]
+    .map(([folder, x]) => ({ folder, count: x.count, top: x.top }))
+    .sort((a, b) => b.count - a.count || a.folder.localeCompare(b.folder))
+    .slice(0, limit);
 }
 
 /** Layered layout: users above what they use; isolated nodes in a grid below. */
