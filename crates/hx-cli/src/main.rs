@@ -3,6 +3,8 @@
 //! Every command supports `--json` (stable, machine-readable) for agents;
 //! default output is compact text meant to be cheap in tokens.
 
+mod agent;
+mod mcp;
 mod ops;
 
 use std::io::{Read, Write};
@@ -22,6 +24,10 @@ struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+    /// Act as this agent (leases, marks). Default: $HX_AGENT, the lane's
+    /// agent, then the author.
+    #[arg(long = "as", global = true, value_name = "AGENT")]
+    agent: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -123,17 +129,113 @@ enum Cmd {
         #[arg(long, default_value = "@")]
         at: String,
     },
-    /// Read or set repository config: eol (keep|lf), user.
+    /// Read or set repository config: eol (keep|lf), user, leases (warn|block).
     Config { key: Option<String>, value: Option<String> },
     /// Git interoperability.
     Git {
         #[command(subcommand)]
         cmd: GitCmd,
     },
+    /// Switch the working copy to another branch (keeps unrelated edits).
+    Switch {
+        branch: String,
+        /// Create the branch at the current change first.
+        #[arg(long, short)]
+        create: bool,
+    },
+    /// Lease a file or symbol (`path` or `path::Symbol`) so others are warned.
+    Claim {
+        target: String,
+        /// How long: 90s, 30m, 2h, 1d.
+        #[arg(long, default_value = "30m")]
+        ttl: String,
+        #[arg(long, short)]
+        note: Option<String>,
+        /// Take it even if someone else holds an overlapping lease.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Release a lease (or all of yours with --all).
+    Release {
+        target: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// Break someone else's lease.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Who holds which leases, and what each lane is doing.
+    Who,
+    /// Save a context checkpoint: what is done, what is next.
+    Mark {
+        summary: String,
+        #[arg(long)]
+        next: Option<String>,
+        /// Open question (repeatable).
+        #[arg(long = "question", short = 'q')]
+        questions: Vec<String>,
+    },
+    /// List marks (yours by default).
+    Marks {
+        #[arg(long, short = 'n', default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        agent: Option<String>,
+        /// Every agent's marks.
+        #[arg(long)]
+        all: bool,
+        /// Delete a mark by id (prefix).
+        #[arg(long = "drop", value_name = "ID")]
+        drop: Option<String>,
+    },
+    /// Compact context to pick up where you (or a lane) left off.
+    Resume {
+        #[arg(long)]
+        agent: Option<String>,
+        /// How many marks to show.
+        #[arg(long, short = 'n', default_value_t = 3)]
+        limit: usize,
+    },
+    /// Per-agent workspaces that follow a shared branch.
+    Lane {
+        #[command(subcommand)]
+        cmd: LaneCmd,
+    },
+    /// Serve the hx tools to an agent over MCP (stdio).
+    Mcp,
     /// Store a file (or stdin with `-`) as a blob and print its id.
     Store { file: PathBuf },
     /// Print an object's content.
     Cat { id: String },
+}
+
+#[derive(Subcommand)]
+enum LaneCmd {
+    /// Create a lane: branch lane/<name> plus its own workspace.
+    New {
+        name: String,
+        /// Branch to follow and land on (default: current branch).
+        #[arg(long)]
+        onto: Option<String>,
+        /// Workspace directory (default: .hacx/lanes/<name>).
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Agent that owns the lane.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Lanes with how far ahead/behind they are.
+    List,
+    /// Bring a lane up to date with its branch (default: the current lane).
+    Sync { name: Option<String> },
+    /// Sync, then put the lane's changes on its branch.
+    Land { name: Option<String> },
+    /// Delete a lane and its workspace.
+    Rm {
+        name: String,
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -166,6 +268,10 @@ enum GitCmd {
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
+    if let Some(a) = &cli.agent {
+        // SAFETY: single-threaded at this point.
+        unsafe { std::env::set_var("HX_AGENT", a) };
+    }
     if let Err(e) = run(cli) {
         if json {
             println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
@@ -200,6 +306,8 @@ fn run(cli: Cli) -> Result<()> {
                 Some(id) => Some((id, Change::load(&repo, id)?)),
                 None => None,
             };
+            let me = hx_engine::coord::agent(&repo);
+            let contested = hx_engine::coord::lease_conflicts(&repo, &me, &hx_engine::coord::touched(&files))?;
             if json {
                 println!(
                     "{}",
@@ -208,7 +316,9 @@ fn run(cli: Cli) -> Result<()> {
                         "head": head.id,
                         "change_id": summary.as_ref().map(|s| &s.1.change_id),
                         "clean": files.is_empty(),
+                        "lane": repo.lane(),
                         "files": files,
+                        "contested": contested.iter().map(|(t, l)| json!({ "target": t, "lease": l })).collect::<Vec<_>>(),
                     })
                 );
             } else {
@@ -221,6 +331,9 @@ fn run(cli: Cli) -> Result<()> {
                     println!("clean");
                 }
                 ops::print_reports(&files);
+                for (t, l) in &contested {
+                    println!("! {t} is leased by {} ({} left)", l.holder, hx_engine::format_age(l.remaining()));
+                }
             }
         }
 
@@ -257,14 +370,18 @@ fn run(cli: Cli) -> Result<()> {
             let mut repo = open()?;
             let out = hx_engine::commit(&mut repo, message, intent, author, amend)?;
             emit(json, serde_json::to_value(&out)?, || {
-                format!(
+                let mut s = format!(
                     "{} {} ({}) {} file(s){}",
                     if amend { "amended" } else { "committed" },
                     out.id.short(),
                     &out.change_id[..12],
                     out.files,
                     if out.symbols > 0 { format!(", {} symbol(s)", out.symbols) } else { String::new() }
-                )
+                );
+                for w in &out.lease_warnings {
+                    s.push_str(&format!("\n! {w}"));
+                }
+                s
             });
         }
 
@@ -373,12 +490,19 @@ fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 (Some("user"), Some(v)) => cfg.user = Some(v),
-                (Some(k @ ("eol" | "user")), None) => {
+                (Some("leases"), Some(v)) => {
+                    cfg.leases = match v.as_str() {
+                        "warn" => hx_core::LeasePolicy::Warn,
+                        "block" => hx_core::LeasePolicy::Block,
+                        _ => bail!("leases must be warn or block"),
+                    }
+                }
+                (Some(k @ ("eol" | "user" | "leases")), None) => {
                     let v = serde_json::to_value(&cfg)?[k].clone();
                     emit(json, json!({ k: v }), || v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                     return Ok(());
                 }
-                (Some(k), _) => bail!("unknown config key {k} (known: eol, user)"),
+                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases)"),
             }
             repo.save_config(cfg.clone())?;
             emit(json, json!({ "ok": true }), || "ok".into());
@@ -421,6 +545,25 @@ fn run(cli: Cli) -> Result<()> {
                 });
             }
         },
+
+        Cmd::Switch { branch, create } => agent::switch(&open()?, &branch, create, json)?,
+        Cmd::Claim { target, ttl, note, force } => agent::claim(&open()?, &target, &ttl, note, force, json)?,
+        Cmd::Release { target, all, force } => agent::release(&open()?, target.as_deref(), all, force, json)?,
+        Cmd::Who => agent::who(&open()?, json)?,
+        Cmd::Mark { summary, next, questions } => agent::mark(&open()?, summary, next, questions, json)?,
+        Cmd::Marks { limit, agent: a, all, drop } => agent::marks(&open()?, limit, a, all, drop, json)?,
+        Cmd::Resume { agent: a, limit } => agent::resume(&open()?, a.as_deref(), limit, json)?,
+        Cmd::Lane { cmd } => {
+            let op = match cmd {
+                LaneCmd::New { name, onto, path, agent } => agent::LaneOp::New { name, onto, path, agent },
+                LaneCmd::List => agent::LaneOp::List,
+                LaneCmd::Sync { name } => agent::LaneOp::Sync { name },
+                LaneCmd::Land { name } => agent::LaneOp::Land { name },
+                LaneCmd::Rm { name, force } => agent::LaneOp::Rm { name, force },
+            };
+            agent::lane_cmd(&open()?, op, json)?;
+        }
+        Cmd::Mcp => mcp::serve()?,
 
         Cmd::Store { file } => {
             let repo = open()?;

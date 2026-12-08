@@ -1,0 +1,349 @@
+//! `hx mcp`: the hx tool surface for agents over the Model Context Protocol
+//! (JSON-RPC 2.0, newline-delimited, on stdio).
+//!
+//! Each tool runs this same `hx` binary with the matching arguments, so tool
+//! output is exactly the compact CLI text (or JSON with `json: true`) and
+//! there is one implementation of every command. Register with e.g.
+//! `claude mcp add hacx -- hx mcp`.
+//!
+//! Identity: `HX_AGENT` from the environment if set, otherwise the MCP
+//! client's name plus this server's pid — stable for one session, distinct
+//! between parallel sessions, which is what leases need.
+
+use std::io::{BufRead, Write};
+use std::process::Command;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+const PROTOCOL: &str = "2025-06-18";
+const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "hacx (hx) is a symbol-aware version control system. Prefer these tools over git for this repository. \
+Targets are `path` or `path::Symbol` (e.g. `src/parse.rs::Parser::parse`). \
+Before editing code another agent may touch, hx_claim it; hx_release when done. \
+Leave hx_mark checkpoints at milestones (summary + next step) and start a session with hx_resume. \
+For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done.";
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    props: Value,
+    required: &'static [&'static str],
+    argv: fn(&Value) -> Vec<String>,
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    match v.get(k)? {
+        Value::String(x) if !x.is_empty() => Some(x.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn b(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn opt(out: &mut Vec<String>, flag: &str, val: Option<String>) {
+    if let Some(x) = val {
+        out.push(flag.into());
+        out.push(x);
+    }
+}
+
+fn flag(out: &mut Vec<String>, flag: &str, on: bool) {
+    if on {
+        out.push(flag.into());
+    }
+}
+
+fn tools() -> Vec<Tool> {
+    let str_ = |d: &str| json!({ "type": "string", "description": d });
+    let bool_ = |d: &str| json!({ "type": "boolean", "description": d });
+    let int_ = |d: &str| json!({ "type": "integer", "description": d });
+    vec![
+        Tool {
+            name: "hx_status",
+            description: "Changed files and the symbols changed in them (vs the last change), plus leases others hold on them.",
+            props: json!({}),
+            required: &[],
+            argv: |_| vec!["status".into()],
+        },
+        Tool {
+            name: "hx_diff",
+            description: "Diff. No revs: last change → working copy; one rev: rev → working copy; two: rev → rev. Scope to one symbol with `symbol`.",
+            props: json!({ "revs": { "type": "array", "items": { "type": "string" }, "description": "0-2 revisions (@, @~1, branch, id prefix, change id prefix)" }, "symbol": str_("Only this symbol (qualified or bare name)"), "stat": bool_("Summary only") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["diff".to_string()];
+                if let Some(rs) = a.get("revs").and_then(Value::as_array) {
+                    v.extend(rs.iter().filter_map(|r| r.as_str().map(str::to_string)));
+                }
+                opt(&mut v, "--symbol", s(a, "symbol"));
+                flag(&mut v, "--stat", b(a, "stat"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_log",
+            description: "History, newest first, with intents. `symbol` keeps only changes that touched it.",
+            props: json!({ "rev": str_("Start revision (default @)"), "limit": int_("Max entries (default 20)"), "symbol": str_("Only changes touching this symbol"), "symbols": bool_("List changed symbols per change") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["log".to_string(), s(a, "rev").unwrap_or_else(|| "@".into())];
+                opt(&mut v, "-n", Some(s(a, "limit").unwrap_or_else(|| "20".into())));
+                opt(&mut v, "--symbol", s(a, "symbol"));
+                flag(&mut v, "--symbols", b(a, "symbols"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_show",
+            description: "One change: metadata, intent, changed symbols and diff.",
+            props: json!({ "rev": str_("Revision (default @)"), "stat": bool_("Summary only") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["show".to_string(), s(a, "rev").unwrap_or_else(|| "@".into())];
+                flag(&mut v, "--stat", b(a, "stat"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_origin",
+            description: "Which change last touched a line: `path:line` or `path:start-end`. Shows author, intent, the agent's mark and the enclosing symbol.",
+            props: json!({ "target": str_("path:line or path:start-end"), "rev": str_("Start from this revision instead of the working copy") }),
+            required: &["target"],
+            argv: |a| {
+                let mut v = vec!["origin".to_string(), s(a, "target").unwrap_or_default()];
+                opt(&mut v, "--rev", s(a, "rev"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_why",
+            description: "Every change that touched a symbol, with intents — who changed this function and why.",
+            props: json!({ "symbol": str_("Qualified or bare symbol name"), "file": str_("Only look in this file (faster)"), "limit": int_("Max events") }),
+            required: &["symbol"],
+            argv: |a| {
+                let mut v = vec!["why".to_string(), s(a, "symbol").unwrap_or_default()];
+                opt(&mut v, "--file", s(a, "file"));
+                opt(&mut v, "-n", s(a, "limit"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_symbols",
+            description: "Symbols defined in a file with line ranges and visibility (pub/mod/priv), plus its imports.",
+            props: json!({ "file": str_("File path"), "rev": str_("Read from this revision") }),
+            required: &["file"],
+            argv: |a| {
+                let mut v = vec!["symbols".to_string(), s(a, "file").unwrap_or_default()];
+                opt(&mut v, "--rev", s(a, "rev"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_commit",
+            description: "Record the working copy as a change. Give the intent (why), not just the what.",
+            props: json!({ "message": str_("Commit message"), "intent": str_("Why this change exists"), "amend": bool_("Replace the last change, keeping its change id") }),
+            required: &["message"],
+            argv: |a| {
+                let mut v = vec!["commit".to_string()];
+                opt(&mut v, "-m", s(a, "message"));
+                opt(&mut v, "--intent", s(a, "intent"));
+                flag(&mut v, "--amend", b(a, "amend"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_claim",
+            description: "Lease `path` or `path::Symbol` so other agents are warned before touching it. Renews if you already hold it.",
+            props: json!({ "target": str_("path or path::Symbol"), "ttl": str_("Duration: 90s, 30m (default), 2h"), "note": str_("What you are doing"), "force": bool_("Break overlapping leases of others") }),
+            required: &["target"],
+            argv: |a| {
+                let mut v = vec!["claim".to_string(), s(a, "target").unwrap_or_default()];
+                opt(&mut v, "--ttl", s(a, "ttl"));
+                opt(&mut v, "--note", s(a, "note"));
+                flag(&mut v, "--force", b(a, "force"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_release",
+            description: "Release a lease, or all of yours with `all`.",
+            props: json!({ "target": str_("path or path::Symbol"), "all": bool_("Release every lease you hold") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["release".to_string()];
+                v.extend(s(a, "target"));
+                flag(&mut v, "--all", b(a, "all"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_who",
+            description: "Who holds which leases, and each lane's agent, progress and last mark.",
+            props: json!({}),
+            required: &[],
+            argv: |_| vec!["who".into()],
+        },
+        Tool {
+            name: "hx_mark",
+            description: "Save a context checkpoint: what is done (summary), what is next, open questions. Files and symbols in flight are captured automatically.",
+            props: json!({ "summary": str_("What is done / current state"), "next": str_("The next step"), "questions": { "type": "array", "items": { "type": "string" }, "description": "Open questions" } }),
+            required: &["summary"],
+            argv: |a| {
+                let mut v = vec!["mark".to_string(), s(a, "summary").unwrap_or_default()];
+                opt(&mut v, "--next", s(a, "next"));
+                for q in a.get("questions").and_then(Value::as_array).into_iter().flatten() {
+                    opt(&mut v, "-q", q.as_str().map(str::to_string));
+                }
+                v
+            },
+        },
+        Tool {
+            name: "hx_resume",
+            description: "Compact context to continue work: your latest marks (next step, questions), what is in flight, your leases, contested code, lane state.",
+            props: json!({ "limit": int_("Marks to show (default 3)"), "agent": str_("Resume another agent's work") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["resume".to_string()];
+                opt(&mut v, "-n", s(a, "limit"));
+                opt(&mut v, "--agent", s(a, "agent"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_lane",
+            description: "Lanes: your own workspace following a shared branch. new → returns the path to pass as `workspace`; sync → pull in the branch (reports symbol overlaps early); land → put your changes on the branch; list; rm.",
+            props: json!({ "action": { "type": "string", "enum": ["new", "list", "sync", "land", "rm"] }, "name": str_("Lane name (default: the workspace's lane)"), "onto": str_("For new: branch to follow (default current)") }),
+            required: &["action"],
+            argv: |a| {
+                let action = s(a, "action").unwrap_or_else(|| "list".into());
+                let mut v = vec!["lane".to_string(), action.clone()];
+                v.extend(s(a, "name"));
+                if action == "new" {
+                    opt(&mut v, "--onto", s(a, "onto"));
+                }
+                v
+            },
+        },
+        Tool {
+            name: "hx_switch",
+            description: "Switch the working copy to a branch, keeping unrelated uncommitted edits.",
+            props: json!({ "branch": str_("Branch"), "create": bool_("Create it at the current change") }),
+            required: &["branch"],
+            argv: |a| {
+                let mut v = vec!["switch".to_string(), s(a, "branch").unwrap_or_default()];
+                flag(&mut v, "--create", b(a, "create"));
+                v
+            },
+        },
+    ]
+}
+
+fn tool_json(t: &Tool) -> Value {
+    let mut props = t.props.as_object().cloned().unwrap_or_default();
+    props.insert("workspace".into(), json!({ "type": "string", "description": "Directory to run in (a lane's path); default: the server's directory" }));
+    props.insert("json".into(), json!({ "type": "boolean", "description": "Structured JSON output instead of compact text" }));
+    json!({ "name": t.name, "description": t.description, "inputSchema": { "type": "object", "properties": props, "required": t.required } })
+}
+
+fn call(t: &Tool, args: &Value, agent: &str) -> (String, bool) {
+    let mut argv = (t.argv)(args);
+    if b(args, "json") {
+        argv.push("--json".into());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return (format!("cannot locate hx: {e}"), true),
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(&argv).env("HX_AGENT", agent).stdin(std::process::Stdio::null());
+    if let Some(ws) = s(args, "workspace") {
+        cmd.current_dir(ws);
+    }
+    match cmd.output() {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(err.trim_end());
+            }
+            if text.trim().is_empty() {
+                text = "ok".into();
+            }
+            (text, !o.status.success())
+        }
+        Err(e) => (format!("running hx: {e}"), true),
+    }
+}
+
+fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>) -> std::io::Result<()> {
+    let msg = match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err((code, m)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": m } }),
+    };
+    writeln!(out, "{msg}")?;
+    out.flush()
+}
+
+pub fn serve() -> Result<()> {
+    let tools = tools();
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    let mut agent = std::env::var("HX_AGENT").ok().filter(|a| !a.trim().is_empty());
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(m) => m,
+            Err(e) => {
+                reply(&mut out, &Value::Null, Err((-32700, format!("parse error: {e}"))))?;
+                continue;
+            }
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let Some(id) = msg.get("id").cloned() else { continue }; // notifications need no answer
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => {
+                let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
+                let version = if SUPPORTED.contains(&asked) { asked } else { PROTOCOL };
+                if agent.is_none() {
+                    let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent");
+                    agent = Some(format!("{client}#{}", std::process::id()));
+                }
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": { "name": "hacx", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": INSTRUCTIONS,
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools.iter().map(tool_json).collect::<Vec<_>>() })),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match tools.iter().find(|t| t.name == name) {
+                    Some(t) => {
+                        let who = agent.clone().unwrap_or_else(|| format!("agent#{}", std::process::id()));
+                        let (text, is_error) = call(t, &args, &who);
+                        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                    }
+                    None => Err((-32602, format!("unknown tool {name}"))),
+                }
+            }
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        reply(&mut out, &id, result)?;
+    }
+    Ok(())
+}

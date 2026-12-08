@@ -6,9 +6,14 @@
 //!   HEAD               "ref: heads/<branch>"
 //!   objects/ab/cdef…   loose objects (zstd), sharded by first byte
 //!   refs/heads/<name>  branch tips (change object ids)
-//!   marks/             agent context marks        (phase 4)
-//!   leases/            active symbol leases       (phase 4)
+//!   marks/             agent context marks
+//!   leases/            active symbol leases
+//!   lanes/<name>.json  lane registry (workspaces may live in lanes/<name>/)
 //! ```
+//!
+//! A **lane** is an extra workspace sharing this store. Its own `.hacx/`
+//! holds only `lane.json` (pointer to the store), `HEAD` and `index`; every
+//! other path resolves to the shared store.
 //!
 //! Object ids hash the *uncompressed* encoding, so compression settings can
 //! change without changing history.
@@ -41,6 +46,27 @@ pub struct Config {
     /// Default author, e.g. "Ada <ada@example.com>" or "agent:claude".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// What committing over someone else's lease does.
+    #[serde(default)]
+    pub leases: LeasePolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeasePolicy {
+    /// Commit, but report the overlap.
+    #[default]
+    Warn,
+    /// Refuse the commit.
+    Block,
+}
+
+/// Contents of a lane workspace's `.hacx/lane.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanePointer {
+    /// Absolute path of the shared `.hacx` store.
+    pub store: PathBuf,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,7 +79,13 @@ pub struct Head {
 
 #[derive(Debug)]
 pub struct Repo {
+    /// Working-copy root of this workspace.
     root: PathBuf,
+    /// Shared store: objects, refs, config, marks, leases, lanes.
+    store: PathBuf,
+    /// This workspace's own state: HEAD, index, daemon.json.
+    local: PathBuf,
+    lane: Option<String>,
     config: Config,
 }
 
@@ -72,10 +104,27 @@ impl Repo {
         for sub in SUBDIRS {
             fs::create_dir_all(dir.join(sub))?;
         }
-        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None };
+        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None, leases: LeasePolicy::Warn };
         fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
         fs::write(dir.join("HEAD"), format!("ref: heads/{DEFAULT_BRANCH}\n"))?;
-        Ok(Repo { root, config })
+        Ok(Repo { root, store: dir.clone(), local: dir, lane: None, config })
+    }
+
+    /// Create a lane workspace at `dir` sharing this repository's store,
+    /// with HEAD on `branch`. Files are not written; see the engine's checkout.
+    pub fn init_lane(&self, dir: impl AsRef<Path>, name: &str, branch: &str) -> Result<Repo> {
+        validate_ref_name(branch)?;
+        let root = dir.as_ref().to_path_buf();
+        let local = root.join(HACX_DIR);
+        if local.exists() {
+            return Err(Error::AlreadyExists(root));
+        }
+        fs::create_dir_all(&local)?;
+        let store = self.store.canonicalize()?;
+        let ptr = LanePointer { store: store.clone(), name: name.to_string() };
+        fs::write(local.join("lane.json"), serde_json::to_vec_pretty(&ptr)?)?;
+        fs::write(local.join("HEAD"), format!("ref: heads/{branch}\n"))?;
+        Ok(Repo { root, store, local, lane: Some(name.to_string()), config: self.config.clone() })
     }
 
     /// Find the repository containing `start` by walking up the tree.
@@ -83,10 +132,17 @@ impl Repo {
         let start = start.as_ref();
         let mut cur = Some(start);
         while let Some(p) = cur {
-            let cfg = p.join(HACX_DIR).join("config.json");
+            let dir = p.join(HACX_DIR);
+            let cfg = dir.join("config.json");
             if cfg.is_file() {
                 let config: Config = serde_json::from_slice(&fs::read(cfg)?)?;
-                return Ok(Repo { root: p.to_path_buf(), config });
+                return Ok(Repo { root: p.to_path_buf(), store: dir.clone(), local: dir, lane: None, config });
+            }
+            let ptr = dir.join("lane.json");
+            if ptr.is_file() {
+                let ptr: LanePointer = serde_json::from_slice(&fs::read(ptr)?)?;
+                let config: Config = serde_json::from_slice(&fs::read(ptr.store.join("config.json"))?)?;
+                return Ok(Repo { root: p.to_path_buf(), store: ptr.store, local: dir, lane: Some(ptr.name), config });
             }
             cur = p.parent();
         }
@@ -97,8 +153,24 @@ impl Repo {
         &self.root
     }
 
+    /// The shared store (objects, refs, config, marks, leases, lanes).
     pub fn hacx_dir(&self) -> PathBuf {
-        self.root.join(HACX_DIR)
+        self.store.clone()
+    }
+
+    /// This workspace's private state dir (HEAD, index, daemon.json).
+    pub fn local_dir(&self) -> PathBuf {
+        self.local.clone()
+    }
+
+    /// Lane name when this workspace is a lane.
+    pub fn lane(&self) -> Option<&str> {
+        self.lane.as_deref()
+    }
+
+    /// Working-copy root of the main workspace (the store's parent).
+    pub fn main_root(&self) -> PathBuf {
+        self.store.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone())
     }
 
     pub fn config(&self) -> &Config {
@@ -181,7 +253,7 @@ impl Repo {
     // ---- refs ----------------------------------------------------------
 
     pub fn head(&self) -> Result<Head> {
-        let s = fs::read_to_string(self.hacx_dir().join("HEAD"))?;
+        let s = fs::read_to_string(self.local.join("HEAD"))?;
         let s = s.trim();
         if let Some(name) = s.strip_prefix("ref: heads/") {
             Ok(Head { branch: Some(name.to_string()), id: self.read_branch(name)? })
@@ -192,7 +264,7 @@ impl Repo {
 
     pub fn set_head_branch(&self, name: &str) -> Result<()> {
         validate_ref_name(name)?;
-        write_atomic(&self.hacx_dir().join("HEAD"), format!("ref: heads/{name}\n").as_bytes())
+        write_atomic(&self.local.join("HEAD"), format!("ref: heads/{name}\n").as_bytes())
     }
 
     pub fn read_branch(&self, name: &str) -> Result<Option<ObjectId>> {
@@ -213,7 +285,16 @@ impl Repo {
     pub fn update_head(&self, id: ObjectId) -> Result<()> {
         match self.head()?.branch {
             Some(b) => self.write_branch(&b, id),
-            None => write_atomic(&self.hacx_dir().join("HEAD"), format!("{id}\n").as_bytes()),
+            None => write_atomic(&self.local.join("HEAD"), format!("{id}\n").as_bytes()),
+        }
+    }
+
+    pub fn delete_branch(&self, name: &str) -> Result<bool> {
+        validate_ref_name(name)?;
+        match fs::remove_file(self.branch_path(name)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -256,7 +337,7 @@ fn validate_ref_name(name: &str) -> Result<()> {
 }
 
 /// Write via temp file + rename so readers never observe partial content.
-pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().expect("path has parent");
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
@@ -297,6 +378,25 @@ mod tests {
         let nested = tmp.path().join("a/b");
         fs::create_dir_all(&nested).unwrap();
         assert_eq!(Repo::discover(&nested).unwrap().root(), tmp.path());
+    }
+
+    #[test]
+    fn lane_shares_store_but_not_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = Repo::init(tmp.path().join("m")).unwrap();
+        let id = main.put(ObjectKind::Blob, b"x").unwrap();
+        main.update_head(id).unwrap();
+        main.write_branch("lane/a", id).unwrap();
+        let lane = main.init_lane(tmp.path().join("l"), "a", "lane/a").unwrap();
+        let found = Repo::discover(tmp.path().join("l")).unwrap();
+        assert_eq!(found.lane(), Some("a"));
+        assert!(found.has(id));
+        assert_eq!(found.head().unwrap().branch.as_deref(), Some("lane/a"));
+        let id2 = lane.put(ObjectKind::Blob, b"y").unwrap();
+        lane.update_head(id2).unwrap();
+        assert_eq!(main.head().unwrap().id, Some(id), "main HEAD untouched");
+        assert_eq!(main.read_branch("lane/a").unwrap(), Some(id2));
+        assert_eq!(found.main_root().canonicalize().unwrap(), tmp.path().join("m").canonicalize().unwrap());
     }
 
     #[test]

@@ -80,6 +80,7 @@ async fn main() -> Result<()> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+    let start = hx_engine::display_path(start.canonicalize().with_context(|| format!("no such directory {}", start.display()))?);
     let repo = Repo::discover(&start)?;
     let root = repo.root().to_path_buf();
 
@@ -91,7 +92,7 @@ async fn main() -> Result<()> {
     let (events, _) = broadcast::channel(256);
     let state = Arc::new(AppState { root: root.clone(), token: token.clone(), port, events, shutdown: Notify::new(), analyses: Default::default() });
 
-    let info_path = repo.hacx_dir().join("daemon.json");
+    let info_path = repo.local_dir().join("daemon.json");
     let info = DaemonInfo {
         pid: std::process::id(),
         port,
@@ -115,11 +116,10 @@ async fn main() -> Result<()> {
         .await?;
 
     // Only remove the file if it is still ours.
-    if let Ok(cur) = std::fs::read(&info_path).map(|b| serde_json::from_slice::<DaemonInfo>(&b)) {
-        if cur.is_ok_and(|c| c.pid == std::process::id()) {
+    if let Ok(cur) = std::fs::read(&info_path).map(|b| serde_json::from_slice::<DaemonInfo>(&b))
+        && cur.is_ok_and(|c| c.pid == std::process::id()) {
             let _ = std::fs::remove_file(&info_path);
         }
-    }
     println!("hxd: stopped");
     Ok(())
 }

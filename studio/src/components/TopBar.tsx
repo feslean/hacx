@@ -1,4 +1,5 @@
 import { shortId, type Info, type Status } from "../api";
+import { agentColor, leftOf, useCoord } from "../coord";
 
 export type View = "map" | "code" | "history";
 
@@ -15,6 +16,12 @@ interface Props {
 export default function TopBar({ info, root, status, live, view, setView, onClose }: Props) {
   const repoName = (info?.root || root).split(/[\\/]/).filter(Boolean).pop() ?? "repo";
   const dirty = status && !status.clean ? status.files.length : 0;
+  const coord = useCoord();
+  const agents = [...new Set([...coord.leases.map((l) => l.holder), ...coord.lanes.flatMap((l) => (l.agent ? [l.agent] : []))])];
+  const coordTitle = [
+    ...coord.leases.map((l) => `🔒 ${l.target} — ${l.holder}, ${leftOf(l)} left${l.note ? ` (${l.note})` : ""}`),
+    ...coord.lanes.map((l) => `⑂ lane ${l.name}${l.agent ? ` (${l.agent})` : ""}: ${l.ahead} ahead, ${l.behind} behind ${l.onto}${l.last_mark ? ` — ${l.last_mark}` : ""}`),
+  ].join("\n");
   return (
     <header className="topbar">
       <div className="brand">
@@ -28,6 +35,15 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
         {info?.branch && <span className="chip branch">⎇ {info.branch}</span>}
         {info?.head && <span className="chip mono">{shortId(info.head)}</span>}
         {dirty > 0 && <span className="chip" style={{ color: "var(--c-modified)" }}>{dirty} changed</span>}
+        {(coord.leases.length > 0 || coord.lanes.length > 0) && (
+          <span className="chip agents" title={coordTitle}>
+            {agents.slice(0, 5).map((a) => (
+              <span key={a} className="agent-dot" style={{ background: agentColor(a) }} />
+            ))}
+            {coord.leases.length > 0 && <span>🔒 {coord.leases.length}</span>}
+            {coord.lanes.length > 0 && <span>⑂ {coord.lanes.length}</span>}
+          </span>
+        )}
       </div>
       <nav className="tabs">
         {(["map", "code", "history"] as View[]).map((v) => (

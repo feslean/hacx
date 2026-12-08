@@ -9,7 +9,7 @@ pub mod worktree;
 
 pub use change::Change;
 pub use object::{ObjectId, ObjectKind};
-pub use repo::{Config, Eol, Head, Repo};
+pub use repo::{Config, Eol, Head, LanePointer, LeasePolicy, Repo};
 pub use tree::{FileEntry, FlatTree};
 
 /// Name of the per-repository metadata directory.

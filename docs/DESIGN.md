@@ -2,7 +2,7 @@
 
 > A version-control layer built for agents first, with a visual cockpit for humans.
 
-Status: **phase 2 done** (2026-12-08). See §8 for what is implemented.
+Status: **phase 4 done** (2026-12-08). See §8 for what is implemented.
 
 ---
 
@@ -45,7 +45,7 @@ hacx is a **new version-control system** whose data model is symbol-aware from t
 |---|---|---|
 | `hx` CLI | Rust | Thin client; every command has `--json`; also works without daemon for basic ops |
 | `hxd` daemon | same as CLI; tree-sitter + language servers | Storage, index, coordination, file watching, event stream |
-| MCP server | built into `hxd` | Native tool surface for Claude Code and other agents |
+| MCP server | `hx mcp` (stdio) | Native tool surface for Claude Code and other agents |
 | Studio | **Tauri** desktop app: TypeScript + React front end, graph via Sigma.js (WebGL) or Cytoscape.js, Monaco for code | Visualization |
 
 ## 3. Agent side
@@ -136,7 +136,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 1 ✅ | Object store + change model, `hx` status/diff/commit/log with `--json`, symbol-level `status`/`diff` (tree-sitter), git import/export bridge |
 | 2 ✅ | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
 | 3 ✅ | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
-| 4 | Agent coordination: leases, lanes, marks/resume, MCP server |
+| 4 ✅ | Agent coordination: leases, lanes, marks/resume, MCP server |
 | 5 | Semantic (AST) merge + hx patch format |
 | 6 | History heatmap, build profiles & macro visualization, tag patch stacks |
 
@@ -148,16 +148,20 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
 | 4 | Studio shell | **Tauri desktop app** |
 
-## 8. Implemented (phases 0–3)
+## 8. Implemented (phases 0–4)
 
 | Crate | Contents |
 |---|---|
 | `hx-core` | Stat cache (`.hacx/index`: size + mtime → id, racy-mtime safe); BLAKE3 object store (zstd on disk, ids over uncompressed bytes); trees (sorted JSON, deterministic); changes with stable k–z `change_id` that survives `--amend`; refs/branches/HEAD; rev syntax (`@`, `@~N`, branch, hex prefix, change-id prefix); working-copy scan honoring `.gitignore` + `.hacxignore`; `eol` policy (keep / lf) |
 | `hx-symbols` | tree-sitter tag queries for 17 languages; visibility (public / module / private), signatures, doc comments, call sites (plain / method / scoped) and imports per file (C, C++, C#, Go, Java, JS, TS, TSX, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, Swift); qualified names (`Parser::parse`, `net::Socket`); symbol diff that ignores moves and doesn't flag a class when only its methods changed |
 | `hx-git` | `git import` / `git export` through the `git` binary; incremental and SHA-preserving via `.hacx/git/map`; change id + intent in `Hacx-Change-Id` / `Hacx-Intent` trailers; adopts `eol=lf` when git uses autocrlf; adds `/.hacx/` to `.git/info/exclude`; refreshes git's index after exporting to the checked-out branch |
-| `hx-cli` | `init status diff commit log show origin why symbols branch config git daemon store cat`, all with `--json` |
+| `hx-cli` | `init status diff commit log show origin why symbols branch switch config git daemon store cat claim release who mark marks resume lane mcp`, all with `--json`; `--as <agent>` sets identity |
 | `hx-engine` | Logic shared by CLI and daemon: status/diff reports, commit, line origin (blame, first-parent, maps working-copy lines too), symbol history (`why`), project graph (imports resolved per language — Rust crates/modules, C headers → sibling sources, Python/JS/TS paths; call edges marked *resolved* or *name match*; parses cached by content id) |
 | `hxd` | Local daemon: HTTP JSON API + WebSocket `/api/events` on 127.0.0.1; token in `.hacx/daemon.json` + loopback Host check; file watcher (150 ms debounce) pushing `files_changed` (with symbol status vs HEAD) and `head_changed`; `/api/graph`, `/api/file`, `/api/symbols`, `/api/origin`, `/api/why`, `/api/log`; CORS only for the Studio origins |
+| `hx-engine` (phase 4) | `coord`: agent identity (`HX_AGENT` → lane agent → author); leases on `path` / `path::Symbol` (a file or type lease covers what is inside it), TTL-expiring, exclusive-create files, renew/force/release, commit and status check overlaps (`config leases warn|block`); marks with summary, next step, questions and the files/symbols in flight; `resume` context block. `checkout`: working-copy update that refuses to clobber local edits; `switch`. `lane`: create (branch `lane/<name>` + workspace), sync (fast-forward, or replay lane changes onto the new base keeping change ids when files are disjoint; otherwise a symbol-level overlap report and no rewrite), land (sync + fast-forward, updating the main working copy), remove (protects unlanded work) |
+| `hx-core` (phase 4) | Shared store vs per-workspace state: a lane's `.hacx/` holds only `lane.json`, `HEAD`, `index`; objects, refs, config, marks, leases resolve to the main store |
+| `hx mcp` | MCP server over stdio (protocol 2025-06-18): 15 tools (`hx_status`, `hx_diff`, `hx_log`, `hx_show`, `hx_origin`, `hx_why`, `hx_symbols`, `hx_commit`, `hx_claim`, `hx_release`, `hx_who`, `hx_mark`, `hx_resume`, `hx_lane`, `hx_switch`), each running `hx` itself so output is the compact CLI text (or `json: true`); optional `workspace` runs it in a lane; identity is `HX_AGENT` or `<client>#<pid>`. Register: `claude mcp add hacx -- hx mcp` |
+| `hxd` (phase 4) | `/api/coord` and `coord_changed` events (leases, lanes, marks); Studio shows lease locks per file, the holder in the header banner, and agents/leases/lanes in the top bar, all live |
 | `studio` | hacx Studio (React + Vite): **Map** — Cytoscape graph of files grouped by directory, import (solid) and call (pink, dashed when name-matched) arrows, click to focus a neighborhood; **Code** — Monaco with symbol-class gutter bars, header banner (signature, doc, calls/callers, last change), click a line number for its origin change; **History** — changes with the files and symbols each touched; live edits flash in the file list, map and editor |
 | `studio/src-tauri` | Desktop shell (Tauri 2): `open_repo` imports a git repo on first open, reuses a running `hxd` (daemon.json + ping) or starts one (`HACX_HXD`, next to the app, or `PATH`) and stops it on exit; recent repositories; strict CSP. Not a default workspace member: `cargo build -p hacx-studio`, or `npx tauri dev` in `studio/` |
 
@@ -169,5 +173,9 @@ Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git 
 - Symbol tier B (LSP call graphs) not started; C/C++ headers always parse as C++.
 - Windows has no exec bit: it is inherited from the last change.
 - `origin` follows first parents only and stops at renames; `why` without `--file` diffs every changed file per change (slow on long histories until hxd keeps a symbol index).
-- Studio is read-only; no lease identity yet, so live edits are not tinted per agent (phase 4).
+- Studio is read-only. Live edits are not attributed to an agent (file events carry no identity); leases are.
+- Lane sync replays only when both sides touched different files; same-file work is reported (with the symbols on each side) but merged in phase 5.
+- Leases are advisory and checked at commit/status time, not on every write; the race between two overlapping (not identical) claims is not closed.
+- `hx watch --symbol` (call-graph-aware notifications) is not built; agents can poll `hx status`/`hx who`, and hxd already streams `files_changed` with symbols plus `coord_changed`.
+- `hx origin` links a change to the mark written on its parent just before it; marks are not stored in change objects.
 - Builds & tags view and history heatmap are phase 6.

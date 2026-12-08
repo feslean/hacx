@@ -1,6 +1,6 @@
 //! Text/JSON rendering for CLI commands; logic lives in `hx-engine`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hx_core::change::{self, Change};
 use hx_core::{ObjectId, Repo, tree, worktree};
 use hx_engine::{FileReport, Side, change_report, flat_at, format_date, report, symbol_matches, symbol_patch};
@@ -71,11 +71,10 @@ pub fn log_cmd(repo: &Repo, tip: ObjectId, limit: Option<usize>, symbols: bool, 
             break;
         }
         let files = if symbols || symbol.is_some() { Some(change_report(repo, c)?) } else { None };
-        if let (Some(q), Some(fs)) = (symbol, &files) {
-            if !fs.iter().any(|f| f.symbols.iter().flatten().any(|s| symbol_matches(&s.path, q))) {
+        if let (Some(q), Some(fs)) = (symbol, &files)
+            && !fs.iter().any(|f| f.symbols.iter().flatten().any(|s| symbol_matches(&s.path, q))) {
                 continue;
             }
-        }
         entries.push(LogEntry {
             id: *id,
             change_id: &c.change_id,
@@ -188,7 +187,7 @@ pub fn origin_cmd(repo: &Repo, target: &str, at: Option<&str>, json: bool) -> Re
             let e = hx_core::tree::lookup(repo, c.tree, &path)?.ok_or_else(|| anyhow::anyhow!("{path} not in revision"))?;
             repo.get_kind(e.id, hx_core::ObjectKind::Blob)?
         }
-        Start::WorkingCopy => worktree::read_file(repo, &path)?,
+        Start::WorkingCopy => worktree::read_file(repo, &path).with_context(|| format!("reading {path}"))?,
     };
     let mut lines = blame::blame(repo, &path, start)?;
     if let Some((a, b)) = range {
@@ -201,17 +200,25 @@ pub fn origin_cmd(repo: &Repo, target: &str, at: Option<&str>, json: bool) -> Re
     };
     let mut meta: std::collections::BTreeMap<ObjectId, (Change, Option<String>)> = Default::default();
     for o in &lines {
-        if let Some(id) = o.change {
-            if !meta.contains_key(&id) {
-                meta.insert(id, (Change::load(repo, id)?, hx_git::git_sha_for(repo, id)?));
+        if let Some(id) = o.change
+            && let std::collections::btree_map::Entry::Vacant(e) = meta.entry(id) {
+                e.insert((Change::load(repo, id)?, hx_git::git_sha_for(repo, id)?));
             }
-        }
     }
+    // The context mark an agent left just before recording each change.
+    let all_marks = hx_engine::coord::marks(repo, None, None)?;
+    let mark_for = |c: &Change| {
+        let parent = c.parents.first().copied();
+        all_marks.iter().find(|m| m.head == parent && m.created <= c.timestamp + 5)
+    };
     if json {
         let ls: Vec<_> = lines.iter().map(|o| json!({ "line": o.line, "change": o.change, "orig_line": o.orig_line, "symbol": symbol_at(o.line) })).collect();
         let cs: serde_json::Map<String, serde_json::Value> = meta
             .iter()
-            .map(|(id, (c, g))| (id.to_hex(), json!({ "change_id": c.change_id, "author": c.author, "timestamp": c.timestamp, "summary": c.summary(), "intent": c.intent, "git": g })))
+            .map(|(id, (c, g))| {
+                let mark = mark_for(c).map(|m| json!({ "id": m.id, "agent": m.agent, "summary": m.summary, "next": m.next }));
+                (id.to_hex(), json!({ "change_id": c.change_id, "author": c.author, "timestamp": c.timestamp, "summary": c.summary(), "intent": c.intent, "git": g, "mark": mark }))
+            })
             .collect();
         println!("{}", json!({ "path": path, "lines": ls, "changes": cs }));
         return Ok(());
@@ -229,6 +236,9 @@ pub fn origin_cmd(repo: &Repo, target: &str, at: Option<&str>, json: bool) -> Re
                     println!("      {} ({}){}", c.summary(), &c.change_id[..12], g.as_ref().map(|g| format!(" git {}", &g[..12])).unwrap_or_default());
                     if let Some(i) = &c.intent {
                         println!("      intent: {i}");
+                    }
+                    if let Some(m) = mark_for(c) {
+                        println!("      mark {} ({}): {}", m.id, m.agent, m.summary);
                     }
                     if let Some(s) = symbol_at(o.line) {
                         println!("      in: {s}");
@@ -271,7 +281,7 @@ pub fn why_print(_repo: &Repo, symbol: &str, ev: &[hx_engine::history::SymbolEve
 
 pub fn daemon_cmd(repo: &Repo, action: &str, json: bool) -> Result<()> {
     use std::io::{Read, Write};
-    let path = repo.hacx_dir().join("daemon.json");
+    let path = repo.local_dir().join("daemon.json");
     let info: Option<serde_json::Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let Some(info) = info else {
         if json {

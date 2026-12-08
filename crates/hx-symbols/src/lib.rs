@@ -152,13 +152,12 @@ fn analyze_lang(lang: Lang, path: &str, src: &[u8]) -> Option<Analysis> {
         while let Some(n) = cur {
             if let Some(&i) = by_node.get(&n.id()) {
                 chain.push(defs[i].name.clone());
-            } else if let Some(field) = spec.containers.iter().find(|c| c.0 == n.kind()).map(|c| c.1) {
-                if let Some(t) = n.child_by_field_name(field).and_then(|f| f.utf8_text(src).ok()) {
+            } else if let Some(field) = spec.containers.iter().find(|c| c.0 == n.kind()).map(|c| c.1)
+                && let Some(t) = n.child_by_field_name(field).and_then(|f| f.utf8_text(src).ok()) {
                     // `Resolver<'a>` → `Resolver`
                     let t = t.split('<').next().unwrap_or(t);
                     chain.push(t.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
-            }
             cur = n.parent();
         }
         chain.reverse();
@@ -197,14 +196,13 @@ fn analyze_lang(lang: Lang, path: &str, src: &[u8]) -> Option<Analysis> {
         let mut it = cursor.matches(q, tree.root_node(), src);
         while let Some(m) = it.next() {
             for cap in m.captures() {
-                if Some(cap.index) == idx {
-                    if let Ok(t) = cap.node.utf8_text(src) {
+                if Some(cap.index) == idx
+                    && let Ok(t) = cap.node.utf8_text(src) {
                         let t = t.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>')).to_string();
                         if !t.is_empty() && !imports.contains(&t) {
                             imports.push(t);
                         }
                     }
-                }
             }
         }
     }

@@ -119,6 +119,7 @@ export type HxEvent =
   | { type: "hello" }
   | { type: "files_changed"; changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null }[] }
   | { type: "head_changed"; branch: string | null; head: string | null }
+  | { type: "coord_changed"; leases: import("./coord").Lease[]; lanes: import("./coord").LaneStatus[]; marks: import("./coord").Mark[] }
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };
 
@@ -144,6 +145,7 @@ export class Client {
   info = () => this.get<Info>("/api/info");
   status = () => this.get<Status>("/api/status");
   graph = () => this.get<Graph>("/api/graph");
+  coord = () => this.get<import("./coord").Coord>("/api/coord");
   file = (path: string, rev?: string) =>
     this.get<{ path: string; binary: boolean; text: string | null }>("/api/file", { path, rev });
   origin = (path: string, line?: number) => this.get<Origin>("/api/origin", { path, line });

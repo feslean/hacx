@@ -29,13 +29,11 @@ pub fn resolve(repo: &Repo, spec: &str) -> Result<ObjectId> {
     if let Ok(Some(id)) = repo.read_branch(spec) {
         return Ok(id);
     }
-    if spec.len() >= 4 && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
-        if let Ok(id) = repo.resolve_prefix(spec) {
-            if repo.get(id)?.0 == ObjectKind::Change {
+    if spec.len() >= 4 && spec.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(id) = repo.resolve_prefix(spec)
+            && repo.get(id)?.0 == ObjectKind::Change {
                 return Ok(id);
             }
-        }
-    }
     if spec.len() >= 4 && change::is_change_id_prefix(spec) {
         let heads: Vec<ObjectId> = repo.branches()?.into_iter().map(|b| b.1).chain(repo.head()?.id).collect();
         // walk() is newest-first, so the first match is the latest version.

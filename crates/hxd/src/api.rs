@@ -83,6 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/why", get(why))
         .route("/api/log", get(log))
         .route("/api/graph", get(graph))
+        .route("/api/coord", get(coord))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -103,7 +104,7 @@ fn cors() -> tower_http::cors::CorsLayer {
         "http://127.0.0.1:1420",
     ];
     tower_http::cors::CorsLayer::new()
-        .allow_origin(origins.map(|o| HeaderValue::from_static(o)).to_vec())
+        .allow_origin(origins.map(HeaderValue::from_static).to_vec())
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([HeaderName::from_static("x-hacx-token"), header::CONTENT_TYPE])
 }
@@ -280,7 +281,18 @@ async fn graph(State(s): State<Arc<AppState>>) -> ApiResult {
         let work = worktree::scan(repo, false)?;
         let mut cache = st.analyses.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cache poisoned".into()))?;
         let g = hx_engine::graph::build(repo, &work, &mut cache)?;
-        Ok(serde_json::to_value(g).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+        serde_json::to_value(g).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
+}
+
+/// Coordination state: live leases, lanes with progress, latest marks.
+async fn coord(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::{coord, lane};
+        let lanes: Vec<_> = lane::list(repo)?.iter().map(|l| lane::status(repo, &l.name)).collect::<anyhow::Result<_>>()?;
+        let marks: Vec<_> = coord::marks(repo, None, None)?.into_iter().take(30).collect();
+        Ok(json!({ "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks, "lane": repo.lane() }))
     })
     .await
 }

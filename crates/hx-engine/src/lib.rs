@@ -1,8 +1,11 @@
 //! hacx engine: operations shared by the `hx` CLI and the `hxd` daemon.
 
 pub mod blame;
+pub mod checkout;
+pub mod coord;
 pub mod graph;
 pub mod history;
+pub mod lane;
 
 use std::path::{Component, PathBuf};
 
@@ -105,6 +108,9 @@ pub struct CommitOut {
     pub parents: Vec<ObjectId>,
     pub files: usize,
     pub symbols: usize,
+    /// Other holders' leases this commit overlapped (policy `warn`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lease_warnings: Vec<String>,
 }
 
 pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: Option<String>, amend: bool) -> Result<CommitOut> {
@@ -128,6 +134,16 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
     }
     let files = report(repo, &Side::Tree(&base), &Side::Tree(&work), true)?;
     let symbols = files.iter().map(|f| f.symbols.as_ref().map_or(0, Vec::len)).sum();
+    let me = coord::agent(repo);
+    let contested: Vec<String> = coord::lease_conflicts(repo, &me, &coord::touched(&files))?
+        .into_iter()
+        .map(|(t, l)| format!("{t} is leased by {} ({} left)", l.holder, format_age(l.remaining())))
+        .collect();
+    if !contested.is_empty() && repo.config().leases == hx_core::LeasePolicy::Block {
+        bail!("commit touches leased code (policy: block):
+  {}", contested.join("
+  "));
+    }
 
     let (timestamp, tz_offset) = change::now();
     let c = Change {
@@ -142,7 +158,7 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
     };
     let id = c.store(repo)?;
     repo.update_head(id)?;
-    Ok(CommitOut { id, change_id: c.change_id, parents, files: files.len(), symbols })
+    Ok(CommitOut { id, change_id: c.change_id, parents, files: files.len(), symbols, lease_warnings: contested })
 }
 
 pub fn resolve_author(repo: &Repo, explicit: Option<String>) -> String {
@@ -198,6 +214,17 @@ pub fn display_path(p: PathBuf) -> PathBuf {
 }
 
 /// Unix seconds → "YYYY-MM-DD HH:MM" (civil calendar, no tz database).
+/// `45s`, `12m`, `3h`, `2d`.
+pub fn format_age(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
 pub fn format_date(t: i64) -> String {
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);

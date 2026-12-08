@@ -132,7 +132,7 @@ impl StatCache {
     }
 
     fn path(repo: &Repo) -> std::path::PathBuf {
-        repo.hacx_dir().join("index")
+        repo.local_dir().join("index")
     }
 
     fn load(repo: &Repo) -> StatCache {

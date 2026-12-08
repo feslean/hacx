@@ -8,6 +8,7 @@
 //! - `files_changed`: `{ changes: [{ path, edit: added|modified|deleted, vs_head: FileReport|null }] }`
 //!   where `vs_head` is the file's full status against HEAD, symbols included.
 //! - `head_changed`: `{ branch, head }` after a commit, amend or branch switch.
+//! - `coord_changed`: `{ leases, lanes, marks }` when a lease, mark or lane changes.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -33,19 +34,34 @@ pub fn start(state: Arc<AppState>) -> Result<notify::RecommendedWatcher> {
     Ok(watcher)
 }
 
-fn is_relevant(root: &Path, p: &Path) -> (bool, bool) {
-    // (working-copy relevant, head relevant)
-    let Ok(rel) = p.strip_prefix(root) else { return (false, false) };
-    let mut comps = rel.components().map(|c| c.as_os_str().to_string_lossy());
-    match comps.next().as_deref() {
-        Some(".git") => (false, false),
-        Some(".hacx") => {
-            let next = comps.next();
-            (false, matches!(next.as_deref(), Some("HEAD") | Some("refs")))
-        }
-        Some(_) => (true, false),
-        None => (false, false),
+#[derive(Default, Clone, Copy)]
+struct Touched {
+    work: bool,
+    head: bool,
+    coord: bool,
+}
+
+fn is_relevant(root: &Path, p: &Path) -> Touched {
+    let Ok(rel) = p.strip_prefix(root) else { return Touched::default() };
+    let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    match comps.first().map(String::as_str) {
+        Some(".git") | None => Touched::default(),
+        Some(".hacx") => match comps.get(1).map(String::as_str) {
+            Some("HEAD" | "refs") => Touched { head: true, ..Default::default() },
+            Some("leases" | "marks") => Touched { coord: true, ..Default::default() },
+            // The registry (lanes/<name>.json), not files inside lane workspaces.
+            Some("lanes") => Touched { coord: comps.len() == 3 && comps[2].ends_with(".json"), ..Default::default() },
+            _ => Touched::default(),
+        },
+        Some(_) => Touched { work: true, ..Default::default() },
     }
+}
+
+fn coord_event(repo: &Repo) -> Result<String> {
+    use hx_engine::{coord, lane};
+    let lanes: Vec<_> = lane::list(repo)?.iter().map(|l| lane::status(repo, &l.name)).collect::<Result<_>>()?;
+    let marks: Vec<_> = coord::marks(repo, None, None)?.into_iter().take(30).collect();
+    Ok(json!({ "type": "coord_changed", "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks }).to_string())
 }
 
 fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) {
@@ -57,13 +73,14 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
     loop {
         // Wait for the first event, then collect until things go quiet.
         let Ok(first) = rx.recv() else { return };
-        let (mut work, mut head) = (false, false);
+        let (mut work, mut head, mut coord) = (false, false, false);
         let mut note = |ev: notify::Result<notify::Event>| {
             if let Ok(ev) = ev {
                 for p in &ev.paths {
-                    let (w, h) = is_relevant(&root, p);
-                    work |= w;
-                    head |= h;
+                    let t = is_relevant(&root, p);
+                    work |= t.work;
+                    head |= t.head;
+                    coord |= t.coord;
                 }
             }
         };
@@ -74,21 +91,28 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
 
         // Re-open each round so config changes (eol, user) are picked up.
         let Ok(repo) = state.repo() else { continue };
-        if head {
-            if let Ok(h) = repo.head() {
-                if Some(&h) != last_head.as_ref() {
+        if head
+            && let Ok(h) = repo.head()
+                && Some(&h) != last_head.as_ref() {
                     let _ = state.events.send(json!({ "type": "head_changed", "branch": h.branch, "head": h.id }).to_string());
                     last_head = Some(h);
                     // A commit changes every file's status vs HEAD: let clients refresh.
                     work = true;
                 }
+        if coord {
+            match coord_event(&repo) {
+                Ok(ev) => {
+                    let _ = state.events.send(ev);
+                }
+                Err(e) => {
+                    let _ = state.events.send(json!({ "type": "error", "error": format!("{e:#}") }).to_string());
+                }
             }
         }
-        if work {
-            if let Err(e) = rescan(&state, &repo, &mut last_scan) {
+        if work
+            && let Err(e) = rescan(&state, &repo, &mut last_scan) {
                 let _ = state.events.send(json!({ "type": "error", "error": format!("{e:#}") }).to_string());
             }
-        }
     }
 }
 

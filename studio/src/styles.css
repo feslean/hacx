@@ -219,3 +219,29 @@ input { font: inherit; }
 .recent button:hover { background: var(--panel-2); }
 .error { color: var(--c-removed); margin-top: 12px; white-space: pre-wrap; font-size: 12.5px; }
 .empty { padding: 20px; color: var(--faint); text-align: center; }
+
+/* ---- agent coordination ---------------------------------------------- */
+.chip.agents {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: help;
+}
+.agent-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: 0 0 6px currentColor;
+}
+.file .lock {
+  font-size: 10px;
+  margin-left: auto;
+  margin-right: 6px;
+}
+.banner .lease {
+  margin: 6px 0 2px;
+  padding: 4px 8px;
+  border-left: 3px solid;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+}

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { authorName, baseName, CLASS_LABEL, fmtDate, symbolClass, type Client, type FileNode, type Graph, type Symbol, type SymbolEvent } from "../api";
 import type { Nav } from "../App";
+import { agentColor, leasesOn, leftOf, useCoord } from "../coord";
 
 interface Props {
   client: Client;
@@ -22,6 +23,7 @@ interface Rel {
 /** Function header banner: what the selected API is, what it calls, who calls it. */
 export default function Banner({ client, file, symbol, graph, onNavigate, onClose }: Props) {
   const cls = symbolClass(symbol);
+  const leases = leasesOn(useCoord(), `${file.path}::${symbol.path}`);
   const [last, setLast] = useState<SymbolEvent | null | undefined>(undefined);
 
   useEffect(() => {
@@ -71,6 +73,12 @@ export default function Banner({ client, file, symbol, graph, onNavigate, onClos
         <span className="kchip faint">{symbol.kind}</span>
         <span className="faint mono" style={{ fontSize: 11.5 }}>L{symbol.start_line}–{symbol.end_line}</span>
       </div>
+      {leases.map((l) => (
+        <div key={l.target} className="lease" style={{ borderColor: agentColor(l.holder) }}>
+          🔒 <b style={{ color: agentColor(l.holder) }}>{l.holder}</b> holds <span className="mono">{l.target}</span> · {leftOf(l)} left
+          {l.note && <span className="faint"> — {l.note}</span>}
+        </div>
+      ))}
       {symbol.signature && <div className="sig">{symbol.signature}</div>}
       {symbol.doc ? <div className="doc">{symbol.doc}</div> : <div className="doc faint">No doc comment.</div>}
       <div className="rels">

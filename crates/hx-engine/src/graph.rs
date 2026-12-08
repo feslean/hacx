@@ -298,11 +298,10 @@ pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<
         if let Some((int, _)) = imports.get(path) {
             for t in int {
                 v.insert(t.clone());
-                if is_header(t) {
-                    if let Some(srcs) = sources_by_stem.get(&(dir(t).to_string(), stem(t).to_string())) {
+                if is_header(t)
+                    && let Some(srcs) = sources_by_stem.get(&(dir(t).to_string(), stem(t).to_string())) {
                         v.extend(srcs.iter().cloned());
                     }
-                }
             }
         }
         v

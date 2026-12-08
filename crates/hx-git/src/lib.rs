@@ -372,12 +372,12 @@ pub fn export(repo: &Repo, git_dir: &Path, tip: ObjectId, git_branch: &str) -> R
         let c = &new[id];
         let flat = tree::read_flat(repo, c.tree)?;
         for f in flat.values() {
-            if !blob_marks.contains_key(&f.id) {
+            if let std::collections::hash_map::Entry::Vacant(e) = blob_marks.entry(f.id) {
                 let data = repo.get_kind(f.id, ObjectKind::Blob)?;
                 write!(w, "blob\nmark :{next_mark}\ndata {}\n", data.len())?;
                 w.write_all(&data)?;
                 w.write_all(b"\n")?;
-                blob_marks.insert(f.id, next_mark);
+                e.insert(next_mark);
                 next_mark += 1;
             }
         }
@@ -422,11 +422,10 @@ pub fn export(repo: &Repo, git_dir: &Path, tip: ObjectId, git_branch: &str) -> R
     if let Ok(s) = fs::read_to_string(&marks_file) {
         let by_mark: HashMap<usize, ObjectId> = marks.iter().map(|(id, m)| (*m, *id)).collect();
         for line in s.lines() {
-            if let Some((m, sha)) = line.split_once(' ') {
-                if let Some(id) = m.trim_start_matches(':').parse().ok().and_then(|m: usize| by_mark.get(&m)) {
+            if let Some((m, sha)) = line.split_once(' ')
+                && let Some(id) = m.trim_start_matches(':').parse().ok().and_then(|m: usize| by_mark.get(&m)) {
                     map.add(*id, sha.to_string());
                 }
-            }
         }
         let _ = fs::remove_file(&marks_file);
     }

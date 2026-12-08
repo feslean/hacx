@@ -8,6 +8,7 @@ import MapView from "./components/MapView";
 import CodeView from "./components/CodeView";
 import SymbolPanel from "./components/SymbolPanel";
 import HistoryView from "./components/HistoryView";
+import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
 
 export interface Nav {
   path: string;
@@ -33,6 +34,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   // path -> time of last live edit (drives pulses and line flashes)
   const [liveEdits, setLiveEdits] = useState<Map<string, number>>(new Map());
   const [revision, setRevision] = useState(0);
+  const [coord, setCoord] = useState<Coord>(EMPTY_COORD);
 
   const refresh = useCallback(async () => {
     try {
@@ -48,7 +50,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
 
   useEffect(() => {
     refresh();
-  }, [refresh]);
+    client.coord().then(setCoord).catch(() => {});
+  }, [refresh, client]);
 
   // Live events: debounce refreshes, remember which files were just edited.
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -63,6 +66,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           });
           setRevision((r) => r + 1);
         }
+        if (e.type === "coord_changed") setCoord({ leases: e.leases, lanes: e.lanes, marks: e.marks });
+        if (e.type === "lagged") client.coord().then(setCoord).catch(() => {});
         if (e.type === "files_changed" || e.type === "head_changed" || e.type === "lagged") {
           clearTimeout(timer.current);
           timer.current = setTimeout(refresh, 350);
@@ -115,6 +120,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
 
   const showRight = view !== "history";
   return (
+    <CoordContext.Provider value={coord}>
     <div className="app">
       <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={status} onClose={inTauri() ? onClose : undefined} />
       <div className={`main ${showRight ? "" : "no-right"}`}>
@@ -140,6 +146,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         )}
       </div>
     </div>
+    </CoordContext.Provider>
   );
 }
 
