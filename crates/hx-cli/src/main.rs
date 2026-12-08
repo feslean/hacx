@@ -30,7 +30,7 @@ fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
        Follow the precedent; it shows every file such a change has to touch.
   2. hx code <FILE::NAME> <FILE::NAME> ...   everything else you need, in ONE call
        (also FILE:LINE or a bare NAME). hx precedent FILE::NAME for another recipe.
-  3. hx edit <<'EOF' ... EOF   ALL edits AND new files in ONE call (format below).
+  3. hx edit <<'EOF' ... EOF   ALL edits AND new files in ONE call (format: hx edit --help).
        Use it instead of your editor/Write tools: 10 edits there are 10 calls (plus a
        Read before each); here they are one, anchored by definition name, so no Read
        is needed. Nothing is written unless every edit applies: fix the one named
@@ -50,10 +50,44 @@ pub(crate) const BRIEF_WORKFLOW: &str = "\
 VERSION CONTROL: this repository uses hacx (hx). For a coding task, fewer and bigger calls save tokens:
   1. hx explore <6-10 words from the task>: code, tests, rules, memory and a precedent change in one answer
   2. hx code FILE::NAME FILE::NAME ...: every other definition you need, in one call
-  3. hx edit: every edit and new file in one call, anchored by definition name (format: hx --help);
+  3. hx edit: every edit and new file in one call, anchored by definition name (format: hx edit --help);
      it prints the changed lines, so no diff, status or Read is needed to check them
   4. the project's own steps, then hx commit -m \"msg\" and, in the same call,
      hx remember \"what the next agent should know\" --about FILE::NAME";
+
+/// `hx edit --help`: the script format with an example, so an agent that
+/// cut the main help short can still find it in one call.
+const EDIT_FORMAT: &str = "\
+Script format (stdin, or -f FILE). Ops start with `@@`; all apply or none:
+  @@ create FILE                   the whole new file follows
+  @@ append FILE                   lines to add at the end of FILE
+  @@ insert-after FILE::NAME       lines to add after that definition
+  @@ insert-before FILE::NAME      lines to add before it
+  @@ replace FILE::NAME            the whole new definition follows
+  @@ delete FILE::NAME             remove that definition
+  @@ change FILE::NAME             one or more blocks:  <<<  old text  ===  new text  >>>
+  @@ change FILE                   the same, anywhere in the file
+The old text of a change must occur once in that definition (or file): whole lines or
+part of one, like an editor's replace; indentation may differ. On a miss the error names
+the op and shows the closest text to copy; nothing is written. On success hx edit prints
+every changed line, so no diff, status or Read is needed to check it.
+
+Example:
+  hx edit <<'EOF'
+  @@ change src/notes.gd::add
+  <<<
+  \tlist.append(row)
+  ===
+  \tlist.append(row)
+  \tlist = list.slice(-20)
+  >>>
+  @@ insert-after src/notes.gd::add
+
+  static func clear(list: Array) -> void:
+  \tlist.clear()
+  @@ create tests/test_clear.gd
+  extends SceneTree
+  EOF";
 
 const AGENT_GUIDE: &str = "\
 Reading code:
@@ -254,7 +288,8 @@ enum Cmd {
         budget: usize,
     },
     /// Apply a batch of symbol-anchored edits from stdin (or -f), all or
-    /// nothing. See `hx --help` for the format.
+    /// nothing (format: hx edit --help).
+    #[command(after_help = EDIT_FORMAT)]
     Edit {
         /// Read the script from this file instead of stdin.
         #[arg(short = 'f', long)]
