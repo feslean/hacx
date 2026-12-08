@@ -1,0 +1,23 @@
+# rtk (https://github.com/rtk-ai/rtk) filter for the hacx CLI.
+#
+# hx output is already compact (symbol-level status/diff, grouped grep,
+# single-definition code). This filter only drops what is noise in an
+# agent's context and lets `rtk gain` count hx runs:
+#   - blank lines and ANSI colors
+#   - git-import progress lines (hx follows git by itself)
+#   - anything past 600 lines (hx grep/code cap themselves well below that)
+#
+# Install: append this file to your user-global filters
+#   Windows: %APPDATA%\rtk\filters.toml
+#   Linux:   ~/.config/rtk/filters.toml
+#   macOS:   ~/Library/Application Support/rtk/filters.toml
+# or copy it to <project>/.rtk/filters.toml and run `rtk trust` there.
+# Then run hx as `rtk hx <args>`. (rtk's Claude Code hook rewrites only the
+# commands built into rtk, so it does not prefix hx by itself.)
+
+[filters.hx]
+description = "hacx CLI: drop blank lines, colors and import progress"
+match_command = '(^|[\\/])hx(\.exe)?(\s|$)'
+strip_ansi = true
+strip_lines_matching = ['^\s*$', '^hx: importing git history']
+max_lines = 600

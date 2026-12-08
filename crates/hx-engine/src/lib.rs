@@ -4,6 +4,7 @@ pub mod blame;
 pub mod builds;
 pub mod checkout;
 pub mod gitsync;
+pub mod nav;
 pub mod coord;
 pub mod graph;
 pub mod heat;

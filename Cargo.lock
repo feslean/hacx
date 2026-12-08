@@ -1725,6 +1725,7 @@ dependencies = [
  "hx-core",
  "hx-git",
  "hx-symbols",
+ "regex",
  "serde",
  "serde_json",
  "similar",

@@ -201,3 +201,64 @@ fn headers_pick_c_or_cpp() {
     assert_eq!(language_for("inc/geo.h", cpp), Some(Lang::Cpp));
     assert_eq!(language_for("inc/geo.hpp", c), Some(Lang::Cpp));
 }
+
+#[test]
+fn gdscript_by_indentation() {
+    let src = "extends Node\r\n\
+const NotesScript = preload(\"res://scripts/notes.gd\")\r\n\
+const KEEP := 50  # per pet\r\n\
+const WORDS := [\"a\",\r\n\
+\t\"b # not a comment\"]\r\n\
+signal tickled(times: int)\r\n\
+@onready var _panel: Control = $Panel\r\n\
+\r\n\
+## Called on every hand event.\r\n\
+## Second doc line.\r\n\
+func _hand_event(ev: String,\r\n\
+\t\tday: int) -> void:\r\n\
+\tvar n := 1\r\n\
+\tif ev == \"tickle\":\r\n\
+\t\tNotesScript.note(_panel, ev)\r\n\
+\t\t_bump(n)\r\n\
+\t# trailing comment\r\n\
+\r\n\
+static func _bump(n: int) -> int:\r\n\
+\treturn n + 1\r\n\
+\r\n\
+class Inner extends RefCounted:\r\n\
+\tvar x := 0\r\n\
+\tfunc poke() -> void:\r\n\
+\t\tx += 1\r\n\
+\t\tvar f := func(): return 1\r\n\
+\r\n\
+func last():\r\n\
+\tpass\r\n";
+    let a = crate::analyze("scripts/main.gd", src.as_bytes()).unwrap();
+    let got: Vec<String> = a.symbols.iter().map(|s| format!("{} {} {}-{}", s.kind, s.path, s.start_line, s.end_line)).collect();
+    assert_eq!(
+        got,
+        vec![
+            "constant NotesScript 2-2",
+            "constant KEEP 3-3",
+            "constant WORDS 4-5",
+            "signal tickled 6-6",
+            "variable _panel 7-7",
+            "function _hand_event 11-16",
+            "function _bump 19-20",
+            "class Inner 22-26",
+            "variable Inner.x 23-23",
+            "method Inner.poke 24-26",
+            "function last 28-29",
+        ]
+    );
+    let he = a.symbols.iter().find(|s| s.name == "_hand_event").unwrap();
+    assert_eq!(he.signature, "func _hand_event(ev: String, day: int) -> void");
+    assert_eq!(he.doc.as_deref(), Some("Called on every hand event.\nSecond doc line."));
+    assert_eq!(he.visibility, crate::Visibility::Private);
+    assert_eq!(a.symbols.iter().find(|s| s.name == "last").unwrap().visibility, crate::Visibility::Public);
+    let calls: Vec<String> = a.calls.iter().map(|c| format!("{}:{:?}:{}", c.name, c.style, c.from.as_deref().unwrap_or("-"))).collect();
+    assert!(calls.contains(&"note:Scoped:_hand_event".to_string()), "{calls:?}");
+    assert!(calls.contains(&"_bump:Plain:_hand_event".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("_hand_event:") || c.starts_with("tickled:")), "{calls:?}");
+    assert_eq!(a.imports, vec!["res://scripts/notes.gd".to_string()]);
+}

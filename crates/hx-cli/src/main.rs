@@ -20,8 +20,21 @@ use serde_json::json;
 
 use hx_engine::Side;
 
+const AGENT_GUIDE: &str = "\
+Reading code (fewer tokens than grep/cat):
+  hx grep <regex> [path...]   hits grouped by the function/class they are in (-w word, -i, -F literal)
+  hx symbols <file> [-g text] outline: every definition with its line range
+  hx code <file>::<name>      one definition's source (also <file>:<line>, or just <name>)
+  Big files: outline or grep first, then hx code; read whole files only when small.
+Changing code:
+  hx status                   changed files and the symbols changed in each
+  hx diff [path...]           diff vs the last change (--stat for a summary, -s <symbol>)
+  hx commit -m \"msg\"          record every change in the working copy (no staging step)
+  hx log -n 5                 recent changes
+In a git repository hx follows git by itself: no import step.";
+
 #[derive(Parser)]
-#[command(name = "hx", version, about = "hacx: version control for humans and agents")]
+#[command(name = "hx", version, about = "hacx: version control for humans and agents", after_help = AGENT_GUIDE)]
 struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -50,6 +63,7 @@ enum Cmd {
     /// Show differences. No revs: last change → working copy.
     /// One rev: rev → working copy. Two revs: rev → rev.
     Diff {
+        /// Revisions (at most two), then paths to limit the diff to.
         revs: Vec<String>,
         /// Only show changes inside this symbol (qualified or bare name).
         #[arg(long, short)]
@@ -122,12 +136,47 @@ enum Cmd {
         #[arg(value_parser = ["status", "stop"], default_value = "status")]
         action: String,
     },
-    /// List the symbols defined in a file.
+    /// List the symbols defined in a file (an outline with line ranges).
     Symbols {
         file: String,
         /// Read the file from this revision instead of the working copy.
         #[arg(long, short)]
         rev: Option<String>,
+        /// Only symbols whose qualified name contains this text (any case).
+        #[arg(long, short)]
+        grep: Option<String>,
+        /// Only these kinds (function, method, class, variable, constant, …).
+        #[arg(long, short, value_delimiter = ',')]
+        kind: Vec<String>,
+    },
+    /// Search the working copy; hits are grouped by the definition they are in.
+    Grep {
+        /// Regular expression (or literal text with -F).
+        pattern: String,
+        /// Files or folders to search (default: everything).
+        paths: Vec<String>,
+        #[arg(short = 'i', long)]
+        ignore_case: bool,
+        /// Whole words only.
+        #[arg(short = 'w', long)]
+        word: bool,
+        /// Literal text, not a regex.
+        #[arg(short = 'F', long)]
+        fixed: bool,
+        /// Hits shown at most.
+        #[arg(long, default_value_t = 80)]
+        max: usize,
+        /// Hits shown at most per file.
+        #[arg(long, default_value_t = 25)]
+        per_file: usize,
+    },
+    /// Print one definition's source: FILE::NAME, FILE:LINE or NAME.
+    Code {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Lines shown at most per definition.
+        #[arg(long, default_value_t = 400)]
+        max_lines: usize,
     },
     /// List branches, or create one at a revision.
     Branch {
@@ -657,8 +706,21 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Diff { revs, symbol, stat, context } => {
             let repo = open()?;
-            let work;
-            let (old_flat, new_side_flat);
+            // Arguments that aren't revisions but exist on disk are paths (like git).
+            let args = revs;
+            let (mut revs, mut paths): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+            let mut after_dashes = false;
+            for a in args {
+                if a == "--" {
+                    after_dashes = true;
+                } else if after_dashes || (rev::resolve(&repo, &a).is_err() && std::path::Path::new(&a).exists()) {
+                    paths.push(hx_engine::repo_rel(&repo, &a)?);
+                } else {
+                    revs.push(a);
+                }
+            }
+            let mut work;
+            let (mut old_flat, mut new_side_flat);
             match revs.as_slice() {
                 [] => {
                     old_flat = hx_engine::flat_at(&repo, repo.head()?.id)?;
@@ -676,6 +738,14 @@ fn run(cli: Cli) -> Result<()> {
                     work = Default::default();
                 }
                 _ => bail!("diff takes at most two revisions"),
+            }
+            if !paths.is_empty() {
+                let keep = |p: &String| paths.iter().any(|s| s.is_empty() || p == s || p.strip_prefix(s.as_str()).is_some_and(|r| r.starts_with('/')));
+                old_flat.retain(|p, _| keep(p));
+                work.retain(|p, _| keep(p));
+                if let Some(f) = new_side_flat.as_mut() {
+                    f.retain(|p, _| keep(p));
+                }
             }
             let new_side = match &new_side_flat {
                 Some(f) => Side::Tree(f),
@@ -753,7 +823,25 @@ fn run(cli: Cli) -> Result<()> {
             ops::daemon_cmd(&repo, &action, json)?;
         }
 
-        Cmd::Symbols { file, rev: at } => {
+        Cmd::Grep { pattern, paths, ignore_case, word, fixed, max, per_file } => {
+            let repo = open()?;
+            let paths = paths.iter().map(|p| hx_engine::repo_rel(&repo, p)).collect::<Result<Vec<_>>>()?;
+            let opts = hx_engine::nav::GrepOpts { pattern, paths, ignore_case, word, fixed, max, per_file };
+            let out = hx_engine::nav::grep(&repo, &opts)?;
+            emit(json, serde_json::to_value(&out)?, || hx_engine::nav::grep_text(&out));
+        }
+
+        Cmd::Code { targets, max_lines } => {
+            let repo = open()?;
+            let mut all = Vec::new();
+            for t in &targets {
+                let t = hx_engine::nav::Target::parse(t, |p| hx_engine::repo_rel(&repo, p))?;
+                all.extend(hx_engine::nav::code(&repo, &t, max_lines)?);
+            }
+            emit(json, serde_json::to_value(&all)?, || hx_engine::nav::code_text(&all));
+        }
+
+        Cmd::Symbols { file, rev: at, grep, kind } => {
             let repo = open()?;
             let file = hx_engine::repo_rel(&repo, &file)?;
             let data = match at {
@@ -764,7 +852,9 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 None => hx_core::worktree::read_file(&repo, &file).with_context(|| format!("reading {file}"))?,
             };
-            let a = hx_symbols::analyze(&file, &data).with_context(|| format!("no symbol support for {file}"))?;
+            let mut a = hx_symbols::analyze(&file, &data).with_context(|| format!("no symbol support for {file}"))?;
+            let filtered = grep.is_some() || !kind.is_empty();
+            a.symbols = hx_engine::nav::outline(&a.symbols, &kind, grep.as_deref());
             if json {
                 println!("{}", json!({ "file": file, "analysis": a }));
             } else {
@@ -776,7 +866,7 @@ fn run(cli: Cli) -> Result<()> {
                     };
                     println!("{:>5}-{:<5} {:<4} {:<10} {}", s.start_line, s.end_line, vis, s.kind, s.path);
                 }
-                if !a.imports.is_empty() {
+                if !a.imports.is_empty() && !filtered {
                     println!("imports: {}", a.imports.join(", "));
                 }
             }

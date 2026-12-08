@@ -11,6 +11,8 @@ pub enum Lang {
     C,
     Cpp,
     CSharp,
+    /// Godot's GDScript: no grammar, see `gdscript.rs`.
+    GdScript,
     Go,
     Java,
     JavaScript,
@@ -118,6 +120,7 @@ pub fn language_for_path(path: &str) -> Option<Lang> {
         // Headers are parsed as C++: a superset that handles both in practice.
         "h" | "hh" | "hpp" | "hxx" | "h++" | "cc" | "cpp" | "cxx" | "c++" | "ino" | "ipp" | "tpp" => Lang::Cpp,
         "cs" => Lang::CSharp,
+        "gd" => Lang::GdScript,
         "go" => Lang::Go,
         "java" => Lang::Java,
         "js" | "mjs" | "cjs" | "jsx" => Lang::JavaScript,
@@ -218,7 +221,7 @@ fn import_query(lang: Lang) -> &'static str {
         Lang::CSharp => "(using_directive (qualified_name) @path) (using_directive (identifier) @path)",
         Lang::Kotlin => "(import (qualified_identifier) @path)",
         Lang::Php => "(namespace_use_clause (qualified_name) @path)",
-        Lang::Lua | Lang::Ruby | Lang::Shell | Lang::Swift | Lang::Scala => "",
+        Lang::Lua | Lang::Ruby | Lang::Shell | Lang::Swift | Lang::Scala | Lang::GdScript => "",
     }
 }
 
@@ -229,6 +232,7 @@ const CPP_EXTRA: &str = r#"
 fn build(lang: Lang) -> Option<Spec> {
     let ts_js = || format!("{}\n{}", tree_sitter_javascript::TAGS_QUERY, tree_sitter_typescript::TAGS_QUERY);
     let (language, queries, containers, separator): (Language, Vec<String>, &'static [(&str, &str)], &str) = match lang {
+        Lang::GdScript => return None, // scanned by gdscript.rs, no grammar
         Lang::C => (
             tree_sitter_c::LANGUAGE.into(),
             vec![format!("{}\n{C_EXTRA}", tree_sitter_c::TAGS_QUERY), tree_sitter_c::TAGS_QUERY.into()],

@@ -131,7 +131,7 @@ pub fn visibility(lang: Lang, path: &str, kind: &str, node: Node, name_node: Nod
         Lang::Lua => {
             if has_word(head, "local") { Private } else { Public }
         }
-        Lang::Ruby | Lang::Shell => {
+        Lang::Ruby | Lang::Shell | Lang::GdScript => {
             if name.starts_with('_') { Private } else { Public }
         }
     }

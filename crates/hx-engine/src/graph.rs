@@ -233,6 +233,27 @@ impl<'a> Resolver<'a> {
                 s.extend(self.suffix(&format!("{p}.kt")));
                 s
             }
+            Lang::GdScript => {
+                // `res://` is the folder holding project.godot (the nearest above `from`).
+                if let Some(rest) = imp.strip_prefix("res://") {
+                    let mut base = d.to_string();
+                    loop {
+                        let proj = if base.is_empty() { "project.godot".to_string() } else { format!("{base}/project.godot") };
+                        if self.has(&proj) {
+                            return self.first([join(&base, rest)]);
+                        }
+                        if base.is_empty() {
+                            break;
+                        }
+                        base = dir(&base).to_string();
+                    }
+                    let mut s = self.suffix(rest);
+                    s.truncate(1);
+                    s
+                } else {
+                    self.first([join(d, imp)])
+                }
+            }
             _ => vec![],
         }
     }

@@ -157,6 +157,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 7 ✅ | Close the known gaps: renames everywhere, LSP call hierarchy, writable Studio, attributed live edits and `hx watch`, marks in changes, exec bit on Windows, wider build-condition coverage, git tag import, CI |
 | 8 ✅ | Online: `hxhub`, push/fetch/pull/clone, live presence across machines, Studio organization view and live editor badges |
 | 8.1 ✅ | Automatic git following (no import step), 2× faster import, tracked-but-ignored files |
+| 8.2 ✅ | Token-cheap code reading for agents (`hx grep`, `hx code`, outline filters), GDScript, `hx diff <path>`, rtk filter |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -234,6 +235,15 @@ Verified on one machine with a hub and three workspaces (alice; bob with agent `
 | CLI | Progress on stderr (`hx: importing git history n/total`), one line when something was picked up (`hx: imported 2 git commit(s); main moved to …`); `hx config git_sync on|off`; `hx log | head` no longer panics on the closed pipe |
 
 Verified on a large real repository (800+ commits): a fresh `git clone` with only `hxd` started shows the import progress in Studio, then branch `beta` at the same tip as a manual import with a clean working copy; a `git commit` made in the clone appears in Studio within a few seconds.
+
+**Phase 8.2** (agents read less):
+
+| Area | Contents |
+|---|---|
+| `hx-engine::nav` | `hx grep <regex> [path…]` (`-w`, `-i`, `-F`): hits grouped by the innermost definition they fall in (`function _hand_event 5381-5412`), lines trimmed to 160 chars, capped (80 total, 25 per file) with a count of what was left out. `hx code FILE::NAME` / `FILE:LINE` / `NAME`: one definition's numbered source (400 lines max, then a count), ambiguous names list every match, a miss suggests similar names. `hx symbols FILE -g TEXT -k KIND` filters the outline |
+| GDScript | `hx-symbols::gdscript`: no tree-sitter grammar; a line scan over the source with strings and comments masked finds `func` (function / method in an inner class), `class`, `signal`, `enum`, file- and class-level `const`/`var`; extents by indentation (a definition ends at the next statement indented no deeper; bracketed and `\` continuation lines don't count); `#`/`##` doc comments above; `_name` is private; calls (plain, `obj.m()` method, `Type.f()` scoped); imports from `preload`/`load`/`extends "…"`, resolved from `res://` (the folder holding `project.godot`) on the map. A 21 k-line file takes ~0.6 s |
+| CLI | `hx diff` takes paths after its revisions (git style, `--` to force); `hx --help` ends with a short guide for agents |
+| rtk | `integrations/rtk/filters.toml`: an rtk filter for `rtk hx …` (blank lines, colors, import progress, 600-line cap) so rtk tracks hx. rtk's Claude Code hook (0.38) rewrites only commands built into rtk, so `hx` is not prefixed automatically; hx output is compact on its own (rtk measured 0 % to strip from `hx code`) |
 
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.

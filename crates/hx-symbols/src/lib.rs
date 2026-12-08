@@ -5,6 +5,7 @@
 //! grammars that ship none. Names are qualified by enclosing definitions and
 //! by language-specific containers (e.g. Rust `impl` blocks, C++ namespaces).
 
+mod gdscript;
 mod lang;
 mod meta;
 
@@ -93,6 +94,9 @@ pub fn analyze(path: &str, src: &[u8]) -> Option<Analysis> {
 }
 
 fn analyze_lang(lang: Lang, path: &str, src: &[u8]) -> Option<Analysis> {
+    if lang == Lang::GdScript {
+        return Some(gdscript::analyze(src));
+    }
     let spec = lang::spec(lang)?;
     let mut parser = Parser::new();
     parser.set_language(&spec.language).ok()?;
