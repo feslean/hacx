@@ -803,6 +803,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
             onFocus={setSystem}
             impact={impact}
             logos={linLogos}
+            liveEdits={liveEdits}
             lineage={lineage}
             onLineage={() => setLineage((v) => !v)}
           />

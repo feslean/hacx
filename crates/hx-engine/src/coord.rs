@@ -54,9 +54,11 @@ pub fn split_target(t: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether target `a` covers `b` (same, or `b` nested inside `a`).
+/// Whether target `a` covers `b` (same, or `b` nested inside `a`: a symbol in
+/// a file, a member of a symbol, or anything under a folder).
 pub fn covers(a: &str, b: &str) -> bool {
-    a == b || (b.len() > a.len() && b.starts_with(a) && b[a.len()..].starts_with("::"))
+    let a = a.trim_end_matches('/');
+    a == b || (b.len() > a.len() && b.starts_with(a) && (b[a.len()..].starts_with("::") || (!a.contains("::") && b[a.len()..].starts_with('/'))))
 }
 
 pub fn overlaps(a: &str, b: &str) -> bool {
@@ -593,6 +595,16 @@ pub fn render_resume(r: &Resume) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_leases_cover_what_is_inside() {
+        assert!(super::covers("api", "api/routes.ts"));
+        assert!(super::covers("api/", "api/routes.ts::checkout"));
+        assert!(super::overlaps("api/routes.ts", "api"));
+        assert!(!super::covers("api", "apis/routes.ts"));
+        assert!(!super::covers("a.rs::X", "a.rs::X/y"));
+        assert!(super::covers("a.rs", "a.rs::X"));
+    }
+
     use super::*;
 
     #[test]

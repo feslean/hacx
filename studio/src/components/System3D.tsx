@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { CSS2DObject, CSS2DRenderer } from "three/examples/jsm/renderers/CSS2DRenderer.js";
 import { dirColor, type Graph } from "../api";
 import type { Side } from "../mapModel";
-import type { Impact } from "../lineage";
+import { agentColor, type Impact } from "../lineage";
+import { OrgContext } from "../org";
+import { logoData, useLogos } from "../agentLogos";
 import { buildSystem, SUN, WHOLE, type Body, type Moon, type SysLink } from "../systemModel";
 import { num, on, settings, slice, str, useSettings } from "../settings";
 
@@ -21,6 +23,26 @@ interface Props {
   logos?: string[];
   lineage?: boolean;
   onLineage?: () => void;
+  /** Files edited in the last seconds: path -> when (ms). */
+  liveEdits?: Map<string, number>;
+}
+
+/** How long a live edit glows. */
+const LIVE_MS = 8000;
+
+/** An agent's logo, or a colored initial when its brand is unknown. */
+function agentBadge(agent: string): HTMLElement {
+  const src = logoData(agent);
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = agent;
+    return img;
+  }
+  const s = document.createElement("i");
+  s.textContent = (agent.trim()[0] ?? "?").toUpperCase();
+  s.style.background = agentColor(agent);
+  return s;
 }
 
 /** `hsl(190 85% 62%)` (CSS4) to a THREE color. */
@@ -88,7 +110,32 @@ interface Hover {
  * APIs inside as moons; the code it talks to orbits as planets; relations run
  * moon to moon, with pulses travelling in the direction of use.
  */
-export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact = null, logos = [], lineage = false, onLineage }: Props) {
+export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact = null, logos = [], lineage = false, onLineage, liveEdits }: Props) {
+  // Live work: which files are being edited right now, and by whom.
+  const { local } = useContext(OrgContext);
+  const logosReady = useLogos();
+  const liveRef = useRef<{ edits: Map<string, number>; who: Map<string, string> }>({ edits: new Map(), who: new Map() });
+  const liveSeq = useRef(0);
+  {
+    const who = new Map([...local].filter(([p]) => liveEdits?.has(p)).map(([p, e]) => [p, e.agent]));
+    const sig = [...(liveEdits ?? new Map())].map(([p, at]) => `${p}@${at}`).join() + [...who].join() + String(logosReady);
+    if ((liveRef.current as { sig?: string }).sig !== sig) {
+      liveRef.current = Object.assign({ edits: new Map(liveEdits ?? []), who }, { sig });
+      liveSeq.current++;
+    }
+  }
+  const lastLive = useRef(-1);
+  const feed = [...local]
+    .filter(([, e]) => Date.now() - e.at < 60000)
+    .sort((a, b) => b[1].at - a[1].at)
+    .slice(0, 8);
+  const [, setTick] = useState(0);
+  const feeding = feed.length > 0;
+  useEffect(() => {
+    if (!feeding) return;
+    const t = window.setInterval(() => setTick((x) => x + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [feeding]);
   const impactRef = useRef<Impact | null>(null);
   const logosRef = useRef<string[]>([]);
   const impactSeq = useRef(0);
@@ -421,6 +468,59 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
     resetRef.current = fit;
 
     lastSeq.current = -1;
+    lastLive.current = -1;
+    const LIVE = new THREE.Color(str(C, "map.liveColor"));
+    const liveMoons = new Map<THREE.Mesh, number>();
+    const liveBodies = new Map<string, number>();
+    const bodyFor = (path: string): string | null => {
+      for (const p of sys.planets) if (path === p.id || path.startsWith(`${p.id}/`)) return p.id;
+      if (sun.id === WHOLE) return path.includes("/") ? null : SUN;
+      return sys.sun.paths.includes(path) ? SUN : null;
+    };
+    const restyleLive = () => {
+      const { edits, who } = liveRef.current;
+      for (const [mesh] of liveMoons) {
+        const look = moonLook.get(mesh)!;
+        const mat = mesh.material as THREE.MeshBasicMaterial;
+        mesh.scale.setScalar(look.size);
+        mat.color.copy(look.color);
+        mat.opacity = look.opacity;
+      }
+      liveMoons.clear();
+      for (const [mesh, look] of moonLook) {
+        const at = edits.get(look.path);
+        if (at) liveMoons.set(mesh, at);
+      }
+      const agents = new Map<string, Map<string, number>>(); // body -> agent -> latest
+      for (const [path, at] of edits) {
+        const b = bodyFor(path);
+        if (!b) continue;
+        liveBodies.set(b, Math.max(liveBodies.get(b) ?? 0, at));
+        const a = who.get(path);
+        if (a) {
+          const m = agents.get(b) ?? new Map<string, number>();
+          m.set(a, Math.max(m.get(a) ?? 0, at));
+          agents.set(b, m);
+        }
+      }
+      for (const [id, el] of bodyLabel) {
+        el.querySelector(".sys-live")?.remove();
+        const as = agents.get(id);
+        el.classList.toggle("live", liveBodies.has(id) && Date.now() - (liveBodies.get(id) ?? 0) < LIVE_MS);
+        if (!as) continue;
+        const row = document.createElement("div");
+        row.className = "sys-live";
+        for (const [a] of [...as].sort((x, y) => y[1] - x[1])) {
+          const chip = document.createElement("span");
+          chip.appendChild(agentBadge(a));
+          const name = document.createElement("em");
+          name.textContent = a;
+          chip.appendChild(name);
+          row.appendChild(chip);
+        }
+        el.appendChild(row);
+      }
+    };
     const CHANGED = new THREE.Color(str(C, "lin.changed"));
     const RIPPLE = new THREE.Color(str(C, "lin.ripple"));
     const linkPath = (id: string) => (id.includes("::") ? id.split("::")[0] : null);
@@ -504,6 +604,30 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           o.inner.rotation.y += dt * 0.12 * num(C, "sys.spin");
         }
       }
+      // Live edits: bodies and moons being edited glow in the live color, fading out.
+      if (liveSeq.current !== lastLive.current) {
+        lastLive.current = liveSeq.current;
+        restyleLive();
+      }
+      const nowMs = Date.now();
+      const fast = 0.5 + 0.5 * Math.sin(time * 9);
+      for (const [mesh, at] of liveMoons) {
+        const k = Math.max(0, 1 - (nowMs - at) / LIVE_MS);
+        const look = moonLook.get(mesh)!;
+        mesh.scale.setScalar(look.size * (1 + 0.9 * k * (0.6 + 0.4 * fast)));
+        const mat = mesh.material as THREE.MeshBasicMaterial;
+        mat.color.copy(look.color).lerp(LIVE, k);
+        mat.opacity = Math.max(look.opacity, k);
+      }
+      for (const [id, at] of liveBodies) {
+        const m = shells.get(id);
+        if (!m) continue;
+        const k = Math.max(0, 1 - (nowMs - at) / LIVE_MS);
+        m.uniforms.uFlash.value.copy(LIVE);
+        m.uniforms.uFlashAmt.value = k * (0.55 + 0.45 * fast);
+        if (k === 0) liveBodies.delete(id);
+      }
+
       // Lineage: what the commit changed blinks, what it reaches is marked.
       const lin = impactRef.current;
       const blink = on(C, "lin.blinkOn") ? 0.5 + 0.5 * Math.sin((time * Math.PI * 1000) / Math.max(150, num(C, "lin.blink"))) : 1;
@@ -761,6 +885,22 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           ⤢ reset view
         </button>
       </nav>
+      {feed.length > 0 && (
+        <div className="sys-feed">
+          <b>live</b>
+          {feed.map(([path, e]) => (
+            <div key={path} className={Date.now() - e.at < LIVE_MS ? "now" : ""}>
+              <span className="sys-feed-who">
+                {logoData(e.agent) ? <img src={logoData(e.agent)!} alt="" /> : <i style={{ background: agentColor(e.agent) }}>{e.agent[0]?.toUpperCase()}</i>}
+                {e.agent}
+              </span>
+              <a onClick={() => onOpen(path)}>{path}</a>
+              {e.symbols.length > 0 && <em>{e.symbols.slice(0, 3).map((s) => s.split("::").pop()).join(", ")}{e.symbols.length > 3 ? ` +${e.symbols.length - 3}` : ""}</em>}
+              <time>{Math.max(0, Math.round((Date.now() - e.at) / 1000))}s</time>
+            </div>
+          ))}
+        </div>
+      )}
       {hover && (
         <div className="sys-tip" style={{ left: hover.x + 14, top: hover.y + 12 }}>
           <b>{hover.title}</b>
