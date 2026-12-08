@@ -170,3 +170,34 @@ fn c_body_change_is_detected() {
     let d: Vec<_> = diff("x.c", Some(old.as_bytes()), Some(new.as_bytes())).unwrap().into_iter().map(|c| format!("{} {}", c.kind, c.path)).collect();
     assert_eq!(d, vec!["function add"]);
 }
+
+#[test]
+fn symbol_renames() {
+    let old = "fn parse_all(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn keep() {}\n";
+    // Renamed and recursive call updated: identical once the name is masked.
+    let new = "fn parse_every(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn keep() {}\n";
+    let d = diff("x.rs", Some(old.as_bytes()), Some(new.as_bytes())).unwrap();
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].status, SymbolStatus::Renamed);
+    assert_eq!((d[0].path.as_str(), d[0].from.as_deref()), ("parse_every", Some("parse_all")));
+
+    // Renamed and lightly edited (3 of 4 lines kept) still pairs; unrelated does not.
+    let edited = "fn parse_every(x: u8) -> u8 {\n    let y = x + 1;\n    y * 3\n}\n\nfn keep() {}\nfn other() -> bool {\n    true\n}\n";
+    let d = diff("x.rs", Some(old.as_bytes()), Some(edited.as_bytes())).unwrap();
+    let mut got: Vec<String> = d.iter().map(|c| format!("{}{}", c.status.sigil(), c.path)).collect();
+    got.sort();
+    assert_eq!(got, vec!["+other", ">parse_every"]);
+    assert!(similarity(b"a\nb\nc\n", b"a\nb\nd\n") >= 66);
+}
+
+#[test]
+fn headers_pick_c_or_cpp() {
+    use crate::{Lang, language_for};
+    let c = b"/* class Foo { } */\n#include <stdio.h>\nstruct node { int new; int class; };\nint count(struct node *n);\n";
+    assert_eq!(language_for("inc/list.h", c), Some(Lang::C));
+    let syms = crate::extract("inc/list.h", c).unwrap();
+    assert!(syms.iter().any(|s| s.name == "node"), "{syms:?}");
+    let cpp = b"#include <vector>\nnamespace geo {\nclass Point { public: int x; };\n}\n";
+    assert_eq!(language_for("inc/geo.h", cpp), Some(Lang::Cpp));
+    assert_eq!(language_for("inc/geo.hpp", c), Some(Lang::Cpp));
+}

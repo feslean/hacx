@@ -239,6 +239,55 @@ impl<'a> Resolver<'a> {
 }
 
 /// Build the graph for a working-copy snapshot.
+/// Files that `from`'s imports resolve to, among `files`.
+pub fn resolve_imports(files: &BTreeSet<String>, lang: Lang, from: &str, imports: &[String]) -> BTreeSet<String> {
+    let r = Resolver::new(files);
+    imports.iter().flat_map(|i| r.resolve(lang, from, i)).collect()
+}
+
+/// Tier A callers/callees of `path::symbol` from the name-matched graph
+/// (the fallback when no language server is available).
+pub fn name_calls(repo: &Repo, path: &str, symbol: &str, cache: &mut AnalysisCache) -> Result<crate::lsp::Calls> {
+    use crate::lsp::{CallSite, Calls};
+    let work = hx_core::worktree::scan(repo, false)?;
+    let g = build(repo, &work, cache)?;
+    let sym_of = |f: &str, s: &str| -> Option<usize> {
+        g.files.iter().find(|n| n.path == f).and_then(|n| n.symbols.iter().find(|x| x.path == s)).map(|x| x.start_line)
+    };
+    let full = g
+        .files
+        .iter()
+        .find(|n| n.path == path)
+        .and_then(|n| n.symbols.iter().find(|x| x.path == symbol).or_else(|| n.symbols.iter().find(|x| crate::symbol_matches(&x.path, symbol))))
+        .map(|x| x.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("no symbol {symbol} in {path}"))?;
+    let mut callers = Vec::new();
+    let mut callees = Vec::new();
+    for e in g.edges.iter().filter(|e| e.kind == EdgeKind::Call) {
+        if e.to == path && e.to_symbol.as_deref() == Some(&full) {
+            callers.push(CallSite {
+                name: e.from_symbol.clone().unwrap_or_else(|| "(top level)".into()),
+                path: e.from.clone(),
+                line: e.line.unwrap_or(0),
+                detail: (e.confidence == Confidence::Name).then(|| "name match".into()),
+            });
+        }
+        if e.from == path && e.from_symbol.as_deref() == Some(&full) {
+            let ts = e.to_symbol.clone().unwrap_or_default();
+            callees.push(CallSite {
+                line: sym_of(&e.to, &ts).unwrap_or(0),
+                name: ts,
+                path: e.to.clone(),
+                detail: (e.confidence == Confidence::Name).then(|| "name match".into()),
+            });
+        }
+    }
+    Ok(Calls { path: path.to_string(), symbol: full, server: "names".into(), callers, callees })
+}
+
+/// (caller path, caller symbol, callee path, callee symbol).
+type CallKey = (String, Option<String>, String, String);
+
 pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<Graph> {
     // 1. Analyze (cached by content).
     let mut analyses: BTreeMap<String, Arc<Analysis>> = BTreeMap::new();
@@ -346,7 +395,7 @@ pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<
             });
         }
     }
-    let mut calls: BTreeMap<(String, Option<String>, String, String), (Confidence, usize, usize)> = BTreeMap::new();
+    let mut calls: BTreeMap<CallKey, (Confidence, usize, usize)> = BTreeMap::new();
     for (path, a) in &analyses {
         let vis = visible(path);
         for c in &a.calls {

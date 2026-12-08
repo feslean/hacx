@@ -42,14 +42,19 @@ export interface Graph {
 export interface SymbolChange {
   kind: string;
   path: string;
-  status: "added" | "removed" | "modified";
+  status: "added" | "removed" | "modified" | "renamed";
+  /** Old name of a renamed symbol. */
+  from?: string;
   start_line: number;
   end_line: number;
 }
 
 export interface FileReport {
   path: string;
-  status: "added" | "modified" | "deleted";
+  status: "added" | "modified" | "deleted" | "renamed";
+  /** Old path of a renamed file. */
+  from?: string;
+  similarity?: number;
   added: number;
   removed: number;
   binary: boolean;
@@ -88,7 +93,8 @@ export interface SymbolEvent {
   file: string;
   kind: string;
   symbol: string;
-  status: "added" | "removed" | "modified";
+  status: "added" | "removed" | "modified" | "renamed";
+  from?: string;
 }
 
 export interface Change {
@@ -113,13 +119,67 @@ export interface Info {
   head: string | null;
   port: number;
   version: string;
+  /** Identity Studio acts as (leases, commits). */
+  agent?: string;
+}
+
+export interface MergeInfo {
+  merging: boolean;
+  label?: string;
+  other?: string;
+  conflicted?: string[];
+  unresolved?: string[];
+}
+
+export interface CallSite {
+  name: string;
+  path: string;
+  line: number;
+  detail?: string;
+}
+
+export interface Calls {
+  path: string;
+  symbol: string;
+  /** Language server that answered, or "names". */
+  server: string;
+  callers: CallSite[];
+  callees: CallSite[];
+}
+
+export interface CommitOut {
+  id: string;
+  change_id: string;
+  files: number;
+  symbols: number;
+  lease_warnings: string[];
+}
+
+export interface LeaseViolation {
+  type: "lease_violation";
+  path: string;
+  target: string;
+  lease: string;
+  holder: string;
+  by: string;
+  seq?: number;
 }
 
 export type HxEvent =
   | { type: "hello" }
-  | { type: "files_changed"; changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null }[] }
+  | {
+      type: "files_changed";
+      changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null; delta?: SymbolChange[] | null; by?: string }[];
+    }
+  | LeaseViolation
   | { type: "head_changed"; branch: string | null; head: string | null }
-  | { type: "coord_changed"; leases: import("./coord").Lease[]; lanes: import("./coord").LaneStatus[]; marks: import("./coord").Mark[] }
+  | {
+      type: "coord_changed";
+      leases: import("./coord").Lease[];
+      lanes: import("./coord").LaneStatus[];
+      marks: import("./coord").Mark[];
+      presence?: import("./coord").Presence[];
+    }
   | { type: "tags_changed" }
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };
@@ -143,12 +203,23 @@ export class Client {
     return body as T;
   }
 
+  async post<T>(route: string, body: unknown = {}): Promise<T> {
+    const res = await fetch(`${this.base}${route}`, {
+      method: "POST",
+      headers: { "X-Hacx-Token": this.token, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out?.error ?? `${res.status} ${route}`);
+    return out as T;
+  }
+
   info = () => this.get<Info>("/api/info");
   status = () => this.get<Status>("/api/status");
   graph = () => this.get<Graph>("/api/graph");
   coord = () => this.get<import("./coord").Coord>("/api/coord");
   file = (path: string, rev?: string) =>
-    this.get<{ path: string; binary: boolean; text: string | null }>("/api/file", { path, rev });
+    this.get<{ path: string; binary: boolean; hash: string; text: string | null }>("/api/file", { path, rev });
   origin = (path: string, line?: number) => this.get<Origin>("/api/origin", { path, line });
   why = (symbol: string, path?: string, limit?: number) =>
     this.get<{ events: SymbolEvent[] }>("/api/why", { symbol, path, limit });
@@ -158,6 +229,21 @@ export class Client {
   regions = (path: string, profile: string) => this.get<import("./lens").Regions>("/api/regions", { path, profile });
   tags = () => this.get<{ tags: import("./lens").Tag[] }>("/api/tags");
   tagdiff = (a: string, b: string) => this.get<import("./lens").TagDiff>("/api/tagdiff", { a, b });
+  calls = (path: string, symbol: string, names = false) =>
+    this.get<{ calls: Calls; note: string | null }>("/api/calls", { path, symbol, names: names ? 1 : undefined });
+  merge = () => this.get<MergeInfo>("/api/merge");
+
+  // ---- writes (act as the workspace's own identity) ----
+  /** Save a file; `expect` is the hash it had when loaded (409 if changed since). */
+  writeFile = (path: string, text: string, expect?: string) =>
+    this.post<{ ok: true; path: string; hash: string }>("/api/write", { path, text, expect });
+  commit = (message: string, intent?: string) => this.post<CommitOut>("/api/commit", { message, intent });
+  claim = (target: string, ttl = "30m", note?: string, force = false) =>
+    this.post<{ lease: import("./coord").Lease }>("/api/claim", { target, ttl, note, force });
+  release = (target?: string, force = false) => this.post<{ released: import("./coord").Lease[] }>("/api/release", { target, force });
+  tagNew = (name: string, opts: { at?: string; message?: string; profile?: string; force?: boolean } = {}) =>
+    this.post<import("./lens").Tag>("/api/tag", { name, ...opts });
+  mergeAbort = () => this.post<{ restored: string[] }>("/api/merge/abort");
 
   /** Live events; reconnects automatically. Returns a disposer. */
   events(onEvent: (e: HxEvent) => void, onState: (live: boolean) => void): () => void {

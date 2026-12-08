@@ -249,7 +249,7 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "hx_patch",
             description: "hxpatch: a change as symbol-anchored edits that still apply after unrelated edits elsewhere. create writes `file` from `rev`; apply applies `file` to the working copy (check: dry run; commit: record it with the patch's message and intent).",
-            props: json!({ "action": { "type": "string", "enum": ["create", "apply"] }, "rev": str_("For create: the change (default @)"), "file": str_("Patch file path"), "check": bool_("Dry run"), "commit": bool_("Commit after a clean apply"), "verified_on": str_("For create: comma-separated build profiles it was verified on") }),
+            props: json!({ "action": { "type": "string", "enum": ["create", "apply"] }, "rev": str_("For create: the change (default @)"), "file": str_("Patch file path"), "check": bool_("Dry run"), "commit": bool_("Commit after a clean apply"), "strict": bool_("For apply: refuse if the working copy lacks a symbol the patch calls"), "verified_on": str_("For create: comma-separated build profiles it was verified on") }),
             required: &["action", "file"],
             argv: |a| {
                 let action = s(a, "action").unwrap_or_else(|| "create".into());
@@ -265,6 +265,7 @@ fn tools() -> Vec<Tool> {
                     v.extend(s(a, "file"));
                     flag(&mut v, "--check", b(a, "check"));
                     flag(&mut v, "--commit", b(a, "commit"));
+                    flag(&mut v, "--strict", b(a, "strict"));
                 }
                 v
             },
@@ -333,6 +334,32 @@ fn tools() -> Vec<Tool> {
                         }
                     }
                 }
+                v
+            },
+        },
+        Tool {
+            name: "hx_calls",
+            description: "Callers and callees of a symbol. Exact when a language server is installed (rust-analyzer, clangd, gopls, pyright, typescript-language-server; the first call may wait for it to index), otherwise matched by name (marked `name match`). Use before changing a signature.",
+            props: json!({ "target": str_("path::Symbol"), "names": bool_("Name matching only (fast, approximate)"), "timeout": int_("Seconds to wait for the language server (default 120)") }),
+            required: &["target"],
+            argv: |a| {
+                let mut v = vec!["calls".to_string(), s(a, "target").unwrap_or_default()];
+                flag(&mut v, "--names", b(a, "names"));
+                opt(&mut v, "--timeout", s(a, "timeout"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_watch",
+            description: "Wait for live edits in the working copy (needs the hxd daemon): which files and symbols changed, who most likely made each edit, and lease violations. Returns the next batch (or nothing after `wait` seconds) and a `seq` to pass as `since` next time so nothing is missed.",
+            props: json!({ "since": int_("Sequence number from the previous call (default: from now)"), "path": str_("Only this file or directory"), "symbol": str_("Only edits to this symbol (`Sym` or `path::Sym`)"), "wait": int_("Seconds to wait (default 25)") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["watch".to_string(), "--once".to_string()];
+                opt(&mut v, "--since", s(a, "since"));
+                opt(&mut v, "--path", s(a, "path"));
+                opt(&mut v, "--symbol", s(a, "symbol"));
+                opt(&mut v, "--wait", s(a, "wait"));
                 v
             },
         },

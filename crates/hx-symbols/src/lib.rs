@@ -10,10 +10,10 @@ mod meta;
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
-pub use lang::{Lang, language_for_path};
+pub use lang::{Lang, language_for, language_for_path};
 pub use meta::Visibility;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,7 +81,7 @@ pub fn extract_lang(lang: Lang, src: &[u8]) -> Option<Vec<Symbol>> {
 
 /// Whether the file parses without syntax errors; None when unsupported.
 pub fn syntax_ok(path: &str, src: &[u8]) -> Option<bool> {
-    let spec = lang::spec(language_for_path(path)?)?;
+    let spec = lang::spec(language_for(path, src)?)?;
     let mut parser = Parser::new();
     parser.set_language(&spec.language).ok()?;
     Some(!parser.parse(src, None)?.root_node().has_error())
@@ -89,7 +89,7 @@ pub fn syntax_ok(path: &str, src: &[u8]) -> Option<bool> {
 
 /// Symbols, call sites and imports of a file.
 pub fn analyze(path: &str, src: &[u8]) -> Option<Analysis> {
-    analyze_lang(language_for_path(path)?, path, src)
+    analyze_lang(language_for(path, src)?, path, src)
 }
 
 fn analyze_lang(lang: Lang, path: &str, src: &[u8]) -> Option<Analysis> {
@@ -260,12 +260,14 @@ fn normalize_kind(k: &str) -> &str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SymbolStatus {
     Added,
     Removed,
     Modified,
+    /// Same body (modulo its own name, or mostly) under a new name.
+    Renamed,
 }
 
 impl SymbolStatus {
@@ -274,8 +276,31 @@ impl SymbolStatus {
             SymbolStatus::Added => '+',
             SymbolStatus::Removed => '-',
             SymbolStatus::Modified => '~',
+            SymbolStatus::Renamed => '>',
         }
     }
+}
+
+/// Line-multiset similarity of two texts, 0..=100 (blank lines ignored,
+/// lines compared with surrounding whitespace trimmed).
+pub fn similarity(a: &[u8], b: &[u8]) -> u8 {
+    let lines = |t: &[u8]| -> HashMap<Vec<u8>, usize> {
+        let mut m = HashMap::new();
+        for l in t.split(|&c| c == b'\n') {
+            let l = l.trim_ascii();
+            if !l.is_empty() {
+                *m.entry(l.to_vec()).or_insert(0) += 1;
+            }
+        }
+        m
+    };
+    let (la, lb) = (lines(a), lines(b));
+    let (na, nb): (usize, usize) = (la.values().sum(), lb.values().sum());
+    if na + nb == 0 {
+        return 100;
+    }
+    let common: usize = la.iter().map(|(l, n)| (*n).min(lb.get(l).copied().unwrap_or(0))).sum();
+    (common * 200 / (na + nb)) as u8
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -286,6 +311,9 @@ pub struct SymbolChange {
     /// Line range in the new version (old version for removals).
     pub start_line: usize,
     pub end_line: usize,
+    /// For renames: the old qualified name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// A symbol's own text: its source with nested definitions blanked out, so a
@@ -324,7 +352,7 @@ fn keyed(syms: &[Symbol]) -> Vec<(String, &Symbol)> {
 /// Symbol-level changes between two versions of a file. Either side may be
 /// None (file added/deleted). Returns None if the language is unsupported.
 pub fn diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<Vec<SymbolChange>> {
-    let lang = language_for_path(path)?;
+    let lang = language_for(path, new.or(old).unwrap_or(b""))?;
     let old_src = old.unwrap_or(b"");
     let new_src = new.unwrap_or(b"");
     let old_syms = if old.is_some() { analyze_lang(lang, path, old_src)?.symbols } else { vec![] };
@@ -343,7 +371,7 @@ pub fn diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<Vec<Sy
             _ => None,
         };
         if let Some(status) = status {
-            out.push(SymbolChange { kind: s.kind.clone(), path: s.path.clone(), status, start_line: s.start_line, end_line: s.end_line });
+            out.push(SymbolChange { kind: s.kind.clone(), path: s.path.clone(), status, start_line: s.start_line, end_line: s.end_line, from: None });
         }
     }
     for (key, s) in &old_k {
@@ -354,10 +382,87 @@ pub fn diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<Vec<Sy
                 status: SymbolStatus::Removed,
                 start_line: s.start_line,
                 end_line: s.end_line,
+                from: None,
             });
         }
     }
+    pair_renames(&mut out, &old_syms, old_src, &new_syms, new_src);
     Some(out)
+}
+
+/// The text of a symbol with its own name masked, for rename matching.
+fn masked(sym: &Symbol, all: &[Symbol], src: &[u8]) -> Vec<u8> {
+    let text = own_text(sym, all, src);
+    let name = sym.name.as_bytes();
+    if name.is_empty() {
+        return text;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let boundary = |j: usize| j >= text.len() || !(text[j].is_ascii_alphanumeric() || text[j] == b'_');
+        if text[i..].starts_with(name) && (i == 0 || boundary(i - 1)) && boundary(i + name.len()) {
+            out.push(0x01);
+            i += name.len();
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Turn (removed, added) pairs of the same kind whose bodies match into renames.
+fn pair_renames(out: &mut Vec<SymbolChange>, old_syms: &[Symbol], old_src: &[u8], new_syms: &[Symbol], new_src: &[u8]) {
+    let removed: Vec<usize> = (0..out.len()).filter(|&i| out[i].status == SymbolStatus::Removed).collect();
+    let added: Vec<usize> = (0..out.len()).filter(|&i| out[i].status == SymbolStatus::Added).collect();
+    if removed.is_empty() || added.is_empty() || removed.len() * added.len() > 4000 {
+        return;
+    }
+    let find = |syms: &[Symbol], c: &SymbolChange| syms.iter().position(|s| s.path == c.path && s.kind == c.kind && s.start_line == c.start_line);
+    let mut cands: Vec<(u8, usize, usize)> = Vec::new();
+    for &r in &removed {
+        let Some(os) = find(old_syms, &out[r]) else { continue };
+        let ot = masked(&old_syms[os], old_syms, old_src);
+        for &a in &added {
+            if out[a].kind != out[r].kind {
+                continue;
+            }
+            let Some(ns) = find(new_syms, &out[a]) else { continue };
+            let nt = masked(&new_syms[ns], new_syms, new_src);
+            let score = if ot == nt {
+                100
+            } else {
+                let lines = ot.iter().filter(|&&c| c == b'\n').count();
+                if lines < 2 {
+                    continue; // one-liners: too little evidence
+                }
+                similarity(&ot, &nt)
+            };
+            if score >= 70 {
+                cands.push((score, r, a));
+            }
+        }
+    }
+    cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let mut used = HashSet::new();
+    let mut drop = HashSet::new();
+    for (_, r, a) in cands {
+        if used.contains(&r) || used.contains(&a) {
+            continue;
+        }
+        used.insert(r);
+        used.insert(a);
+        let from = out[r].path.clone();
+        out[a].status = SymbolStatus::Renamed;
+        out[a].from = Some(from);
+        drop.insert(r);
+    }
+    let mut i = 0;
+    out.retain(|_| {
+        i += 1;
+        !drop.contains(&(i - 1))
+    });
 }
 
 /// Find a symbol by qualified path, or by bare name if unambiguous.

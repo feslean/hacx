@@ -36,10 +36,22 @@ export interface Mark {
   symbols?: string[];
 }
 
+/** An agent seen running hx commands recently. */
+export interface Presence {
+  agent: string;
+  lane?: string;
+  workspace: string;
+  command: string;
+  seen: number;
+}
+
 export interface Coord {
   leases: Lease[];
   lanes: LaneStatus[];
   marks: Mark[];
+  presence?: Presence[];
+  /** Who Studio acts as. */
+  me?: string;
 }
 
 export const EMPTY_COORD: Coord = { leases: [], lanes: [], marks: [] };

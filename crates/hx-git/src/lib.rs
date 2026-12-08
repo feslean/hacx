@@ -22,6 +22,7 @@ use serde::Serialize;
 
 const TRAILER_CHANGE: &str = "Hacx-Change-Id: ";
 const TRAILER_INTENT: &str = "Hacx-Intent: ";
+const TRAILER_MARKS: &str = "Hacx-Marks: ";
 
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
@@ -161,6 +162,7 @@ struct GitCommit {
     message: String,
     change_id: Option<String>,
     intent: Option<String>,
+    marks: Vec<String>,
 }
 
 fn parse_tz(s: &str) -> i32 {
@@ -199,12 +201,15 @@ fn parse_commit(raw: &[u8]) -> Result<GitCommit> {
     // Strip hacx trailers (last paragraph lines) and restore them as fields.
     let mut change_id = None;
     let mut intent = None;
+    let mut marks = Vec::new();
     let mut lines: Vec<&str> = body.lines().collect();
     while let Some(last) = lines.last() {
         if let Some(v) = last.strip_prefix(TRAILER_CHANGE) {
             change_id = Some(v.trim().to_string());
         } else if let Some(v) = last.strip_prefix(TRAILER_INTENT) {
             intent = Some(v.trim().to_string());
+        } else if let Some(v) = last.strip_prefix(TRAILER_MARKS) {
+            marks = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         } else if !last.trim().is_empty() || (change_id.is_none() && intent.is_none()) {
             break;
         }
@@ -217,7 +222,7 @@ fn parse_commit(raw: &[u8]) -> Result<GitCommit> {
     } else {
         body.to_string()
     };
-    Ok(GitCommit { author, timestamp, tz_offset, message, change_id, intent })
+    Ok(GitCommit { author, timestamp, tz_offset, message, change_id, intent, marks })
 }
 
 /// Import `git_branch` of the git repository at `git_dir` into hacx branch
@@ -295,6 +300,7 @@ pub fn import(repo: &mut Repo, git_dir: &Path, git_branch: &str, into: &str) -> 
             tz_offset: gc.tz_offset,
             message: gc.message,
             intent: gc.intent,
+            marks: gc.marks,
         };
         let id = c.store(repo)?;
         map.add(id, sha);
@@ -385,6 +391,9 @@ pub fn export(repo: &Repo, git_dir: &Path, tip: ObjectId, git_branch: &str) -> R
         msg.push_str(&format!("\n\n{TRAILER_CHANGE}{}\n", c.change_id));
         if let Some(i) = &c.intent {
             msg.push_str(&format!("{TRAILER_INTENT}{}\n", i.replace('\n', " ")));
+        }
+        if !c.marks.is_empty() {
+            msg.push_str(&format!("{TRAILER_MARKS}{}\n", c.marks.join(",")));
         }
         let who = format!("{} {} {}", git_author(&c.author), c.timestamp, format_tz(c.tz_offset));
         if c.parents.is_empty() {
@@ -492,6 +501,43 @@ pub fn export_tag(repo: &Repo, git_dir: &Path, name: &str, target: ObjectId, mes
         None => git_out(git_dir, &["tag", "-f", name, &sha])?,
     };
     Ok(Some(sha))
+}
+
+/// A git tag whose commit has been imported into hacx.
+#[derive(Debug, Clone, Serialize)]
+pub struct GitTag {
+    pub name: String,
+    pub target: ObjectId,
+    /// Annotated tags carry a message; lightweight ones don't.
+    pub message: Option<String>,
+}
+
+/// The git repository's tags that point (after peeling) at imported commits.
+/// Tags on commits hacx hasn't imported are left out.
+pub fn git_tags(repo: &Repo, git_dir: &Path) -> Result<Vec<GitTag>> {
+    let map = Map::load(repo)?;
+    // One line per tag; ref names can't contain NUL or newlines.
+    let fmt = "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objectname)";
+    let out = git_out(git_dir, &["for-each-ref", fmt, "refs/tags"])?;
+    let mut tags = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\0').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let annotated = f[1] == "tag";
+        let sha = if annotated { f[3] } else { f[2] };
+        let Some(&target) = map.to_hx.get(sha) else { continue };
+        let message = if annotated {
+            let m = git_out(git_dir, &["for-each-ref", "--format=%(contents)", f[0]])?;
+            Some(m.trim().to_string()).filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        let name = f[0].strip_prefix("refs/tags/").unwrap_or(f[0]).to_string();
+        tags.push(GitTag { name, target, message });
+    }
+    Ok(tags)
 }
 
 #[cfg(test)]

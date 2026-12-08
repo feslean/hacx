@@ -2,7 +2,7 @@
 
 > A version-control layer built for agents first, with a visual cockpit for humans.
 
-Status: **phase 6 done** (2026-12-08). See §8 for what is implemented.
+Status: **phase 7 done** (2026-12-08). See §8 for what is implemented.
 
 ---
 
@@ -132,13 +132,14 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 
 | Phase | Deliverable |
 |---|---|
-| 0 ✅ | Repo scaffold, Rust workspace, this doc agreed (CI still to add) |
+| 0 ✅ | Repo scaffold, Rust workspace, this doc agreed; CI added in phase 7 |
 | 1 ✅ | Object store + change model, `hx` status/diff/commit/log with `--json`, symbol-level `status`/`diff` (tree-sitter), git import/export bridge |
 | 2 ✅ | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
 | 3 ✅ | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
 | 4 ✅ | Agent coordination: leases, lanes, marks/resume, MCP server |
 | 5 ✅ | Semantic (AST) merge + hx patch format |
 | 6 ✅ | History heatmap, build profiles & macro visualization, tag patch stacks |
+| 7 ✅ | Close the known gaps: renames everywhere, LSP call hierarchy, writable Studio, attributed live edits and `hx watch`, marks in changes, exec bit on Windows, wider build-condition coverage, git tag import, CI |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -148,7 +149,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
 | 4 | Studio shell | **Tauri desktop app** |
 
-## 8. Implemented (phases 0–6)
+## 8. Implemented (phases 0–7)
 
 | Crate | Contents |
 |---|---|
@@ -175,17 +176,25 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 
 Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git status` after import, export of a new hx change lands on top of the original git SHA.
 
+**Phase 7** (closing the phase 0–6 gaps):
+
+| Area | Contents |
+|---|---|
+| Renames | Symbol diff reports `renamed` (same body, new name; similarity ≥ 70 %) with `from`. Merge: `UnitEdit::Rename`/`Move`; a rename on one side and an edit on the other merge cleanly (names masked before diff3), a reorder by one side is kept (moves applied first, anchored on base keys), rename vs delete conflicts. Tree merge follows file renames (one side's renames are mapped back, merged per path, then moved). hxpatch: `Status::Renamed` with `from`. Heat and `why` follow file and symbol renames (touch cache v2 in `.hacx/cache/touch2/`, `why` now served from it and fast). `origin` walks every parent (newest first) and follows renames |
+| LSP (tier B) | `hx-engine::lsp`: a minimal JSON-RPC client (Content-Length framing) that starts the language server for the file's language (`HX_LSP_<LANG>` overrides; PATH and `~/.cargo/bin` searched), waits for it to be ready and asks `prepareCallHierarchy` + incoming/outgoing calls. `hx calls <path::symbol>`, MCP `hx_calls`, `/api/calls`, Studio "Exact calls" in the banner. Without a server it falls back to the name-matched graph and says so |
+| C vs C++ headers | `language_for(path, src)` sniffs `.h` files (classes, templates, namespaces, `::`, comments stripped first) |
+| Exec bit | `hx chmod +x/-x <paths>` records overrides in the workspace (`exec.json`) used by status/commit and cleared on commit; Windows no longer only inherits it |
+| Marks in changes | `Change.marks` holds the marks written on the parent by the committing agent; exported/imported through the `Hacx-Marks:` trailer; `origin`/`resume` read them |
+| Builds | Go build constraints (`//go:build`, `// +build`, `_os`/`_arch` file suffixes; profile `tags`), Rust `cfg_attr` (soft regions, a nested `cfg` hardens them) and `#[cfg]` on statements, macros from quoted `#include`s (followed relative to the file, cycle-safe), CMake presets as `cmake:<name>` profiles |
+| Leases | Claim/release take `.hacx/leases/.lock`, closing the overlapping-claims race. Presence files (`.hacx/presence/`) are refreshed by every CLI call made with `HX_AGENT` |
+| Live edits / watch | hxd numbers every event (in-memory log of 2000), computes a per-edit line delta and attributes it (lease holder, else the one present agent), and emits `lease_violation` when someone else edits a leased file or symbol. `/api/changes?since=&wait=&path=&symbol=` long-polls; `hx watch [--path] [--symbol] [--once]` and MCP `hx_watch` wrap it (`--symbol` matches the symbol and its members; pair with `hx calls` to watch callers too) |
+| `requires` | Callees resolved through the file's resolved imports first, then by unique name; `hx patch apply --strict` (and MCP `strict`) refuses a patch whose requirements are missing |
+| Writable Studio | hxd POST endpoints (`/api/write` with an expected hash → 409 when stale, `/api/commit`, `/api/claim`, `/api/release`, `/api/tag`, `/api/merge/abort`; paths confined to the repo). Studio: Edit/Save (Ctrl+S)/Revert in the editor with stale detection, commit box (message + intent), merge state with unresolved files and Abort, conflict-marker highlighting, Claim/Renew/Release in the banner, new tag form, present agents in the top bar, toasts for lease violations, line-age gutter with heat on |
+| Tags | `hx git import` brings over git tags on imported commits (annotated messages kept; existing hacx tags win), oldest first so stacks chain. A tag's stack refreshes itself when its base tag moves, or falls back to the nearest remaining tag when the base is deleted |
+| CI | `.github/workflows/ci.yml`: `cargo test` + `clippy -D warnings` on Linux and Windows, Studio `npm ci`, `tsc -b`, `vite build` |
+
 **Known gaps** (next phases):
-- No rename detection (file or symbol); renames show as delete + add.
-- Symbol tier B (LSP call graphs) not started; C/C++ headers always parse as C++.
-- Windows has no exec bit: it is inherited from the last change.
-- `origin` follows first parents only and stops at renames; `why` without `--file` diffs every changed file per change (slow on long histories until hxd keeps a symbol index).
-- Studio is read-only. Live edits are not attributed to an agent (file events carry no identity); leases are.
-- Merge has no rename detection (file or symbol): a renamed function is delete + add, and an edit on the other side to the old name becomes a `deleted_modified` conflict. Reordering by one side is not preserved (ours order wins).
-- `requires` resolves callees by name in the same language and only keeps unambiguous ones (method calls on common names are mostly dropped); it is checked when applying, not enforced.
-- Leases are advisory and checked at commit/status time, not on every write; the race between two overlapping (not identical) claims is not closed.
-- `hx watch --symbol` (call-graph-aware notifications) is not built; agents can poll `hx status`/`hx who`, and hxd already streams `files_changed` with symbols plus `coord_changed`.
-- `hx origin` links a change to the mark written on its parent just before it; marks are not stored in change objects.
-- Conditional regions cover the C preprocessor and Rust `cfg`; Go build tags, `cfg_attr`, `#[cfg]` on expressions/statements, and macros defined in included headers (only the file itself and the profile are read) are not evaluated. CMake presets are not imported (use `compile_commands.json`).
-- Heat counts touches per change (first-parent diff); it does not follow renames, and line-level age coloring is still the origin view.
-- Tags are hacx-side: `hx git import` does not read git tags yet, and a tag's stack is computed when it is created (moving it with `--force` recomputes).
+- LSP is per request (a server is started for each `hx calls`), and only call hierarchy is used; the Studio map still draws name-matched edges. No language server was installed on the dev machine, so it is tested against a scripted mock server only.
+- Studio's editor saves whole files; there is no in-app diff/merge-conflict resolver beyond marker highlighting.
+- Live-edit attribution is a heuristic (lease holder, else the single present agent); edits made while several agents are present without leases are unattributed.
+- Rename detection needs an unchanged-enough body (≥ 70 % similar); rename + heavy edit in one change is still delete + add.

@@ -55,6 +55,44 @@ fn walker(root: &Path) -> ignore::Walk {
         .build()
 }
 
+fn exec_path(repo: &Repo) -> std::path::PathBuf {
+    repo.local_dir().join("exec.json")
+}
+
+/// Pending exec-bit overrides (`hx chmod`), path -> executable. They win over
+/// the filesystem until the next commit records them.
+pub fn exec_overrides(repo: &Repo) -> std::collections::BTreeMap<String, bool> {
+    fs::read(exec_path(repo)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Mark files executable or not, independent of the filesystem (Windows has
+/// no exec bit). On Unix the file mode is changed too.
+pub fn set_exec(repo: &Repo, paths: &[String], exec: bool) -> Result<()> {
+    let mut ov = exec_overrides(repo);
+    for p in paths {
+        let full = repo.root().join(p);
+        if !full.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{p} is not a file")).into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = fs::metadata(&full)?.permissions();
+            let mode = perm.mode();
+            perm.set_mode(if exec { mode | 0o111 } else { mode & !0o111 });
+            fs::set_permissions(&full, perm)?;
+        }
+        ov.insert(p.clone(), exec);
+    }
+    crate::repo::write_atomic(&exec_path(repo), &serde_json::to_vec_pretty(&ov)?)?;
+    Ok(())
+}
+
+/// Forget pending exec overrides (after a commit recorded them).
+pub fn clear_exec_overrides(repo: &Repo) {
+    let _ = fs::remove_file(exec_path(repo));
+}
+
 /// Scan the working copy. With `store`, blobs are written to the object store
 /// (needed for commit); otherwise ids are only computed (status/diff).
 ///
@@ -72,6 +110,7 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
         }
     };
 
+    let overrides = exec_overrides(repo);
     let old_cache = StatCache::load(repo);
     let mut new_cache = StatCache::new(repo.config().eol);
     let mut out = FlatTree::new();
@@ -97,7 +136,10 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
         if let Some((size, mtime)) = stat {
             new_cache.entries.insert(rel.clone(), CacheEntry { size, mtime_ns: mtime, id });
         }
-        let exec = is_exec(entry.path()) || inherited.get(&rel).is_some_and(|e| e.exec);
+        let exec = match overrides.get(&rel) {
+            Some(x) => *x,
+            None => is_exec(entry.path()) || inherited.get(&rel).is_some_and(|e| e.exec),
+        };
         out.insert(rel, FileEntry { id, exec });
     }
     if new_cache.entries != old_cache.entries || old_cache.eol != new_cache.eol {
@@ -181,6 +223,8 @@ pub enum FileStatus {
     Added,
     Modified,
     Deleted,
+    /// Moved (and maybe edited); only produced by rename-aware reports.
+    Renamed,
 }
 
 impl FileStatus {
@@ -189,6 +233,7 @@ impl FileStatus {
             FileStatus::Added => 'A',
             FileStatus::Modified => 'M',
             FileStatus::Deleted => 'D',
+            FileStatus::Renamed => 'R',
         }
     }
 }

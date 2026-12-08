@@ -11,14 +11,26 @@
 //! | GET  /api/why?symbol=&path=&limit=      | history of one symbol                     |
 //! | GET  /api/log?limit=&symbols=           | history                                   |
 //! | GET  /api/graph                         | files, symbols, import + call edges       |
-//! | GET  /api/coord                         | leases, lanes, marks                      |
+//! | GET  /api/coord                         | leases, lanes, marks, agents present      |
+//! | GET  /api/calls?path=&symbol=&names=    | callers/callees (language server or names)|
 //! | GET  /api/heat?limit=&since=&path=      | churn per file and symbol (since: secs)   |
 //! | GET  /api/builds                        | build profiles (hacx.builds.toml)         |
 //! | GET  /api/regions?path=&profile=&rev=   | #if / #[cfg] regions under a profile      |
 //! | GET  /api/tags                          | tags with their patch stacks              |
 //! | GET  /api/tagdiff?a=&b=                 | patches in one tag/rev but not the other  |
 //! | GET  /api/events (WebSocket)            | live events (files_changed, head_changed) |
+//! | GET  /api/changes?since=&wait=&path=&symbol= | events after `since` (long-poll)     |
+//! | GET  /api/merge                         | unfinished merge and unresolved files     |
+//! | POST /api/write {path,text,expect?}     | save a working-copy file (409 if stale)   |
+//! | POST /api/commit {message,intent?}      | record the working copy                   |
+//! | POST /api/claim {target,ttl?,note?,force?} | lease a file or symbol                 |
+//! | POST /api/release {target?,force?}      | release one lease, or all of yours        |
+//! | POST /api/tag {name,at?,message?,profile?,force?} | tag with its patch stack       |
+//! | POST /api/merge/abort                   | abandon an unfinished merge               |
 //! | POST /api/shutdown                      | stops the daemon                          |
+//!
+//! Writes act as the workspace's own identity (`hx` config / git user), i.e.
+//! the person at Studio.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,12 +102,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/log", get(log))
         .route("/api/graph", get(graph))
         .route("/api/coord", get(coord))
+        .route("/api/calls", get(calls))
         .route("/api/heat", get(heat))
         .route("/api/builds", get(builds))
         .route("/api/regions", get(regions))
         .route("/api/tags", get(tags))
         .route("/api/tagdiff", get(tagdiff))
         .route("/api/events", get(events))
+        .route("/api/changes", get(changes))
+        .route("/api/merge", get(merge_state))
+        .route("/api/write", post(write_file))
+        .route("/api/commit", post(commit))
+        .route("/api/claim", post(claim))
+        .route("/api/release", post(release))
+        .route("/api/tag", post(tag_new))
+        .route("/api/merge/abort", post(merge_abort))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         // Outermost: answers CORS preflights (which carry no token) for the
@@ -156,6 +177,7 @@ async fn info(State(s): State<Arc<AppState>>) -> ApiResult {
             "head": head.id,
             "port": port,
             "version": env!("CARGO_PKG_VERSION"),
+            "agent": hx_engine::coord::agent(repo),
         }))
     })
     .await
@@ -205,6 +227,7 @@ async fn file(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
         Ok(json!({
             "path": path,
             "binary": binary,
+            "hash": blake3::hash(&data).to_hex().to_string(),
             "text": if binary { None } else { Some(String::from_utf8_lossy(&data)) },
         }))
     })
@@ -303,7 +326,33 @@ async fn coord(State(s): State<Arc<AppState>>) -> ApiResult {
         use hx_engine::{coord, lane};
         let lanes: Vec<_> = lane::list(repo)?.iter().map(|l| lane::status(repo, &l.name)).collect::<anyhow::Result<_>>()?;
         let marks: Vec<_> = coord::marks(repo, None, None)?.into_iter().take(30).collect();
-        Ok(json!({ "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks, "lane": repo.lane() }))
+        Ok(json!({ "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks, "lane": repo.lane(), "presence": coord::presences(repo, 600) }))
+    })
+    .await
+}
+
+/// Callers and callees: the language server when there is one (exact),
+/// else the name-matched graph. `names=1` skips the server.
+async fn calls(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    let st = s.clone();
+    blocking(s, move |repo| {
+        let path = param(&q, "path")?.to_string();
+        let symbol = param(&q, "symbol")?.to_string();
+        let names = q.get("names").is_some_and(|v| v == "1" || v == "true");
+        let timeout = std::time::Duration::from_secs(q.get("timeout").and_then(|t| t.parse().ok()).unwrap_or(90));
+        let lsp = hx_symbols::language_for_path(&path).and_then(hx_engine::lsp::server_for).filter(|_| !names);
+        let mut note = None;
+        let c = match lsp.map(|_| hx_engine::lsp::calls(repo, &path, &symbol, timeout)) {
+            Some(Ok(c)) => c,
+            other => {
+                if let Some(Err(e)) = other {
+                    note = Some(format!("language server failed: {e:#}"));
+                }
+                let mut cache = st.analyses.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cache poisoned".into()))?;
+                hx_engine::graph::name_calls(repo, &path, &symbol, &mut cache)?
+            }
+        };
+        Ok(json!({ "calls": c, "note": note }))
     })
     .await
 }
@@ -374,6 +423,72 @@ async fn tagdiff(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
     .await
 }
 
+/// Whether a `files_changed` change touches `path` (prefix) / `symbol`.
+fn change_matches(c: &Value, path: Option<&str>, symbol: Option<&str>) -> bool {
+    let p = c.get("path").and_then(Value::as_str).unwrap_or("");
+    if path.is_some_and(|f| !(p == f || p.starts_with(&format!("{}/", f.trim_end_matches('/'))) || (f.ends_with('/') && p.starts_with(f)))) {
+        return false;
+    }
+    match symbol {
+        None => true,
+        Some(q) => c
+            .get("delta")
+            .filter(|d| d.is_array())
+            .or_else(|| c.pointer("/vs_head/symbols"))
+            .and_then(Value::as_array)
+            .is_some_and(|ss| ss.iter().any(|s| s.get("path").and_then(Value::as_str).is_some_and(|sp| hx_engine::symbol_matches(sp, q)))),
+    }
+}
+
+/// Events after `since`, filtered; with path/symbol filters only file edits
+/// (narrowed to matching files) and lease violations on them are returned.
+fn pick_events(s: &AppState, since: u64, path: Option<&str>, symbol: Option<&str>) -> (u64, Vec<Value>) {
+    let log = s.log.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for ev in log.items.iter().filter(|e| e["seq"].as_u64().unwrap_or(0) > since) {
+        if path.is_none() && symbol.is_none() {
+            out.push(ev.clone());
+            continue;
+        }
+        match ev["type"].as_str() {
+            Some("files_changed") => {
+                let keep: Vec<Value> =
+                    ev["changes"].as_array().into_iter().flatten().filter(|c| change_matches(c, path, symbol)).cloned().collect();
+                if !keep.is_empty() {
+                    let mut e = ev.clone();
+                    e["changes"] = Value::Array(keep);
+                    out.push(e);
+                }
+            }
+            Some("lease_violation") if change_matches(ev, path, None) => out.push(ev.clone()),
+            _ => {}
+        }
+    }
+    (log.next, out)
+}
+
+/// Long-poll: return events after `since` as soon as there are any, or an
+/// empty list after `wait` seconds (default 25, max 120).
+async fn changes(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    let since: u64 = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let wait = q.get("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(25).min(120);
+    let (path, symbol) = (q.get("path").map(String::as_str), q.get("symbol").map(String::as_str));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+    loop {
+        let notified = s.logged.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let (seq, events) = pick_events(&s, since, path, symbol);
+        if !events.is_empty() || tokio::time::Instant::now() >= deadline {
+            return Ok(Json(json!({ "seq": seq, "events": events })));
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            let (seq, events) = pick_events(&s, since, path, symbol);
+            return Ok(Json(json!({ "seq": seq, "events": events })));
+        }
+    }
+}
+
 async fn events(State(s): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
     let rx = s.events.subscribe();
     ws.on_upgrade(move |socket| forward(socket, rx))
@@ -406,6 +521,112 @@ async fn forward(mut socket: WebSocket, mut rx: tokio::sync::broadcast::Receiver
             },
         }
     }
+}
+
+fn body_str(b: &Value, k: &str) -> Option<String> {
+    b.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// A repository-relative path that stays inside the working copy and out of
+/// `.hacx` / `.git`.
+fn safe_path(p: &str) -> Result<String, ApiError> {
+    let p = p.replace('\\', "/");
+    let bad = p.is_empty()
+        || p.starts_with('/')
+        || p.contains(':')
+        || p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        || matches!(p.split('/').next(), Some(".hacx" | ".git"));
+    if bad {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("refusing to write {p:?}")));
+    }
+    Ok(p)
+}
+
+async fn write_file(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        let path = safe_path(&body_str(&b, "path").ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing path".into()))?)?;
+        let text = b.get("text").and_then(Value::as_str).ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing text".into()))?;
+        let full = repo.root().join(&path);
+        // Refuse to overwrite edits made since the editor loaded the file.
+        if let Some(expect) = body_str(&b, "expect") {
+            let cur = std::fs::read(&full).ok().map(|d| blake3::hash(&d).to_hex().to_string());
+            if cur.as_deref().is_some_and(|c| c != expect) {
+                return Err(ApiError(StatusCode::CONFLICT, format!("{path} changed on disk since it was opened")));
+            }
+        }
+        if let Some(d) = full.parent() {
+            std::fs::create_dir_all(d).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        std::fs::write(&full, text).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(json!({ "ok": true, "path": path, "hash": blake3::hash(text.as_bytes()).to_hex().to_string() }))
+    })
+    .await
+}
+
+async fn commit(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        let message = body_str(&b, "message").ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "a commit needs a message".into()))?;
+        let mut repo = Repo::discover(repo.root())?;
+        let out = hx_engine::commit(&mut repo, message, body_str(&b, "intent"), None, false)?;
+        to_json(out)
+    })
+    .await
+}
+
+async fn claim(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::coord;
+        let raw = body_str(&b, "target").ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing target".into()))?;
+        let (p, sym) = coord::split_target(&raw);
+        let target = match sym {
+            Some(sym) => format!("{}::{sym}", safe_path(p)?),
+            None => safe_path(p)?,
+        };
+        let ttl = coord::parse_duration(&body_str(&b, "ttl").unwrap_or_else(|| "30m".into()))?;
+        let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+        to_json(coord::claim(repo, &target, &coord::agent(repo), ttl, body_str(&b, "note"), force)?)
+    })
+    .await
+}
+
+async fn release(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::coord;
+        let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let target = body_str(&b, "target");
+        Ok(json!({ "released": coord::release(repo, target.as_deref(), &coord::agent(repo), force)? }))
+    })
+    .await
+}
+
+async fn tag_new(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        let name = body_str(&b, "name").ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing name".into()))?;
+        let at = rev::resolve(repo, &body_str(&b, "at").unwrap_or_else(|| "@".into()))?;
+        let opts = hx_engine::tags::CreateOpts {
+            message: body_str(&b, "message"),
+            profile: body_str(&b, "profile"),
+            base: body_str(&b, "base"),
+            force: b.get("force").and_then(Value::as_bool).unwrap_or(false),
+        };
+        to_json(hx_engine::tags::create(repo, &name, at, opts)?)
+    })
+    .await
+}
+
+async fn merge_state(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::integrate;
+        Ok(match integrate::state(repo)? {
+            Some(st) => json!({ "merging": true, "label": st.label, "other": st.other, "conflicted": st.conflicted, "unresolved": integrate::unresolved(repo, &st) }),
+            None => json!({ "merging": false }),
+        })
+    })
+    .await
+}
+
+async fn merge_abort(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| Ok(json!({ "restored": hx_engine::integrate::abort(repo)? }))).await
 }
 
 async fn shutdown(State(s): State<Arc<AppState>>) -> Json<Value> {

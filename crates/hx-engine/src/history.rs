@@ -1,8 +1,13 @@
 //! Symbol history: every change that touched a symbol, newest first.
+//!
+//! Served from the per-change touch cache (see [`crate::heat`]), so asking
+//! without a file is cheap after the first run. Renames are followed: once a
+//! symbol (or its file) turns out to have had another name, older changes
+//! are searched under that name.
 
 use anyhow::Result;
-use hx_core::change::{self, Change};
-use hx_core::{ObjectId, ObjectKind, Repo, tree};
+use hx_core::change;
+use hx_core::{ObjectId, Repo};
 use hx_symbols::SymbolStatus;
 use serde::Serialize;
 
@@ -21,67 +26,67 @@ pub struct SymbolEvent {
     pub kind: String,
     pub symbol: String,
     pub status: SymbolStatus,
+    /// Old name, when this change renamed the symbol.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
-/// Changes reachable from `tip` that added, modified or removed a symbol
-/// matching `query`. With `file`, only that file is examined (much faster).
+/// Changes reachable from `tip` that added, modified, renamed or removed a
+/// symbol matching `query` (optionally only in `file`). Merges are skipped:
+/// the changes they bring in are listed themselves.
 pub fn symbol_history(repo: &Repo, tip: ObjectId, query: &str, file: Option<&str>, limit: Option<usize>) -> Result<Vec<SymbolEvent>> {
     let mut out = Vec::new();
+    let mut names: Vec<String> = vec![query.to_string()];
+    let mut file = file.map(str::to_string);
     for (id, c) in change::walk(repo, &[tip])? {
         if limit.is_some_and(|l| out.len() >= l) {
             break;
         }
-        let parent = match c.parents.first() {
-            Some(p) => Some(Change::load(repo, *p)?),
-            None => None,
-        };
-        let files: Vec<String> = match file {
-            Some(f) => vec![f.to_string()],
-            None => {
-                let old = match &parent {
-                    Some(p) => tree::read_flat(repo, p.tree)?,
-                    None => Default::default(),
-                };
-                let new = tree::read_flat(repo, c.tree)?;
-                hx_core::worktree::compare(&old, &new).into_iter().map(|f| f.path).collect()
-            }
-        };
-        for path in files {
-            if hx_symbols::language_for_path(&path).is_none() {
+        if c.parents.len() > 1 {
+            continue;
+        }
+        let mut older_file = None;
+        let mut older_names = Vec::new();
+        for t in crate::heat::touches(repo, id, &c)? {
+            if file.as_ref().is_some_and(|f| *f != t.path) {
                 continue;
             }
-            let new = tree::lookup(repo, c.tree, &path)?;
-            let old = match &parent {
-                Some(p) => tree::lookup(repo, p.tree, &path)?,
-                None => None,
-            };
-            if old.map(|e| e.id) == new.map(|e| e.id) {
-                continue;
+            if t.from.is_some() && file.is_some() {
+                older_file = t.from.clone();
             }
-            let read = |e: Option<hx_core::FileEntry>| -> Result<Option<Vec<u8>>> {
-                Ok(match e {
-                    Some(e) => Some(repo.get_kind(e.id, ObjectKind::Blob)?),
-                    None => None,
-                })
-            };
-            let (o, n) = (read(old)?, read(new)?);
-            for s in hx_symbols::diff(&path, o.as_deref(), n.as_deref()).unwrap_or_default() {
-                if symbol_matches(&s.path, query) {
-                    out.push(SymbolEvent {
-                        id,
-                        change_id: c.change_id.clone(),
-                        author: c.author.clone(),
-                        timestamp: c.timestamp,
-                        summary: c.summary().to_string(),
-                        intent: c.intent.clone(),
-                        file: path.clone(),
-                        kind: s.kind,
-                        symbol: s.path,
-                        status: s.status,
-                    });
+            for s in t.symbols {
+                if !names.iter().any(|q| symbol_matches(&s.path, q)) {
+                    continue;
                 }
+                if let (SymbolStatus::Renamed, Some(old)) = (s.status, &s.from) {
+                    older_names.push(old.clone());
+                }
+                out.push(SymbolEvent {
+                    id,
+                    change_id: c.change_id.clone(),
+                    author: c.author.clone(),
+                    timestamp: c.timestamp,
+                    summary: c.summary().to_string(),
+                    intent: c.intent.clone(),
+                    file: t.path.clone(),
+                    kind: s.kind,
+                    symbol: s.path,
+                    status: s.status,
+                    from: s.from,
+                });
             }
         }
+        if older_file.is_some() {
+            file = older_file;
+        }
+        for n in older_names {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    if let Some(l) = limit {
+        out.truncate(l);
     }
     Ok(out)
 }

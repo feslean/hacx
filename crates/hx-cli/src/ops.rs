@@ -8,12 +8,12 @@ use serde::Serialize;
 use serde_json::json;
 
 pub fn print_reports(files: &[FileReport]) {
-    let width = files.iter().map(|f| f.path.len()).max().unwrap_or(0).min(60);
+    let width = files.iter().map(|f| f.label().chars().count()).max().unwrap_or(0).min(60);
     for f in files {
         let counts = if f.binary { "binary".to_string() } else { format!("+{} -{}", f.added, f.removed) };
-        println!("{} {:<width$}  {counts}", f.status.letter(), f.path);
+        println!("{} {:<width$}  {counts}", f.status.letter(), f.label());
         for s in f.symbols.iter().flatten() {
-            println!("    {} {:<9} {}  L{}-{}", s.status.sigil(), s.kind, s.path, s.start_line, s.end_line);
+            println!("    {} {:<9} {}  L{}-{}", s.status.sigil(), s.kind, hx_engine::symbol_label(s), s.start_line, s.end_line);
         }
     }
 }
@@ -103,12 +103,12 @@ pub fn log_cmd(repo: &Repo, tip: ObjectId, limit: Option<usize>, symbols: bool, 
                 .iter()
                 .flatten()
                 .filter(|s| symbol.is_none_or(|q| symbol_matches(&s.path, q)))
-                .map(|s| format!("{}{}", s.status.sigil(), s.path))
+                .map(|s| format!("{}{}", s.status.sigil(), hx_engine::symbol_label(s)))
                 .collect();
             if symbol.is_some() && syms.is_empty() {
                 continue;
             }
-            println!("    {} {}{}", f.status.letter(), f.path, if syms.is_empty() { String::new() } else { format!("  {}", syms.join(" ")) });
+            println!("    {} {}{}", f.status.letter(), f.label(), if syms.is_empty() { String::new() } else { format!("  {}", syms.join(" ")) });
         }
     }
     Ok(())
@@ -279,6 +279,189 @@ pub fn why_print(_repo: &Repo, symbol: &str, ev: &[hx_engine::history::SymbolEve
     Ok(())
 }
 
+/// `hx calls`: language server first, name matching as the fallback.
+pub fn calls(repo: &Repo, target: &str, names: bool, timeout: u64, json: bool) -> Result<()> {
+    let (p, sym) = hx_engine::coord::split_target(target);
+    let sym = sym.ok_or_else(|| anyhow::anyhow!("give a symbol: path::Symbol"))?;
+    let path = hx_engine::repo_rel(repo, p)?;
+    let lang = hx_symbols::language_for_path(&path);
+    let mut note = None;
+    let c = match lang.and_then(hx_engine::lsp::server_for).filter(|_| !names) {
+        Some(_) => match hx_engine::lsp::calls(repo, &path, sym, std::time::Duration::from_secs(timeout)) {
+            Ok(c) => c,
+            Err(e) => {
+                note = Some(format!("language server failed ({e:#}); matched by name"));
+                hx_engine::graph::name_calls(repo, &path, sym, &mut Default::default())?
+            }
+        },
+        None => hx_engine::graph::name_calls(repo, &path, sym, &mut Default::default())?,
+    };
+    if json {
+        println!("{}", json!({ "calls": c, "note": note }));
+        return Ok(());
+    }
+    if let Some(n) = note {
+        eprintln!("{n}");
+    }
+    println!("{}::{} (via {})", c.path, c.symbol, c.server);
+    let site = |s: &hx_engine::lsp::CallSite| {
+        let d = s.detail.as_deref().map(|d| format!("  [{d}]")).unwrap_or_default();
+        format!("{}:{} {}{d}", s.path, s.line, s.name)
+    };
+    println!("callers ({}):", c.callers.len());
+    for s in &c.callers {
+        println!("  < {}", site(s));
+    }
+    println!("callees ({}):", c.callees.len());
+    for s in &c.callees {
+        println!("  > {}", site(s));
+    }
+    Ok(())
+}
+
+/// Minimal HTTP/1.1 GET against the local daemon; returns the body.
+fn daemon_get(repo: &Repo, route: &str, timeout: std::time::Duration) -> Result<serde_json::Value> {
+    use std::io::{Read, Write};
+    let path = repo.local_dir().join("daemon.json");
+    let info: serde_json::Value = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| anyhow::anyhow!("the daemon is not running (start it with `hxd`)"))?;
+    let port = info["port"].as_u64().unwrap_or(0) as u16;
+    let token = info["token"].as_str().unwrap_or("");
+    let mut s = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_millis(800))
+        .map_err(|e| anyhow::anyhow!("cannot reach the daemon on port {port}: {e}"))?;
+    s.set_read_timeout(Some(timeout))?;
+    write!(s, "GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Hacx-Token: {token}\r\nConnection: close\r\n\r\n")?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or_else(|| anyhow::anyhow!("bad response from daemon"))?;
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        // size CRLF data CRLF ... 0 CRLF CRLF
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 || after.len() < n {
+                break;
+            }
+            out.push_str(&after[..n]);
+            rest = after[n..].trim_start_matches("\r\n");
+        }
+        out
+    } else {
+        body.to_string()
+    };
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("daemon: {e}: {body}"))?;
+    if v.get("ok") == Some(&serde_json::Value::Bool(false)) {
+        anyhow::bail!("daemon: {}", v["error"].as_str().unwrap_or("error"));
+    }
+    Ok(v)
+}
+
+fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~/:".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+fn print_event(ev: &serde_json::Value) {
+    match ev["type"].as_str().unwrap_or("") {
+        "files_changed" => {
+            for c in ev["changes"].as_array().into_iter().flatten() {
+                let letter = match c["edit"].as_str() {
+                    Some("added") => 'A',
+                    Some("deleted") => 'D',
+                    _ => 'M',
+                };
+                let syms: Vec<String> = c
+                    .get("delta")
+                    .filter(|d| d.is_array())
+                    .or_else(|| c.pointer("/vs_head/symbols"))
+                    .and_then(|s| s.as_array())
+                    .into_iter()
+                    .flatten()
+                    .map(|s| {
+                        let sig = match s["status"].as_str() {
+                            Some("added") => "+",
+                            Some("removed") => "-",
+                            Some("renamed") => ">",
+                            _ => "~",
+                        };
+                        format!("{sig}{}", s["path"].as_str().unwrap_or("?"))
+                    })
+                    .collect();
+                let by = c["by"].as_str().map(|b| format!(" by {b}")).unwrap_or_default();
+                let syms = if syms.is_empty() { String::new() } else { format!("  {}", syms.join(" ")) };
+                println!("{letter} {}{by}{syms}", c["path"].as_str().unwrap_or("?"));
+            }
+        }
+        "lease_violation" => println!(
+            "! {} edited by {} under {}'s lease on {}",
+            ev["target"].as_str().unwrap_or("?"),
+            ev["by"].as_str().unwrap_or("?"),
+            ev["holder"].as_str().unwrap_or("?"),
+            ev["lease"].as_str().unwrap_or("?")
+        ),
+        "head_changed" => println!(
+            "@ {} {}",
+            ev["branch"].as_str().unwrap_or("(detached)"),
+            ev["head"].as_str().map(|h| &h[..12.min(h.len())]).unwrap_or("")
+        ),
+        "coord_changed" => println!("* leases/marks/lanes changed"),
+        "tags_changed" => println!("* tags changed"),
+        other => println!("* {other}"),
+    }
+}
+
+/// `hx watch`: long-poll the daemon's event log.
+pub fn watch(repo: &Repo, path: Option<String>, symbol: Option<String>, since: Option<u64>, once: bool, wait: u64, json: bool) -> Result<()> {
+    let (mut path, mut symbol) = (path.map(|p| hx_engine::repo_rel(repo, &p)).transpose()?, symbol);
+    if let Some((p, s)) = symbol.clone().and_then(|s| s.split_once("::").map(|(a, b)| (a.to_string(), b.to_string())))
+        && path.is_none()
+        && !p.is_empty()
+        && (p.contains('.') || p.contains('/'))
+    {
+        path = Some(hx_engine::repo_rel(repo, &p)?);
+        symbol = Some(s);
+    }
+    let mut filter = String::new();
+    if let Some(p) = &path {
+        filter.push_str(&format!("&path={}", query_escape(p)));
+    }
+    if let Some(s) = &symbol {
+        filter.push_str(&format!("&symbol={}", query_escape(s)));
+    }
+    let mut seq = match since {
+        Some(s) => s,
+        None => daemon_get(repo, "/api/changes?since=18446744073709551615&wait=0", std::time::Duration::from_secs(5))?["seq"].as_u64().unwrap_or(0),
+    };
+    loop {
+        let route = format!("/api/changes?since={seq}&wait={wait}{filter}");
+        let v = daemon_get(repo, &route, std::time::Duration::from_secs(wait + 10))?;
+        let events = v["events"].as_array().cloned().unwrap_or_default();
+        seq = v["seq"].as_u64().unwrap_or(seq);
+        if json {
+            if once || !events.is_empty() {
+                println!("{}", json!({ "seq": seq, "events": events }));
+            }
+        } else {
+            for ev in &events {
+                print_event(ev);
+            }
+        }
+        if once {
+            if !json {
+                println!("seq {seq}{}", if events.is_empty() { " (no changes)" } else { "" });
+            }
+            return Ok(());
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+}
+
 pub fn daemon_cmd(repo: &Repo, action: &str, json: bool) -> Result<()> {
     use std::io::{Read, Write};
     let path = repo.local_dir().join("daemon.json");
@@ -361,9 +544,9 @@ pub fn merge_print(label: &str, out: &hx_engine::integrate::MergeOut, json: bool
     Ok(())
 }
 
-pub fn apply_print(repo: &mut Repo, p: &hx_engine::patch::Patch, check: bool, commit: bool, json: bool) -> Result<()> {
+pub fn apply_print(repo: &mut Repo, p: &hx_engine::patch::Patch, check: bool, commit: bool, strict: bool, json: bool) -> Result<()> {
     use hx_engine::patch::Outcome;
-    let r = hx_engine::patch::apply(repo, p, check)?;
+    let r = hx_engine::patch::apply_opts(repo, p, check, strict)?;
     let committed = if commit && !check && r.clean() && r.files.iter().any(|f| f.outcome != Outcome::AlreadyApplied) {
         let msg = format!("{}\nPicked-From: {}\n", p.message.trim_end(), p.change_id);
         Some(hx_engine::commit(repo, msg, p.intent.clone(), Some(p.author.clone()), false)?)

@@ -8,12 +8,12 @@ interface Props {
   onSelect: (symbolPath: string) => void;
 }
 
-const SIGIL = { added: "+", modified: "~", removed: "−" } as const;
+const SIGIL = { added: "+", modified: "~", removed: "−", renamed: "›" } as const;
 
 export default function SymbolPanel({ file, report, selected, onSelect }: Props) {
   const [q, setQ] = useState("");
   const changed = useMemo(() => {
-    const m = new Map<string, "added" | "modified" | "removed">();
+    const m = new Map<string, "added" | "modified" | "removed" | "renamed">();
     for (const s of report?.symbols ?? []) m.set(s.path, s.status);
     return m;
   }, [report]);

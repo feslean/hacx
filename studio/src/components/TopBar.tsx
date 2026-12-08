@@ -25,10 +25,12 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
         .filter(Boolean)
         .join("\n")
     : "Pick a build profile to dim code it compiles out";
-  const agents = [...new Set([...coord.leases.map((l) => l.holder), ...coord.lanes.flatMap((l) => (l.agent ? [l.agent] : []))])];
+  const present = (coord.presence ?? []).filter((p) => Date.now() / 1000 - p.seen < 600);
+  const agents = [...new Set([...present.map((p) => p.agent), ...coord.leases.map((l) => l.holder), ...coord.lanes.flatMap((l) => (l.agent ? [l.agent] : []))])];
   const coordTitle = [
     ...coord.leases.map((l) => `🔒 ${l.target} — ${l.holder}, ${leftOf(l)} left${l.note ? ` (${l.note})` : ""}`),
     ...coord.lanes.map((l) => `⑂ lane ${l.name}${l.agent ? ` (${l.agent})` : ""}: ${l.ahead} ahead, ${l.behind} behind ${l.onto}${l.last_mark ? ` — ${l.last_mark}` : ""}`),
+    ...present.map((p) => `● ${p.agent}${p.lane ? ` in lane ${p.lane}` : ""}: hx ${p.command}, ${Math.max(0, Math.round(Date.now() / 1000 - p.seen))}s ago`),
   ].join("\n");
   return (
     <header className="topbar">
@@ -43,7 +45,7 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
         {info?.branch && <span className="chip branch">⎇ {info.branch}</span>}
         {info?.head && <span className="chip mono">{shortId(info.head)}</span>}
         {dirty > 0 && <span className="chip" style={{ color: "var(--c-modified)" }}>{dirty} changed</span>}
-        {(coord.leases.length > 0 || coord.lanes.length > 0) && (
+        {(coord.leases.length > 0 || coord.lanes.length > 0 || present.length > 0) && (
           <span className="chip agents" title={coordTitle}>
             {agents.slice(0, 5).map((a) => (
               <span key={a} className="agent-dot" style={{ background: agentColor(a) }} />

@@ -47,6 +47,69 @@ pub const ALL: &[Lang] = &[
     Lang::TypeScript,
 ];
 
+/// Language of a file from its path and content: a `.h` header is C++ only
+/// when it uses C++ (classes, namespaces, templates, `::`, access labels),
+/// otherwise C, so C code that uses C++ keywords as names still parses.
+pub fn language_for(path: &str, src: &[u8]) -> Option<Lang> {
+    let lang = language_for_path(path)?;
+    let file = path.rsplit('/').next().unwrap_or(path);
+    if lang == Lang::Cpp && file.to_ascii_lowercase().ends_with(".h") && !looks_like_cpp(src) {
+        return Some(Lang::C);
+    }
+    Some(lang)
+}
+
+fn looks_like_cpp(src: &[u8]) -> bool {
+    let raw = String::from_utf8_lossy(&src[..src.len().min(256 * 1024)]);
+    // Drop block comments (keeping line breaks) so their words don't count.
+    let mut text = String::with_capacity(raw.len());
+    let mut rest: &str = &raw;
+    while let Some(i) = rest.find("/*") {
+        text.push_str(&rest[..i]);
+        match rest[i + 2..].find("*/") {
+            Some(j) => {
+                text.extend(rest[i..i + 2 + j + 2].chars().filter(|c| *c == '\n'));
+                rest = &rest[i + 2 + j + 2..];
+            }
+            None => {
+                rest = "";
+            }
+        }
+    }
+    text.push_str(rest);
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("//") || l.is_empty() {
+            continue;
+        }
+        let words: Vec<&str> = l.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        let first = words.first().copied().unwrap_or("");
+        let cpp_start = match first {
+            "namespace" | "template" => true,
+            "class" => !l.contains('='),
+            "using" => words.len() >= 2 && l.ends_with(';'),
+            _ => false,
+        };
+        if cpp_start {
+            return true;
+        }
+        if l.starts_with('#') {
+            // `#include <vector>`: standard C++ headers have no extension.
+            if let Some(rest) = l.strip_prefix("#include") {
+                let r = rest.trim();
+                if r.starts_with('<') && r.ends_with('>') && !r.contains('.') {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if matches!(l, "public:" | "private:" | "protected:") || l.contains("::") || l.contains("extern \"C++\"") || words.contains(&"constexpr") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn language_for_path(path: &str) -> Option<Lang> {
     let file = path.rsplit('/').next().unwrap_or(path);
     let ext = file.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;

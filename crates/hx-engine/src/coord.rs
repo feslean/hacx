@@ -4,7 +4,12 @@
 //! target in `.hacx/leases/`. A lease on a file or a type covers everything
 //! inside it. They expire on their own (TTL), so a crashed agent never holds
 //! a lock forever. Committing over someone else's lease warns or blocks,
-//! depending on `config.leases`.
+//! depending on `config.leases`. Claims and releases run under a lock file
+//! (`.hacx/leases/.lock`), so two overlapping claims can't both succeed.
+//!
+//! **Presence**: every hx command run with an agent identity (`HX_AGENT`,
+//! `--agent`, MCP) refreshes `.hacx/presence/<agent>.json`, so the daemon can
+//! attribute live edits in a workspace to the agent working there.
 //!
 //! **Marks** are checkpoints an agent leaves for its future self (or the next
 //! agent): a summary, the next step, open questions, plus the files and
@@ -127,6 +132,43 @@ fn lease_dir(repo: &Repo) -> PathBuf {
     repo.hacx_dir().join("leases")
 }
 
+/// Exclusive lock over the lease directory, released on drop. A lock older
+/// than 10 s is stale (its holder died) and is taken over.
+struct LeaseLock(PathBuf);
+
+impl LeaseLock {
+    fn take(repo: &Repo) -> Result<LeaseLock> {
+        let dir = lease_dir(repo);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(".lock");
+        for _ in 0..500 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(LeaseLock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() >= 10);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("lease lock {} is busy", path.display())
+    }
+}
+
+impl Drop for LeaseLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn lease_file(repo: &Repo, target: &str) -> PathBuf {
     lease_dir(repo).join(format!("{}.json", &blake3::hash(target.as_bytes()).to_hex()[..24]))
 }
@@ -171,6 +213,7 @@ pub struct LeaseConflict {
 /// Claim `target` for `holder` for `ttl` seconds. Renews an existing lease
 /// of the same holder. Fails on overlap with other holders unless `force`.
 pub fn claim(repo: &Repo, target: &str, holder: &str, ttl: i64, note: Option<String>, force: bool) -> Result<ClaimOut> {
+    let _lock = LeaseLock::take(repo)?;
     let ls = leases(repo)?;
     let others: Vec<Lease> = ls.iter().filter(|l| l.holder != holder && overlaps(&l.target, target)).cloned().collect();
     if !others.is_empty() && !force {
@@ -216,6 +259,7 @@ pub fn claim(repo: &Repo, target: &str, holder: &str, ttl: i64, note: Option<Str
 /// Release one target (or, with `None`, all of `holder`'s leases). Returns
 /// the released leases. Releasing another holder's lease needs `force`.
 pub fn release(repo: &Repo, target: Option<&str>, holder: &str, force: bool) -> Result<Vec<Lease>> {
+    let _lock = LeaseLock::take(repo)?;
     let mut out = Vec::new();
     for l in leases(repo)? {
         let hit = match target {
@@ -244,6 +288,77 @@ pub fn lease_conflicts(repo: &Repo, holder: &str, targets: &[String]) -> Result<
         }
     }
     Ok(out)
+}
+
+// ---- presence --------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Presence {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// Workspace root the agent works in.
+    pub workspace: String,
+    /// Last hx command it ran.
+    pub command: String,
+    pub seen: i64,
+}
+
+fn presence_dir(repo: &Repo) -> PathBuf {
+    repo.hacx_dir().join("presence")
+}
+
+fn workspace_key(repo: &Repo) -> String {
+    crate::display_path(repo.root().to_path_buf()).to_string_lossy().replace('\\', "/")
+}
+
+/// Record that `agent` is active in this workspace (best effort).
+pub fn touch_presence(repo: &Repo, agent: &str, command: &str) -> Result<()> {
+    let p = Presence {
+        agent: agent.to_string(),
+        lane: repo.lane().map(str::to_string),
+        workspace: workspace_key(repo),
+        command: command.to_string(),
+        seen: now(),
+    };
+    let name = format!("{}.json", &blake3::hash(format!("{}\0{}", p.agent, p.workspace).as_bytes()).to_hex()[..24]);
+    write_atomic(&presence_dir(repo).join(name), &serde_json::to_vec_pretty(&p)?)?;
+    Ok(())
+}
+
+/// Agents seen within `within` seconds, newest first.
+pub fn presences(repo: &Repo, within: i64) -> Vec<Presence> {
+    let t = now();
+    let mut out: Vec<Presence> = fs::read_dir(presence_dir(repo))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<Presence>(&b).ok()))
+        .filter(|p| t - p.seen <= within)
+        .collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.seen));
+    out
+}
+
+/// Who most likely made a live edit touching `targets` in this workspace:
+/// an agent present here holding a lease over it, else the one agent active
+/// here in the last two minutes. None: unknown (often a human).
+pub fn attribute(repo: &Repo, targets: &[String]) -> Option<String> {
+    let ws = workspace_key(repo);
+    let here: Vec<Presence> = presences(repo, 600).into_iter().filter(|p| p.workspace == ws).collect();
+    if let Ok(ls) = leases(repo) {
+        for l in &ls {
+            if here.iter().any(|p| p.agent == l.holder) && targets.iter().any(|t| overlaps(&l.target, t)) {
+                return Some(l.holder.clone());
+            }
+        }
+    }
+    let t = now();
+    let recent: Vec<&Presence> = here.iter().filter(|p| t - p.seen <= 120).collect();
+    match recent.as_slice() {
+        [one] => Some(one.agent.clone()),
+        _ => None,
+    }
 }
 
 /// Parse `90s`, `10m`, `2h`, `1d` or plain seconds.
@@ -361,11 +476,15 @@ pub fn drop_mark(repo: &Repo, id: &str) -> Result<Mark> {
     }
 }
 
-/// Marks written while working on top of `parent` before `c` was recorded:
-/// the context behind a change.
+/// The context behind a change: the marks it recorded, or (for changes made
+/// before marks were stored) marks written on top of its parent before it.
 pub fn marks_for_change(repo: &Repo, c: &Change) -> Result<Vec<Mark>> {
+    let all = marks(repo, None, None)?;
+    if !c.marks.is_empty() {
+        return Ok(all.into_iter().filter(|m| c.marks.contains(&m.id)).collect());
+    }
     let parent = c.parents.first().copied();
-    Ok(marks(repo, None, None)?.into_iter().filter(|m| m.head == parent && m.created <= c.timestamp + 5).collect())
+    Ok(all.into_iter().filter(|m| m.head == parent && m.created <= c.timestamp + 5).collect())
 }
 
 // ---- resume ----------------------------------------------------------------

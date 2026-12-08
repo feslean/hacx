@@ -171,6 +171,46 @@ enum Cmd {
     },
     /// Who holds which leases, and what each lane is doing.
     Who,
+    /// Callers and callees of a symbol: exact from a language server
+    /// (rust-analyzer, clangd, gopls, pyright, ...) when one is installed,
+    /// else matched by name.
+    Calls {
+        /// `path::Symbol`
+        target: String,
+        /// Name matching only (no language server).
+        #[arg(long)]
+        names: bool,
+        /// Seconds to wait for the language server to load the project.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Follow live edits through the daemon (hxd): files, symbols, who made
+    /// them, lease violations. `--once` waits for the next batch and exits.
+    Watch {
+        /// Only this file or directory.
+        #[arg(long)]
+        path: Option<String>,
+        /// Only edits to this symbol (`Sym` or `path::Sym`).
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Events after this sequence number (default: from now).
+        #[arg(long)]
+        since: Option<u64>,
+        /// Return after the first batch (or after --wait seconds).
+        #[arg(long)]
+        once: bool,
+        /// Seconds to wait per poll.
+        #[arg(long, default_value_t = 25)]
+        wait: u64,
+    },
+    /// Set or clear the exec bit (`+x` / `-x`), also where the filesystem
+    /// has none (Windows). Recorded by the next commit.
+    Chmod {
+        #[arg(allow_hyphen_values = true)]
+        mode: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Save a context checkpoint: what is done, what is next.
     Mark {
         summary: String,
@@ -329,6 +369,9 @@ enum PatchCmd {
         /// Commit with the patch's message, intent and author when clean.
         #[arg(long)]
         commit: bool,
+        /// Refuse when the working copy lacks a symbol the patch requires.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -394,6 +437,14 @@ fn main() {
     if let Some(a) = &cli.agent {
         // SAFETY: single-threaded at this point.
         unsafe { std::env::set_var("HX_AGENT", a) };
+    }
+    // Agents announce themselves so live edits can be attributed to them.
+    if let Ok(a) = std::env::var("HX_AGENT")
+        && !a.trim().is_empty()
+        && let Ok(repo) = open()
+    {
+        let cmd = std::env::args().skip(1).find(|x| !x.starts_with('-')).unwrap_or_default();
+        let _ = hx_engine::coord::touch_presence(&repo, a.trim(), &cmd);
     }
     if let Err(e) = run(cli) {
         if json {
@@ -663,13 +714,29 @@ fn run(cli: Cli) -> Result<()> {
                     None => repo.head()?.branch.unwrap_or_else(|| "main".into()),
                 };
                 let st = hx_git::import(&mut repo, &from, &branch, &into)?;
-                emit(json, serde_json::to_value(&st)?, || {
+                // Bring over git tags on imported commits, oldest commit first so
+                // each tag's stack is measured from the one before it.
+                let mut gtags = hx_git::git_tags(&repo, &from)?;
+                gtags.sort_by_key(|t| (Change::load(&repo, t.target).map(|c| c.timestamp).unwrap_or(0), t.name.clone()));
+                let mut tags = Vec::new();
+                for t in gtags {
+                    if hx_engine::tags::validate_name(&t.name).is_err() || repo.tag_target(&t.name).is_some() {
+                        continue; // existing hacx tags win; export pushes them back to git
+                    }
+                    let opts = hx_engine::tags::CreateOpts { message: t.message, profile: None, base: None, force: false };
+                    hx_engine::tags::create(&repo, &t.name, t.target, opts)?;
+                    tags.push(t.name);
+                }
+                let mut v = serde_json::to_value(&st)?;
+                v["tags"] = json!(tags);
+                emit(json, v, || {
                     format!(
-                        "imported {} change(s) into {} ({} already present){}",
+                        "imported {} change(s) into {} ({} already present){}{}",
                         st.imported,
                         st.branch,
                         st.skipped,
-                        if st.eol == Eol::Lf { "; eol=lf to match git autocrlf" } else { "" }
+                        if st.eol == Eol::Lf { "; eol=lf to match git autocrlf" } else { "" },
+                        if tags.is_empty() { String::new() } else { format!("; tags: {}", tags.join(", ")) }
                     )
                 });
             }
@@ -706,6 +773,23 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Claim { target, ttl, note, force } => agent::claim(&open()?, &target, &ttl, note, force, json)?,
         Cmd::Release { target, all, force } => agent::release(&open()?, target.as_deref(), all, force, json)?,
         Cmd::Who => agent::who(&open()?, json)?,
+        Cmd::Calls { target, names, timeout } => ops::calls(&open()?, &target, names, timeout, json)?,
+        Cmd::Watch { path, symbol, since, once, wait } => ops::watch(&open()?, path, symbol, since, once, wait, json)?,
+        Cmd::Chmod { mode, paths } => {
+            let exec = match mode.as_str() {
+                "+x" => true,
+                "-x" => false,
+                m => anyhow::bail!("mode must be +x or -x, not {m:?}"),
+            };
+            let repo = open()?;
+            let rel = paths.iter().map(|p| hx_engine::repo_rel(&repo, p)).collect::<anyhow::Result<Vec<_>>>()?;
+            hx_core::worktree::set_exec(&repo, &rel, exec)?;
+            if json {
+                println!("{}", serde_json::json!({ "exec": exec, "paths": rel }));
+            } else {
+                println!("{mode} {}", rel.join(" "));
+            }
+        }
         Cmd::Mark { summary, next, questions } => agent::mark(&open()?, summary, next, questions, json)?,
         Cmd::Marks { limit, agent: a, all, drop } => agent::marks(&open()?, limit, a, all, drop, json)?,
         Cmd::Resume { agent: a, limit } => agent::resume(&open()?, a.as_deref(), limit, json)?,
@@ -750,17 +834,17 @@ fn run(cli: Cli) -> Result<()> {
                     None => println!("{text}"),
                 }
             }
-            PatchCmd::Apply { file, check, commit } => {
+            PatchCmd::Apply { file, check, commit, strict } => {
                 let mut repo = open()?;
                 let p: hx_engine::patch::Patch = serde_json::from_slice(&std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?)
                     .context("not an hxpatch")?;
-                ops::apply_print(&mut repo, &p, check, commit, json)?;
+                ops::apply_print(&mut repo, &p, check, commit, strict, json)?;
             }
         },
         Cmd::Pick { rev: spec, no_commit } => {
             let mut repo = open()?;
             let p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
-            ops::apply_print(&mut repo, &p, false, !no_commit, json)?;
+            ops::apply_print(&mut repo, &p, false, !no_commit, false, json)?;
         }
         Cmd::Mcp => mcp::serve()?,
         Cmd::Heat { limit, since, path, top, rev: spec } => human::heat(&open()?, &spec, limit, since, path, top, json)?,

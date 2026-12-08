@@ -5,12 +5,21 @@
 //! previous scan, so ignore rules are applied exactly as in `hx status`.
 //!
 //! Events (JSON text frames on /api/events):
-//! - `files_changed`: `{ changes: [{ path, edit: added|modified|deleted, vs_head: FileReport|null }] }`
-//!   where `vs_head` is the file's full status against HEAD, symbols included.
+//! - `files_changed`: `{ changes: [{ path, edit: added|modified|deleted, vs_head: FileReport|null, delta, by }] }`
+//!   where `vs_head` is the file's full status against HEAD, symbols included,
+//!   `delta` the symbols this edit itself changed (vs the previous scan), and
+//!   `by` who most likely made the edit: an agent present in this
+//!   workspace holding a lease on it, the one agent active here, else the
+//!   workspace's own identity (usually the human).
+//! - `lease_violation`: `{ path, target, holder, by }` when a live edit
+//!   touches code leased by someone other than its editor.
 //! - `head_changed`: `{ branch, head }` after a commit, amend or branch switch.
 //! - `coord_changed`: `{ leases, lanes, marks }` when a lease, mark or lane changes.
 //! - `tags_changed`: `{}` when a tag is created, moved or deleted.
+//!
+//! Every event carries a `seq`; `/api/changes?since=` serves them to pollers.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -50,7 +59,9 @@ fn is_relevant(root: &Path, p: &Path) -> Touched {
         Some(".git") | None => Touched::default(),
         Some(".hacx") => match comps.get(1).map(String::as_str) {
             Some("HEAD" | "refs") => Touched { head: true, ..Default::default() },
-            Some("leases" | "marks") => Touched { coord: true, ..Default::default() },
+            // `.lock` is the lease lock: taken and dropped on every claim.
+            Some("leases") => Touched { coord: !comps.get(2).is_some_and(|n| n.starts_with('.')), ..Default::default() },
+            Some("marks" | "presence") => Touched { coord: true, ..Default::default() },
             Some("tags") => Touched { tags: true, ..Default::default() },
             // The registry (lanes/<name>.json), not files inside lane workspaces.
             Some("lanes") => Touched { coord: comps.len() == 3 && comps[2].ends_with(".json"), ..Default::default() },
@@ -60,11 +71,11 @@ fn is_relevant(root: &Path, p: &Path) -> Touched {
     }
 }
 
-fn coord_event(repo: &Repo) -> Result<String> {
+fn coord_event(repo: &Repo) -> Result<serde_json::Value> {
     use hx_engine::{coord, lane};
     let lanes: Vec<_> = lane::list(repo)?.iter().map(|l| lane::status(repo, &l.name)).collect::<Result<_>>()?;
     let marks: Vec<_> = coord::marks(repo, None, None)?.into_iter().take(30).collect();
-    Ok(json!({ "type": "coord_changed", "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks }).to_string())
+    Ok(json!({ "type": "coord_changed", "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks, "presence": coord::presences(repo, 600) }))
 }
 
 fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) {
@@ -72,6 +83,8 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
     let Ok(repo) = state.repo() else { return };
     let mut last_scan: FlatTree = worktree::scan(&repo, false).unwrap_or_default();
     let mut last_head: Option<Head> = repo.head().ok();
+    // Content of files as of the last edit we saw (for per-edit deltas).
+    let mut seen: HashMap<String, Vec<u8>> = HashMap::new();
 
     loop {
         // Wait for the first event, then collect until things go quiet.
@@ -98,32 +111,28 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
         if head
             && let Ok(h) = repo.head()
                 && Some(&h) != last_head.as_ref() {
-                    let _ = state.events.send(json!({ "type": "head_changed", "branch": h.branch, "head": h.id }).to_string());
+                    state.emit(json!({ "type": "head_changed", "branch": h.branch, "head": h.id }));
                     last_head = Some(h);
                     // A commit changes every file's status vs HEAD: let clients refresh.
                     work = true;
                 }
         if tags {
-            let _ = state.events.send(json!({ "type": "tags_changed" }).to_string());
+            state.emit(json!({ "type": "tags_changed" }));
         }
         if coord {
             match coord_event(&repo) {
-                Ok(ev) => {
-                    let _ = state.events.send(ev);
-                }
-                Err(e) => {
-                    let _ = state.events.send(json!({ "type": "error", "error": format!("{e:#}") }).to_string());
-                }
+                Ok(ev) => state.emit(ev),
+                Err(e) => state.emit(json!({ "type": "error", "error": format!("{e:#}") })),
             }
         }
         if work
-            && let Err(e) = rescan(&state, &repo, &mut last_scan) {
-                let _ = state.events.send(json!({ "type": "error", "error": format!("{e:#}") }).to_string());
+            && let Err(e) = rescan(&state, &repo, &mut last_scan, &mut seen) {
+                state.emit(json!({ "type": "error", "error": format!("{e:#}") }));
             }
     }
 }
 
-fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree) -> Result<()> {
+fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree, seen: &mut HashMap<String, Vec<u8>>) -> Result<()> {
     let now = worktree::scan(repo, false)?;
     let edits = worktree::compare(last, &now);
     *last = now.clone();
@@ -137,13 +146,42 @@ fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree) -> Result<()> {
     };
     let (h, w) = (pick(&head), pick(&now));
     let reports = report(repo, &Side::Tree(&h), &Side::Work(&w), true)?;
+    let me = hx_engine::coord::agent(repo);
+    let mut violations = Vec::new();
     let changes: Vec<_> = edits
         .iter()
         .map(|e| {
             let vs_head = reports.iter().find(|r| r.path == e.path);
-            json!({ "path": e.path, "edit": e.status, "vs_head": vs_head })
+            // What this edit changed: previous content we saw, else HEAD's.
+            let new = worktree::read_file(repo, &e.path).ok();
+            let old = seen.get(&e.path).cloned().or_else(|| head.get(&e.path).and_then(|f| repo.get_kind(f.id, hx_core::ObjectKind::Blob).ok()));
+            let delta = if new.as_ref().is_some_and(|n| n.len() < 4 << 20) || new.is_none() {
+                hx_symbols::diff(&e.path, old.as_deref(), new.as_deref())
+            } else {
+                None
+            };
+            match &new {
+                Some(n) if n.len() < 4 << 20 => {
+                    seen.insert(e.path.clone(), n.clone());
+                }
+                _ => {
+                    seen.remove(&e.path);
+                }
+            }
+            let targets: Vec<String> = match &delta {
+                Some(d) if !d.is_empty() => d.iter().map(|s| format!("{}::{}", e.path, s.path)).collect(),
+                _ => vec![e.path.clone()],
+            };
+            let by = hx_engine::coord::attribute(repo, &targets).unwrap_or_else(|| me.clone());
+            for (target, l) in hx_engine::coord::lease_conflicts(repo, &by, &targets).unwrap_or_default() {
+                violations.push(json!({ "type": "lease_violation", "path": e.path, "target": target, "lease": l.target, "holder": l.holder, "by": by }));
+            }
+            json!({ "path": e.path, "edit": e.status, "vs_head": vs_head, "delta": delta, "by": by })
         })
         .collect();
-    let _ = state.events.send(json!({ "type": "files_changed", "changes": changes }).to_string());
+    state.emit(json!({ "type": "files_changed", "changes": changes }));
+    for v in violations {
+        state.emit(v);
+    }
     Ok(())
 }

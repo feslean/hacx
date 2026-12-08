@@ -29,6 +29,10 @@ pub struct Change {
     /// What the change is *for* — distinct from the message's what/how.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
+    /// Ids of the agent marks (context checkpoints) behind this change.
+    /// Omitted when empty, so ids of changes without marks are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
 }
 
 impl Change {
@@ -153,6 +157,7 @@ mod tests {
                 tz_offset: 0,
                 message: msg.into(),
                 intent: None,
+                marks: Vec::new(),
             }
             .store(&repo)
             .unwrap()

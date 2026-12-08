@@ -9,10 +9,12 @@ pub mod heat;
 pub mod history;
 pub mod integrate;
 pub mod lane;
+pub mod lsp;
 pub mod merge;
 pub mod patch;
 pub mod tags;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -57,6 +59,12 @@ impl Side<'_> {
 pub struct FileReport {
     pub path: String,
     pub status: FileStatus,
+    /// For renames: the old path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// For renames: content similarity, 0..=100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<u8>,
     pub added: usize,
     pub removed: usize,
     pub binary: bool,
@@ -75,17 +83,135 @@ pub fn flat_at(repo: &Repo, id: Option<ObjectId>) -> Result<FlatTree> {
 }
 
 pub fn report(repo: &Repo, old: &Side, new: &Side, symbols: bool) -> Result<Vec<FileReport>> {
+    let changes = worktree::compare(old.flat(), new.flat());
+    let renames = find_renames(&changes, |c| match c.status {
+        FileStatus::Deleted => old.read(repo, &c.path).ok().flatten(),
+        _ => new.read(repo, &c.path).ok().flatten(),
+    });
+    let renamed_from: HashMap<&str, &Rename> = renames.iter().map(|r| (r.to.as_str(), r)).collect();
+    let gone: HashSet<&str> = renames.iter().map(|r| r.from.as_str()).collect();
     let mut out = Vec::new();
-    for fc in worktree::compare(old.flat(), new.flat()) {
-        let o = old.read(repo, &fc.path)?;
+    for fc in &changes {
+        if gone.contains(fc.path.as_str()) {
+            continue;
+        }
+        let rename = renamed_from.get(fc.path.as_str());
+        let o = match rename {
+            Some(r) => old.read(repo, &r.from)?,
+            None => old.read(repo, &fc.path)?,
+        };
         let n = new.read(repo, &fc.path)?;
         let (ob, nb) = (o.as_deref().unwrap_or(b""), n.as_deref().unwrap_or(b""));
         let binary = ob.contains(&0) || nb.contains(&0);
         let (added, removed) = if binary { (0, 0) } else { worktree::line_stats(ob, nb) };
         let syms = if symbols && !binary { hx_symbols::diff(&fc.path, o.as_deref(), n.as_deref()) } else { None };
-        out.push(FileReport { path: fc.path, status: fc.status, added, removed, binary, symbols: syms, patch: None });
+        out.push(FileReport {
+            path: fc.path.clone(),
+            status: if rename.is_some() { FileStatus::Renamed } else { fc.status },
+            from: rename.map(|r| r.from.clone()),
+            similarity: rename.map(|r| r.similarity),
+            added,
+            removed,
+            binary,
+            symbols: syms,
+            patch: None,
+        });
     }
     Ok(out)
+}
+
+impl FileReport {
+    /// `path`, or `old → new` for a rename.
+    pub fn label(&self) -> String {
+        match &self.from {
+            Some(f) => format!("{f} → {}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// `name`, or `new ← old` for a renamed symbol.
+pub fn symbol_label(s: &SymbolChange) -> String {
+    match &s.from {
+        Some(f) => format!("{} ← {f}", s.path),
+        None => s.path.clone(),
+    }
+}
+
+/// A file moved from `from` to `to`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Rename {
+    pub from: String,
+    pub to: String,
+    pub similarity: u8,
+}
+
+/// Minimum content similarity (percent) for a delete + add to count as a rename.
+pub const RENAME_THRESHOLD: u8 = 50;
+
+/// Pair deleted and added files into renames: identical content first, then
+/// the most similar text pairs above [`RENAME_THRESHOLD`]. `read` returns the
+/// old content of a deleted file and the new content of an added one.
+pub fn find_renames(changes: &[worktree::FileChange], read: impl Fn(&worktree::FileChange) -> Option<Vec<u8>>) -> Vec<Rename> {
+    let deleted: Vec<&worktree::FileChange> = changes.iter().filter(|c| c.status == FileStatus::Deleted).collect();
+    let added: Vec<&worktree::FileChange> = changes.iter().filter(|c| c.status == FileStatus::Added).collect();
+    let mut out = Vec::new();
+    if deleted.is_empty() || added.is_empty() {
+        return out;
+    }
+    let mut used_d = HashSet::new();
+    let mut used_a = HashSet::new();
+    // Exact moves: same blob id. Prefer the same file name when ids repeat.
+    for (i, d) in deleted.iter().enumerate() {
+        let name = d.path.rsplit('/').next();
+        let mut best: Option<usize> = None;
+        for (j, a) in added.iter().enumerate() {
+            if used_a.contains(&j) || a.new != d.old {
+                continue;
+            }
+            if best.is_none() || a.path.rsplit('/').next() == name {
+                best = Some(j);
+            }
+        }
+        if let Some(j) = best {
+            used_d.insert(i);
+            used_a.insert(j);
+            out.push(Rename { from: d.path.clone(), to: added[j].path.clone(), similarity: 100 });
+        }
+    }
+    let rest_d: Vec<usize> = (0..deleted.len()).filter(|i| !used_d.contains(i)).collect();
+    let rest_a: Vec<usize> = (0..added.len()).filter(|j| !used_a.contains(j)).collect();
+    if rest_d.is_empty() || rest_a.is_empty() || rest_d.len() * rest_a.len() > 2500 {
+        return out;
+    }
+    let text = |c: &worktree::FileChange| read(c).filter(|b| !b.contains(&0) && b.len() < 4 << 20);
+    let dt: Vec<Option<Vec<u8>>> = rest_d.iter().map(|&i| text(deleted[i])).collect();
+    let at: Vec<Option<Vec<u8>>> = rest_a.iter().map(|&j| text(added[j])).collect();
+    let mut cands = Vec::new();
+    for (x, d) in dt.iter().enumerate() {
+        let Some(d) = d else { continue };
+        for (y, a) in at.iter().enumerate() {
+            let Some(a) = a else { continue };
+            let (ld, la) = (d.len().max(1), a.len().max(1));
+            if ld.max(la) > 3 * ld.min(la) {
+                continue;
+            }
+            let s = hx_symbols::similarity(d, a);
+            if s >= RENAME_THRESHOLD {
+                cands.push((s, x, y));
+            }
+        }
+    }
+    cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let (mut ud, mut ua) = (HashSet::new(), HashSet::new());
+    for (s, x, y) in cands {
+        if !ud.contains(&x) && !ua.contains(&y) {
+            ud.insert(x);
+            ua.insert(y);
+            out.push(Rename { from: deleted[rest_d[x]].path.clone(), to: added[rest_a[y]].path.clone(), similarity: s });
+        }
+    }
+    out
 }
 
 pub fn symbol_matches(path: &str, q: &str) -> bool {
@@ -162,6 +288,13 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
     }
 
     let (timestamp, tz_offset) = change::now();
+    // Marks left on top of the parent since it was recorded belong to this change.
+    let marks = coord::marks(repo, None, None)?
+        .into_iter()
+        .filter(|m| m.head == parents.first().copied() && m.created <= timestamp)
+        .map(|m| m.id)
+        .rev()
+        .collect();
     let c = Change {
         change_id,
         parents: parents.clone(),
@@ -171,9 +304,11 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
         tz_offset,
         message: if message.ends_with('\n') { message } else { message + "\n" },
         intent,
+        marks,
     };
     let id = c.store(repo)?;
     repo.update_head(id)?;
+    worktree::clear_exec_overrides(repo);
     if merging.is_some() {
         integrate::clear_state(repo)?;
     }
@@ -276,5 +411,40 @@ mod tests {
     fn dates() {
         assert_eq!(super::format_date(0), "1970-01-01 00:00");
         assert_eq!(super::format_date(1_765_065_600), "2025-12-07 00:00");
+    }
+
+    #[test]
+    fn renames_in_reports() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path()).unwrap();
+        let w = |p: &str, s: &str| {
+            let f = dir.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        let body: String = (0..20).map(|i| format!("fn f{i}() -> u32 {{ {i} }}\n")).collect();
+        w("src/old.rs", &body);
+        w("same.txt", "x\n");
+        commit(&mut repo, "init".into(), None, None, false).unwrap();
+        std::fs::remove_file(dir.path().join("src/old.rs")).unwrap();
+        std::fs::remove_file(dir.path().join("same.txt")).unwrap();
+        // Moved and edited (one function renamed, one changed).
+        w("lib/new.rs", &body.replace("fn f3()", "fn three()").replace("{ 5 }", "{ 55 }"));
+        w("moved/same.txt", "x\n");
+        w("fresh.rs", "fn unrelated() {}\n");
+        let head = flat_at(&repo, repo.head().unwrap().id).unwrap();
+        let work = worktree::scan(&repo, false).unwrap();
+        let r = report(&repo, &Side::Tree(&head), &Side::Work(&work), true).unwrap();
+        let by = |p: &str| r.iter().find(|f| f.path == p).unwrap();
+        let n = by("lib/new.rs");
+        assert_eq!((n.status, n.from.as_deref()), (FileStatus::Renamed, Some("src/old.rs")));
+        assert!(n.similarity.unwrap() >= 85);
+        assert_eq!(n.label(), "src/old.rs → lib/new.rs");
+        let syms: Vec<String> = n.symbols.as_ref().unwrap().iter().map(|s| format!("{}{}", s.status.sigil(), symbol_label(s))).collect();
+        assert!(syms.contains(&"~f5".to_string()), "{syms:?}");
+        assert_eq!(by("moved/same.txt").similarity, Some(100));
+        assert_eq!(by("fresh.rs").status, FileStatus::Added);
+        assert_eq!(r.len(), 3, "deleted halves of renames are folded in");
     }
 }

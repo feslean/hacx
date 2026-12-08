@@ -49,11 +49,38 @@ pub struct AppState {
     pub shutdown: Notify,
     /// Parsed files by content id, shared by /api/graph calls.
     pub analyses: std::sync::Mutex<hx_engine::graph::AnalysisCache>,
+    /// Recent events with sequence numbers, for `/api/changes` polling.
+    pub log: std::sync::Mutex<EventLog>,
+    /// Woken on every new event.
+    pub logged: Notify,
 }
+
+#[derive(Default)]
+pub struct EventLog {
+    pub next: u64,
+    pub items: std::collections::VecDeque<serde_json::Value>,
+}
+
+const LOG_CAP: usize = 2000;
 
 impl AppState {
     pub fn repo(&self) -> Result<Repo> {
         Ok(Repo::discover(&self.root)?)
+    }
+
+    /// Number an event, keep it for pollers and push it to WebSocket clients.
+    pub fn emit(&self, mut ev: serde_json::Value) {
+        {
+            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+            log.next += 1;
+            ev["seq"] = log.next.into();
+            log.items.push_back(ev.clone());
+            while log.items.len() > LOG_CAP {
+                log.items.pop_front();
+            }
+        }
+        let _ = self.events.send(ev.to_string());
+        self.logged.notify_waiters();
     }
 }
 
@@ -90,7 +117,16 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     let token = new_token();
     let (events, _) = broadcast::channel(256);
-    let state = Arc::new(AppState { root: root.clone(), token: token.clone(), port, events, shutdown: Notify::new(), analyses: Default::default() });
+    let state = Arc::new(AppState {
+        root: root.clone(),
+        token: token.clone(),
+        port,
+        events,
+        shutdown: Notify::new(),
+        analyses: Default::default(),
+        log: Default::default(),
+        logged: Notify::new(),
+    });
 
     let info_path = repo.local_dir().join("daemon.json");
     let info = DaemonInfo {

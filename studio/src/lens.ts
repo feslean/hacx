@@ -20,12 +20,14 @@ export interface Region {
   names: string[];
   line: number;
   depth: number;
+  /** cfg_attr: only an attribute is conditional; the code always compiles. */
+  soft?: boolean;
 }
 
 export interface Regions {
   path: string;
   profile: string;
-  dialect: "preprocessor" | "rustcfg" | null;
+  dialect: "preprocessor" | "rustcfg" | "gobuild" | null;
   regions: Region[];
   inactive: number[];
   macros: { name: string; value: string | null; state: string }[];

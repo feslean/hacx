@@ -59,12 +59,17 @@ pub enum Status {
     Added,
     Deleted,
     Modified,
+    /// Moved from `from`, possibly edited on the way.
+    Renamed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilePatch {
     pub path: String,
     pub status: Status,
+    /// Old path of a renamed file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Blob the change was made against / produces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old: Option<ObjectId>,
@@ -181,11 +186,20 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
     let new = tree::read_flat(repo, c.tree)?;
     let mut files = Vec::new();
     let mut texts: Vec<(String, String)> = Vec::new();
-    for fc in worktree::compare(&old, &new) {
+    let changes = worktree::compare(&old, &new);
+    let renames = crate::find_renames(&changes, |c| c.new.or(c.old).and_then(|id| repo.get_kind(id, ObjectKind::Blob).ok()));
+    for mut fc in changes {
+        if renames.iter().any(|r| r.from == fc.path) {
+            continue;
+        }
+        let from = renames.iter().find(|r| r.to == fc.path).map(|r| r.from.clone());
+        if let Some(f) = &from {
+            fc.old = old.get(f).map(|e| e.id);
+        }
         let read = |e: Option<&hx_core::FileEntry>| -> Result<Option<String>> {
             e.map(|e| repo.get_kind(e.id, ObjectKind::Blob).map_err(anyhow::Error::from).and_then(|b| utf8(&fc.path, b))).transpose()
         };
-        let (o, n) = (read(old.get(&fc.path))?, read(new.get(&fc.path))?);
+        let (o, n) = (read(old.get(from.as_ref().unwrap_or(&fc.path)))?, read(new.get(&fc.path))?);
         let symbols = hx_symbols::diff(&fc.path, o.as_deref().map(str::as_bytes), n.as_deref().map(str::as_bytes))
             .unwrap_or_default()
             .into_iter()
@@ -197,7 +211,8 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
         }
         let mut fp = FilePatch {
             path: fc.path.clone(),
-            status: Status::Modified,
+            status: if from.is_some() { Status::Renamed } else { Status::Modified },
+            from,
             old: fc.old,
             new: fc.new,
             exec,
@@ -240,8 +255,11 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
 /// modifies.
 fn requires(repo: &Repo, tree: &hx_core::FlatTree, files: &[FilePatch], texts: &[(String, String)]) -> Vec<Require> {
     use std::collections::{BTreeMap, BTreeSet};
-    let patched: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let mut needed: BTreeSet<String> = BTreeSet::new();
+    let patched: BTreeSet<&str> = files.iter().flat_map(|f| std::iter::once(f.path.as_str()).chain(f.from.as_deref())).collect();
+    // name -> files calling it (for import-based disambiguation)
+    let mut needed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut imported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let all_files: BTreeSet<String> = tree.keys().cloned().collect();
     let mut langs = std::collections::HashSet::new();
     for (path, text) in texts {
         let Some(f) = files.iter().find(|f| &f.path == path) else { continue };
@@ -256,12 +274,17 @@ fn requires(repo: &Repo, tree: &hx_core::FlatTree, files: &[FilePatch], texts: &
         }
         let Some(a) = hx_symbols::analyze(path, text.as_bytes()) else { continue };
         langs.insert(a.language);
+        // A header may be either: C and C++ files call into each other.
+        if matches!(a.language, hx_symbols::Lang::C | hx_symbols::Lang::Cpp) {
+            langs.extend([hx_symbols::Lang::C, hx_symbols::Lang::Cpp]);
+        }
         let local: BTreeSet<&str> = a.symbols.iter().map(|s| s.name.as_str()).collect();
         for call in &a.calls {
             if call.from.as_deref().is_some_and(|f| changed.contains(f)) && !local.contains(call.name.as_str()) {
-                needed.insert(call.name.clone());
+                needed.entry(call.name.clone()).or_default().insert(path.clone());
             }
         }
+        imported.insert(path.clone(), crate::graph::resolve_imports(&all_files, a.language, path, &a.imports));
     }
     if needed.is_empty() {
         return Vec::new();
@@ -278,19 +301,28 @@ fn requires(repo: &Repo, tree: &hx_core::FlatTree, files: &[FilePatch], texts: &
         }
         let Ok(bytes) = repo.get_kind(entry.id, ObjectKind::Blob) else { continue };
         for s in hx_symbols::extract(path, &bytes).unwrap_or_default() {
-            if needed.contains(&s.name) {
+            if needed.contains_key(&s.name) {
                 defs.entry(s.name.clone()).or_default().push((s.path, path.clone()));
             }
         }
     }
-    let mut out: Vec<Require> = defs
-        .into_values()
-        .filter(|d| d.len() == 1)
-        .map(|mut d| {
-            let (symbol, file) = d.pop().unwrap();
-            Require { symbol, file }
-        })
-        .collect();
+    let mut out: Vec<Require> = Vec::new();
+    for (name, mut d) in defs {
+        if d.len() > 1 {
+            // Ambiguous by name: keep the definitions the calling files import
+            // (or that sit next to them).
+            let callers = &needed[&name];
+            let near = |file: &str| {
+                callers.iter().any(|c| {
+                    imported.get(c).is_some_and(|i| i.contains(file)) || c.rsplit_once('/').map(|x| x.0) == file.rsplit_once('/').map(|x| x.0)
+                })
+            };
+            d.retain(|(_, f)| near(f));
+        }
+        if let [(symbol, file)] = d.as_slice() {
+            out.push(Require { symbol: symbol.clone(), file: file.clone() });
+        }
+    }
     out.sort_by(|a, b| (&a.file, &a.symbol).cmp(&(&b.file, &b.symbol)));
     out
 }
@@ -349,14 +381,53 @@ fn blob_id(b: &[u8]) -> ObjectId {
 /// Apply a patch to the working copy. Conflicted files get markers (unless
 /// `check`, which only reports).
 pub fn apply(repo: &Repo, p: &Patch, check: bool) -> Result<ApplyOut> {
+    apply_opts(repo, p, check, false)
+}
+
+/// Like [`apply`]; with `strict`, refuse (writing nothing) when the working
+/// copy lacks a symbol the patch requires.
+pub fn apply_opts(repo: &Repo, p: &Patch, check: bool, strict: bool) -> Result<ApplyOut> {
     if p.format != FORMAT {
         bail!("unsupported patch format {:?} (expected {FORMAT})", p.format);
+    }
+    if strict && !check {
+        let missing = missing_requires(repo, p);
+        if !missing.is_empty() {
+            bail!(
+                "patch requires symbols this working copy lacks (apply their changes first, or drop --strict):\n  {}",
+                missing.iter().map(|m| format!("{} in {}", m.symbol, m.file)).collect::<Vec<_>>().join("\n  ")
+            );
+        }
     }
     enum Write {
         Keep,
         Put(String),
         Remove,
+        /// Write the new path and remove the old one.
+        Move(String, String),
     }
+    // Edits of a modified (or renamed) file onto the current text `c`.
+    let modify = |f: &FilePatch, c: &str| -> (Outcome, Vec<Conflict>, Option<String>) {
+        let id = blob_id(c.as_bytes());
+        let exact = Some(id) == f.old;
+        if Some(id) == f.new {
+            (Outcome::AlreadyApplied, Vec::new(), None)
+        } else if let Some(e) = &f.edits {
+            match merge::apply_text(&f.path, c, e) {
+                Some(m) if m.conflicts.is_empty() => (if exact { Outcome::Applied } else { Outcome::Merged }, Vec::new(), Some(m.text)),
+                Some(m) => (Outcome::Conflict, m.conflicts, Some(m.text)),
+                None => (Outcome::Conflict, vec![Conflict { at: "file".into(), kind: ConflictKind::BothModified }], None),
+            }
+        } else {
+            let (t, failed) = apply_hunks(c, &f.hunks);
+            if failed.is_empty() {
+                (if exact { Outcome::Applied } else { Outcome::Merged }, Vec::new(), Some(t))
+            } else {
+                let cs = failed.iter().map(|i| Conflict { at: format!("hunk {} (line {})", i + 1, f.hunks[*i].line), kind: ConflictKind::BothModified }).collect();
+                (Outcome::Conflict, cs, None)
+            }
+        }
+    };
     let mut plan = Vec::new();
     let mut out = Vec::new();
     for f in &p.files {
@@ -387,24 +458,28 @@ pub fn apply(repo: &Repo, p: &Patch, check: bool) -> Result<ApplyOut> {
             }
             (Status::Modified, None) => (Outcome::Conflict, conflict(ConflictKind::ModifiedDeleted), Write::Keep),
             (Status::Modified, Some(c)) => {
-                let id = blob_id(c.as_bytes());
-                let exact = Some(id) == f.old;
-                if Some(id) == f.new {
-                    (Outcome::AlreadyApplied, Vec::new(), Write::Keep)
-                } else if let Some(e) = &f.edits {
-                    match merge::apply_text(&f.path, &c, e) {
-                        Some(m) if m.conflicts.is_empty() => (if exact { Outcome::Applied } else { Outcome::Merged }, Vec::new(), Write::Put(m.text)),
-                        Some(m) => (Outcome::Conflict, m.conflicts, Write::Put(m.text)),
-                        None => (Outcome::Conflict, conflict(ConflictKind::BothModified), Write::Keep),
+                let (o, cs, t) = modify(f, &c);
+                (o, cs, t.map_or(Write::Keep, Write::Put))
+            }
+            // Renamed: edit the old file and move it; a file already at the
+            // new path means the move happened here before.
+            (Status::Renamed, cur) => {
+                let old_path = f.from.as_deref().unwrap_or(&f.path);
+                let src = match worktree::read_file(repo, old_path) {
+                    Ok(b) => Some(utf8(old_path, b)?),
+                    Err(_) => None,
+                };
+                match (src, cur) {
+                    (Some(c), None) => {
+                        let (o, cs, t) = modify(f, &c);
+                        let o = if o == Outcome::AlreadyApplied { Outcome::Applied } else { o };
+                        (o, cs, Write::Move(t.unwrap_or(c), old_path.to_string()))
                     }
-                } else {
-                    let (t, failed) = apply_hunks(&c, &f.hunks);
-                    if failed.is_empty() {
-                        (if exact { Outcome::Applied } else { Outcome::Merged }, Vec::new(), Write::Put(t))
-                    } else {
-                        let cs = failed.iter().map(|i| Conflict { at: format!("hunk {} (line {})", i + 1, f.hunks[*i].line), kind: ConflictKind::BothModified }).collect();
-                        (Outcome::Conflict, cs, Write::Keep)
+                    (_, Some(c)) => {
+                        let (o, cs, t) = modify(f, &c);
+                        (o, cs, t.map_or(Write::Keep, Write::Put))
                     }
+                    (None, None) => (Outcome::Conflict, conflict(ConflictKind::ModifiedDeleted), Write::Keep),
                 }
             }
         };
@@ -424,6 +499,13 @@ pub fn apply(repo: &Repo, p: &Patch, check: bool) -> Result<ApplyOut> {
                     std::fs::write(&dest, t)?;
                 }
                 Write::Remove => std::fs::remove_file(&dest)?,
+                Write::Move(t, from) => {
+                    if let Some(d) = dest.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    std::fs::write(&dest, t)?;
+                    std::fs::remove_file(root.join(from))?;
+                }
             }
         }
     }
@@ -446,6 +528,58 @@ mod tests {
         assert_eq!(t, format!("x\ny\n{new}"));
         let (_, failed) = apply_hunks("nothing\nhere\n", &hs);
         assert_eq!(failed.len(), 2);
+    }
+
+    #[test]
+    fn requires_follow_imports_and_strict_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(tmp.path()).unwrap();
+        let w = |p: &str, s: &str| {
+            let f = tmp.path().join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap()
+        };
+        w("pkg/a.py", "def helper():\n    return 1\n");
+        w("other/b.py", "def helper():\n    return 2\n");
+        w("main.py", "from pkg.a import helper\n\ndef run():\n    return 0\n");
+        crate::commit(&mut repo, "base".into(), None, Some("t".into()), false).unwrap();
+        w("main.py", "from pkg.a import helper\n\ndef run():\n    return helper()\n");
+        let id = crate::commit(&mut repo, "use helper".into(), None, Some("t".into()), false).unwrap().id;
+        let p = create(&repo, id).unwrap();
+        assert_eq!(p.requires, vec![Require { symbol: "helper".into(), file: "pkg/a.py".into() }]);
+
+        // Without pkg/a.py's helper, --strict refuses and writes nothing.
+        w("main.py", "from pkg.a import helper\n\ndef run():\n    return 0\n");
+        w("pkg/a.py", "def other():\n    return 1\n");
+        let err = apply_opts(&repo, &p, false, true).unwrap_err();
+        assert!(err.to_string().contains("helper in pkg/a.py"), "{err}");
+        assert!(std::fs::read_to_string(tmp.path().join("main.py")).unwrap().contains("return 0"));
+        let r = apply_opts(&repo, &p, false, false).unwrap();
+        assert_eq!(r.missing.len(), 1);
+    }
+
+    #[test]
+    fn renamed_files_carry_their_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(tmp.path()).unwrap();
+        let w = |p: &str, s: &str| std::fs::write(tmp.path().join(p), s).unwrap();
+        let body = "fn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\nfn c() {\n    3\n}\n";
+        w("old.rs", body);
+        crate::commit(&mut repo, "base".into(), None, Some("t".into()), false).unwrap();
+        std::fs::remove_file(tmp.path().join("old.rs")).unwrap();
+        w("new.rs", &body.replace("3", "33"));
+        let id = crate::commit(&mut repo, "move".into(), None, Some("t".into()), false).unwrap().id;
+        let p = create(&repo, id).unwrap();
+        assert_eq!(p.files.len(), 1, "{:?}", p.files);
+        assert_eq!((p.files[0].status, p.files[0].from.as_deref()), (Status::Renamed, Some("old.rs")));
+
+        // Apply onto the old file with an unrelated edit.
+        std::fs::remove_file(tmp.path().join("new.rs")).unwrap();
+        w("old.rs", &body.replace("1", "11"));
+        let r = apply(&repo, &p, false).unwrap();
+        assert!(r.clean(), "{r:?}");
+        assert!(!tmp.path().join("old.rs").exists());
+        assert_eq!(std::fs::read_to_string(tmp.path().join("new.rs")).unwrap(), body.replace("1", "11").replace("3", "33"));
     }
 
     #[test]

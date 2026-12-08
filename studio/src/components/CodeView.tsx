@@ -43,7 +43,18 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
   const liveDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const selDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const condDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
-  const { profile } = useLens();
+  const ageDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const markDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  // Hash of the file as loaded/saved: saves refuse if it changed on disk since.
+  const hash = useRef<string>("");
+  const path = useRef(nav.path);
+  path.current = nav.path;
+  const saveRef = useRef<() => void>(() => {});
+  const [editing, setEditing] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
+  const { profile, heatOn } = useLens();
   const [regions, setRegions] = useState<Regions | null>(null);
   const [originLine, setOriginLine] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +87,14 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
         if (e.target.position) setOriginLine(e.target.position.lineNumber);
       }
     });
+    // Ctrl/Cmd+S saves while editing.
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current());
+    ed.onDidChangeModelContent(() => {
+      const v = ed.getModel()?.getValue();
+      setDirty(v !== undefined && v !== text.current);
+    });
+    ageDecor.current = ed.createDecorationsCollection();
+    markDecor.current = ed.createDecorationsCollection();
     symDecor.current = ed.createDecorationsCollection();
     liveDecor.current = ed.createDecorationsCollection();
     selDecor.current = ed.createDecorationsCollection();
@@ -98,8 +117,12 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
         if (cancelled || !editor.current) return;
         setBinary(r.binary);
         setError(null);
+        setDirty(false);
+        setStale(false);
+        setSaveMsg(null);
         const t = r.text ?? "";
         text.current = t;
+        hash.current = r.hash;
         const old = editor.current.getModel();
         editor.current.setModel(monaco.editor.createModel(t, languageFor(nav.path)));
         old?.dispose();
@@ -120,8 +143,14 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       const ed = editor.current;
       const model = ed?.getModel();
       if (cancelled || !ed || !model || r.text == null || r.text === text.current) return;
+      // Never overwrite unsaved edits: flag the file as changed on disk.
+      if (model.getValue() !== text.current) {
+        setStale(true);
+        return;
+      }
       const lines = changedLines(text.current, r.text);
       text.current = r.text;
+      hash.current = r.hash;
       const view = ed.saveViewState();
       model.setValue(r.text);
       if (view) ed.restoreViewState(view);
@@ -135,6 +164,102 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revision]);
+
+  // Editing: read-only unless switched on.
+  useEffect(() => {
+    editor.current?.updateOptions({ readOnly: !editing, domReadOnly: !editing });
+  }, [editing]);
+
+  const save = async () => {
+    const ed = editor.current;
+    const model = ed?.getModel();
+    if (!ed || !model || !editing) return;
+    const value = model.getValue();
+    try {
+      const r = await client.writeFile(path.current, value, stale ? undefined : hash.current);
+      text.current = value;
+      hash.current = r.hash;
+      setDirty(false);
+      setStale(false);
+      setSaveMsg("saved");
+      setTimeout(() => setSaveMsg(null), 2000);
+    } catch (e) {
+      const m = String(e).replace(/^Error: /, "");
+      setSaveMsg(m);
+      if (m.includes("changed on disk")) setStale(true);
+    }
+  };
+  saveRef.current = save;
+  const revert = () => {
+    const model = editor.current?.getModel();
+    if (!model) return;
+    if (stale) {
+      client.file(nav.path).then((r) => {
+        text.current = r.text ?? "";
+        hash.current = r.hash;
+        model.setValue(text.current);
+        setStale(false);
+      });
+    } else model.setValue(text.current);
+  };
+
+  // Conflict markers: tint each side so they are easy to resolve by hand.
+  useEffect(() => {
+    const model = editor.current?.getModel();
+    if (!model) return;
+    const decos: monaco.editor.IModelDeltaDecoration[] = [];
+    let side: "ours" | "base" | "theirs" | null = null;
+    for (let i = 1; i <= model.getLineCount(); i++) {
+      const l = model.getLineContent(i);
+      if (l.startsWith("<<<<<<< ")) side = "ours";
+      else if (l.startsWith("||||||| ")) side = "base";
+      else if (l.startsWith("=======") && side) side = "theirs";
+      else if (l.startsWith(">>>>>>> ")) {
+        decos.push({ range: new monaco.Range(i, 1, i, 1), options: { isWholeLine: true, className: "conflict-mark" } });
+        side = null;
+        continue;
+      } else if (side) {
+        decos.push({ range: new monaco.Range(i, 1, i, 1), options: { isWholeLine: true, className: `conflict-${side}` } });
+        continue;
+      } else continue;
+      decos.push({ range: new monaco.Range(i, 1, i, 1), options: { isWholeLine: true, className: "conflict-mark", overviewRuler: { color: "#f87171", position: monaco.editor.OverviewRulerLane.Full } } });
+    }
+    markDecor.current?.set(decos);
+  }, [loaded, revision, dirty]);
+
+  // Heat lens: color each line's gutter by how recently it was last changed.
+  useEffect(() => {
+    if (!heatOn) {
+      ageDecor.current?.clear();
+      return;
+    }
+    let cancelled = false;
+    client
+      .origin(nav.path)
+      .then((o) => {
+        if (cancelled) return;
+        const times = [...new Set(Object.values(o.changes).map((c) => c.timestamp))].sort((a, b) => a - b);
+        const rank = (t: number) => (times.length <= 1 ? 1 : times.indexOf(t) / (times.length - 1));
+        ageDecor.current?.set(
+          o.lines.map((l) => {
+            const c = l.change ? o.changes[l.change] : null;
+            const bucket = c ? Math.min(4, Math.floor(rank(c.timestamp) * 4.999)) : 5;
+            return {
+              range: new monaco.Range(l.line, 1, l.line, 1),
+              options: {
+                isWholeLine: false,
+                linesDecorationsClassName: `age age-${bucket}`,
+                hoverMessage: c ? { value: `${c.summary} · ${c.author.split(" <")[0]} · ${new Date(c.timestamp * 1000).toISOString().slice(0, 10)}` } : { value: "uncommitted" },
+              },
+            };
+          }),
+        );
+      })
+      .catch(() => ageDecor.current?.clear());
+    return () => {
+      cancelled = true;
+    };
+  }, [client, nav.path, heatOn, loaded, revision]);
 
   // Symbol class bars in the gutter.
   useEffect(() => {
@@ -189,7 +314,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
           overviewRuler: verdict === "off" ? { color: "#55556a", position: monaco.editor.OverviewRulerLane.Right } : undefined,
         },
       });
-      if (r.active === false && r.end >= r.start) {
+      if (r.active === false && r.end >= r.start && !r.soft) {
         decos.push({ range: new monaco.Range(r.start, 1, r.end, 1), options: { isWholeLine: true, className: "dead-code", inlineClassName: "dead-text" } });
       }
     }
@@ -222,7 +347,22 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
             ⚙ {regions.profile}: {regions.inactive.length} line(s) out · {regions.regions.filter((r) => r.active === null).length} unknown
           </span>
         )}
-        <span style={{ marginLeft: "auto" }} className="faint">click a line number to see the change that wrote it</span>
+        <span style={{ marginLeft: "auto" }} className="faint">{editing ? "editing · Ctrl+S saves" : "click a line number to see the change that wrote it"}</span>
+        {!binary && (
+          <span className="edit-bar">
+            {stale && <span className="bad" title="The file changed on disk while you were editing">changed on disk</span>}
+            {saveMsg && <span className={saveMsg === "saved" ? "good" : "bad"}>{saveMsg}</span>}
+            {editing && dirty && <button className="btn small" onClick={revert}>{stale ? "Reload" : "Revert"}</button>}
+            {editing && (
+              <button className="btn small primary" disabled={!dirty} onClick={save}>
+                {stale ? "Save anyway" : "Save"}
+              </button>
+            )}
+            <button className={`btn small ${editing ? "on" : ""}`} onClick={() => setEditing((v) => !v)} title={editing ? "Back to read-only" : "Edit this file in the working copy"}>
+              {editing ? "Done" : "✎ Edit"}
+            </button>
+          </span>
+        )}
       </div>
       {symbol && file && graph && <Banner client={client} file={file} symbol={symbol} graph={graph} onNavigate={onNavigate} onClose={onClearSymbol} />}
       {error && <div className="error" style={{ padding: 14 }}>{error}</div>}

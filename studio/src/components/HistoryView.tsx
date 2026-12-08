@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { authorName, fmtDate, shortId, type Client, type LogEntry } from "../api";
-import { heatColor, type Heat, type StackEntry, type Tag, type TagDiff } from "../lens";
+import { heatColor, useLens, type Heat, type StackEntry, type Tag, type TagDiff } from "../lens";
 
 interface Props {
   client: Client;
@@ -11,7 +11,7 @@ interface Props {
   onOpen: (path: string) => void;
 }
 
-const SIGIL = { added: "+", modified: "~", removed: "−" } as const;
+const SIGIL = { added: "+", modified: "~", removed: "−", renamed: "›" } as const;
 
 type Tab = "changes" | "heat" | "tags";
 
@@ -90,10 +90,10 @@ function Changes({ client, revision, tags, onOpen }: { client: Client; revision:
               {(e.files ?? []).map((f) => (
                 <div key={f.path} className="fl">
                   <span className={`st ${f.status}`} style={{ fontWeight: 700, width: 12 }}>{f.status[0].toUpperCase()}</span>
-                  <span className="fp" onClick={() => onOpen(f.path)}>{f.path}</span>
+                  <span className="fp" onClick={() => onOpen(f.path)}>{f.from ? `${f.from} → ` : ""}{f.path}</span>
                   <span className="faint">+{f.added} −{f.removed}</span>
                   {(f.symbols ?? []).slice(0, 14).map((s) => (
-                    <span key={s.path + s.status} className={`schip ${s.status}`} title={`${s.kind} ${s.status}`}>
+                    <span key={s.path + s.status} className={`schip ${s.status}`} title={`${s.kind} ${s.status}${s.from ? ` (was ${s.from})` : ""}`}>
                       {SIGIL[s.status]}{s.path}
                     </span>
                   ))}
@@ -235,6 +235,40 @@ function Entry({ e, mark }: { e: StackEntry; mark?: "only-a" | "only-b" | "both"
   );
 }
 
+function NewTag({ client }: { client: Client }) {
+  const [name, setName] = useState("");
+  const [message, setMessage] = useState("");
+  const [profile, setProfile] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const { profiles } = useLens();
+  const create = () => {
+    setError(null);
+    client
+      .tagNew(name.trim(), { message: message.trim() || undefined, profile: profile || undefined })
+      .then(() => {
+        setName("");
+        setMessage("");
+      })
+      .catch((e) => setError(String(e).replace(/^Error: /, "")));
+  };
+  return (
+    <div className="new-tag">
+      <input placeholder="New tag at @ (e.g. v1.2)" value={name} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && name.trim() && create()} />
+      <input placeholder="Message" value={message} onChange={(e) => setMessage(e.target.value)} />
+      {profiles.length > 0 && (
+        <select value={profile} onChange={(e) => setProfile(e.target.value)} title="Build profile it ships with">
+          <option value="">no profile</option>
+          {profiles.map((p) => (
+            <option key={p.name} value={p.name}>{p.name}</option>
+          ))}
+        </select>
+      )}
+      <button className="btn small" disabled={!name.trim()} onClick={create}>⌂ Tag</button>
+      {error && <div className="error">{error}</div>}
+    </div>
+  );
+}
+
 function Tags({ client, tags }: { client: Client; tags: Tag[] }) {
   const [sel, setSel] = useState<string | null>(null);
   const [other, setOther] = useState<string>("");
@@ -259,13 +293,15 @@ function Tags({ client, tags }: { client: Client; tags: Tag[] }) {
   if (tags.length === 0) {
     return (
       <div className="empty">
-        No tags yet. <span className="mono">hx tag new v1.0 --profile release</span> records a tag with the stack of patches since the previous one.
+        No tags yet: a tag records the stack of patches since the previous one.
+        <NewTag client={client} />
       </div>
     );
   }
   return (
     <div className="tags">
       <div className="tag-list">
+        <NewTag client={client} />
         {tags.map((t) => (
           <div
             key={t.name}

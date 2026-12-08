@@ -19,7 +19,7 @@
 //! of the whole file. A structured result that no longer parses — while
 //! both inputs did — is retried with plain diff3 or reported as a conflict.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hx_symbols::Symbol;
 use serde::{Deserialize, Serialize};
@@ -335,14 +335,93 @@ pub enum UnitEdit {
         key: Key,
         body: String,
     },
+    /// The unit `from` now lives under `key` (body may also have changed).
+    Rename {
+        from: Key,
+        key: Key,
+        body: Pair,
+    },
+    /// The unit was moved: re-place it after `after`, else before `before`.
+    Move {
+        key: Key,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<Key>,
+    },
 }
 
 impl UnitEdit {
     pub fn key(&self) -> &Key {
         match self {
-            UnitEdit::Modify { key, .. } | UnitEdit::Add { key, .. } | UnitEdit::Delete { key, .. } => key,
+            UnitEdit::Modify { key, .. }
+            | UnitEdit::Add { key, .. }
+            | UnitEdit::Delete { key, .. }
+            | UnitEdit::Rename { key, .. }
+            | UnitEdit::Move { key, .. } => key,
         }
     }
+}
+
+/// Bare name of a qualified symbol path (`A::b` / `A.b` -> `b`).
+fn bare(path: &str) -> &str {
+    let tail = path.rsplit("::").next().unwrap_or(path);
+    tail.rsplit('.').next().unwrap_or(tail)
+}
+
+/// `text` with whole-word occurrences of `name` replaced by a placeholder.
+fn mask_name(text: &str, name: &str) -> String {
+    if name.is_empty() {
+        return text.to_string();
+    }
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(name) && (i == 0 || !word(b[i - 1])) && (i + name.len() >= b.len() || !word(b[i + name.len()])) {
+            out.push('\u{1}');
+            i += name.len();
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// Whether two unit bodies are the same definition under different names.
+fn same_definition(a_key: &Key, a: &str, b_key: &Key, b: &str) -> bool {
+    if a_key.kind != b_key.kind {
+        return false;
+    }
+    let (ma, mb) = (mask_name(a, bare(&a_key.path)), mask_name(b, bare(&b_key.path)));
+    ma == mb || (ma.lines().count() >= 3 && hx_symbols::similarity(ma.as_bytes(), mb.as_bytes()) >= 70)
+}
+
+/// Longest common subsequence of two key sequences (indices into `a`).
+fn lcs(a: &[&Key], b: &[&Key]) -> Vec<usize> {
+    let (n, m) = (a.len(), b.len());
+    let mut t = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i][j] = if a[i] == b[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(i);
+            i += 1;
+            j += 1;
+        } else if t[i + 1][j] >= t[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 /// Symbol-anchored description of how a file changed.
@@ -366,12 +445,28 @@ fn diff_seg(a: &Version, sa: &Seg, b: &Version, sb: &Seg) -> Edits {
     let mut e = Edits { head: pair(&sa.head, &sb.head), units: Vec::new(), tail: pair(&sa.tail, &sb.tail) };
     let ia: HashMap<&Key, &Unit> = sa.units.iter().map(|u| (&u.key, u)).collect();
     let ib: HashMap<&Key, &Unit> = sb.units.iter().map(|u| (&u.key, u)).collect();
-    for u in &sa.units {
-        if !ib.contains_key(&u.key) {
+    // Renames: a unit gone from `a` and a new one in `b` with the same definition.
+    let gone: Vec<&Unit> = sa.units.iter().filter(|u| !ib.contains_key(&u.key)).collect();
+    let mut renamed_to: HashMap<&Key, &Unit> = HashMap::new(); // new key -> old unit
+    let mut renamed_from: HashSet<&Key> = HashSet::new();
+    if gone.len() * sb.units.len() <= 4000 {
+        for u in sb.units.iter().filter(|u| !ia.contains_key(&u.key)) {
+            if let Some(o) = gone.iter().find(|o| !renamed_from.contains(&o.key) && same_definition(&o.key, &o.body, &u.key, &u.body)) {
+                renamed_from.insert(&o.key);
+                renamed_to.insert(&u.key, o);
+            }
+        }
+    }
+    for u in &gone {
+        if !renamed_from.contains(&u.key) {
             e.units.push(UnitEdit::Delete { key: u.key.clone(), body: u.body.clone() });
         }
     }
     for (idx, u) in sb.units.iter().enumerate() {
+        if let Some(o) = renamed_to.get(&u.key) {
+            e.units.push(UnitEdit::Rename { from: o.key.clone(), key: u.key.clone(), body: Pair { old: o.body.clone(), new: u.body.clone() } });
+            continue;
+        }
         match ia.get(&u.key) {
             Some(old) => {
                 let gap = pair(&old.gap, &u.gap);
@@ -389,6 +484,27 @@ fn diff_seg(a: &Version, sa: &Seg, b: &Version, sb: &Seg) -> Edits {
                 gap: u.gap.clone(),
                 body: u.body.clone(),
             }),
+        }
+    }
+    // Moves: units present on both sides that left the longest common order.
+    let ka: Vec<&Key> = sa.units.iter().map(|u| &u.key).filter(|k| ib.contains_key(k)).collect();
+    let kb: Vec<&Key> = sb.units.iter().map(|u| &u.key).filter(|k| ia.contains_key(k)).collect();
+    if ka != kb && ka.len() <= 2000 {
+        let keep: HashSet<&Key> = lcs(&ka, &kb).into_iter().map(|i| ka[i]).collect();
+        // Anchors are keys the base has, so moves can run before other edits.
+        let anchor = |x: &Unit| -> Option<Key> {
+            if ia.contains_key(&x.key) {
+                Some(x.key.clone())
+            } else {
+                renamed_to.get(&x.key).map(|o| o.key.clone())
+            }
+        };
+        for (idx, u) in sb.units.iter().enumerate() {
+            if ia.contains_key(&u.key) && !keep.contains(&u.key) {
+                let after = sb.units[..idx].iter().rev().find_map(anchor);
+                let before = sb.units[idx + 1..].iter().find_map(anchor);
+                e.units.push(UnitEdit::Move { key: u.key.clone(), after, before });
+            }
         }
     }
     e
@@ -433,6 +549,21 @@ fn merge_piece(old: &str, cur: &str, new: &str, at: &str, conflicts: &mut Vec<Co
     t
 }
 
+/// Merge three versions of one definition whose name may differ between
+/// them: names are masked out so a rename never collides with a body edit.
+fn merge_renamed(old: &str, ko: &Key, cur: &str, kc: &Key, new: &str, kn: &Key, conflicts: &mut Vec<Conflict>) -> String {
+    let name = if kc != ko { kc } else { kn };
+    let (mo, mc, mn) = (mask_name(old, bare(&ko.path)), mask_name(cur, bare(&kc.path)), mask_name(new, bare(&kn.path)));
+    if !old.contains('\u{1}') && !cur.contains('\u{1}') && !new.contains('\u{1}') {
+        let mut c = Vec::new();
+        let t = merge_piece(&mo, &mc, &mn, &name.path, &mut c);
+        if c.is_empty() {
+            return t.replace('\u{1}', bare(&name.path));
+        }
+    }
+    merge_piece(old, cur, new, &name.path, conflicts)
+}
+
 fn marked(label: &str, ours: &str, base: &str, theirs: &str) -> String {
     let mut s = String::new();
     markers(&mut s, &format!(" ({label})"), ours, base, theirs);
@@ -460,7 +591,9 @@ fn apply_seg(o: &Version, so: &Seg, edits: &Edits, conflicts: &mut Vec<Conflict>
         so.units.iter().enumerate().map(|(i, u)| Out { key: Some(u.key.clone()), gap: u.gap.clone(), body: u.body.clone(), orig: Some(i) }).collect();
     let pos = |units: &[Out], k: &Key| units.iter().position(|u| u.key.as_ref() == Some(k));
 
-    for ed in &edits.units {
+    let moves = edits.units.iter().filter(|e| matches!(e, UnitEdit::Move { .. }));
+    let rest = edits.units.iter().filter(|e| !matches!(e, UnitEdit::Move { .. }));
+    for ed in moves.chain(rest) {
         match ed {
             UnitEdit::Delete { key, body } => {
                 if let Some(p) = pos(&units, key) {
@@ -473,7 +606,12 @@ fn apply_seg(o: &Version, so: &Seg, edits: &Edits, conflicts: &mut Vec<Conflict>
                     }
                 }
             }
-            UnitEdit::Modify { key, gap, body, inner } => match pos(&units, key) {
+            UnitEdit::Modify { key, gap, body, inner } => match pos(&units, key).or_else(|| {
+                // Renamed on this side: find it by its definition.
+                body.as_ref().and_then(|b| {
+                    units.iter().position(|u| u.key.as_ref().is_some_and(|k| k != key && same_definition(key, &b.old, k, &u.body)))
+                })
+            }) {
                 None => {
                     if let Some(b) = body {
                         conflicts.push(Conflict { at: key.path.clone(), kind: ConflictKind::ModifiedDeleted });
@@ -484,7 +622,12 @@ fn apply_seg(o: &Version, so: &Seg, edits: &Edits, conflicts: &mut Vec<Conflict>
                     if let Some(g) = gap {
                         units[p].gap = merge_piece(&g.old, &units[p].gap, &g.new, &key.path, conflicts);
                     }
-                    if let Some(b) = body {
+                    let here = units[p].key.clone().unwrap_or_else(|| key.clone());
+                    if let (Some(b), true) = (body, here != *key) {
+                        let cur = units[p].body.clone();
+                        units[p].body = merge_renamed(&b.old, key, &cur, &here, &b.new, key, conflicts);
+                        units[p].orig = None;
+                    } else if let Some(b) = body {
                         let cur = units[p].body.clone();
                         units[p].body = if cur == b.old {
                             b.new.clone()
@@ -511,6 +654,62 @@ fn apply_seg(o: &Version, so: &Seg, edits: &Edits, conflicts: &mut Vec<Conflict>
                     }
                 }
             },
+            UnitEdit::Rename { from, key, body } => match (pos(&units, from), pos(&units, key)) {
+                (Some(p), None) => {
+                    let cur = units[p].body.clone();
+                    units[p].body = merge_renamed(&body.old, from, &cur, from, &body.new, key, conflicts);
+                    units[p].key = Some(key.clone());
+                    units[p].orig = None;
+                }
+                (_, Some(q)) => {
+                    // Already renamed here (both sides did it, or a re-apply).
+                    if units[q].body != body.new && !same_definition(key, &units[q].body, key, &body.new) {
+                        conflicts.push(Conflict { at: key.path.clone(), kind: ConflictKind::BothAdded });
+                        units[q].body = marked(&key.path, &units[q].body, "", &body.new);
+                        units[q].orig = None;
+                    }
+                }
+                (None, None) => {
+                    // Deleted here, or renamed to something else.
+                    let other = units.iter().position(|u| u.key.as_ref().is_some_and(|k| same_definition(from, &body.old, k, &u.body)));
+                    match other {
+                        Some(p) => {
+                            let k = units[p].key.clone().unwrap();
+                            conflicts.push(Conflict { at: format!("{} ({} vs {})", from.path, k.path, key.path), kind: ConflictKind::BothModified });
+                            units[p].body = marked(&from.path, &units[p].body, &body.old, &body.new);
+                            units[p].orig = None;
+                        }
+                        None => {
+                            conflicts.push(Conflict { at: from.path.clone(), kind: ConflictKind::ModifiedDeleted });
+                            units.push(Out { key: None, gap: "\n".into(), body: marked(&key.path, "", &body.old, &body.new), orig: None });
+                        }
+                    }
+                }
+            },
+            UnitEdit::Move { key, after, before } => {
+                if let Some(p) = pos(&units, key) {
+                    let mut u = units.remove(p);
+                    // Gaps travel with their unit, but the first unit has none.
+                    if p == 0 && !units.is_empty() {
+                        u.gap = std::mem::take(&mut units[0].gap);
+                    }
+                    let at = after
+                        .as_ref()
+                        .and_then(|k| pos(&units, k))
+                        .map(|q| q + 1)
+                        .or_else(|| before.as_ref().and_then(|k| pos(&units, k)))
+                        .unwrap_or(if after.is_none() { 0 } else { units.len() });
+                    if at == 0 {
+                        if !units.is_empty() && units[0].gap.is_empty() {
+                            units[0].gap = std::mem::take(&mut u.gap);
+                        }
+                        u.gap.clear();
+                    } else if u.gap.is_empty() {
+                        u.gap = "\n".into();
+                    }
+                    units.insert(at, u);
+                }
+            }
             UnitEdit::Add { key, after, before, gap, body } => match pos(&units, key) {
                 Some(p) => {
                     if units[p].body != *body {
@@ -820,6 +1019,48 @@ int b"), "{m}");
             assert!(m.conflicts.is_empty(), "{name}: {:?}", m.conflicts);
             assert_eq!(m.text, new, "{name}: round trip differs");
         }
+    }
+
+    #[test]
+    fn rename_on_one_side_edit_on_the_other() {
+        let base = "fn parse(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn other() {}\n";
+        let renamed = "fn parse_all(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn other() {}\n";
+        let edited = "fn parse(x: u8) -> u8 {\n    let y = x + 10;\n    y * 2\n}\n\nfn other() {}\n";
+        let want = "fn parse_all(x: u8) -> u8 {\n    let y = x + 10;\n    y * 2\n}\n\nfn other() {}\n";
+        // theirs renames, ours edits
+        let m = merge_text("x.rs", base, edited, renamed);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.text, want);
+        // ours renames, theirs edits
+        let m = merge_text("x.rs", base, renamed, edited);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.text, want);
+        // the rename is a single edit, not delete + add
+        let e = diff_text("x.rs", base, renamed).unwrap();
+        assert!(matches!(e.units.as_slice(), [UnitEdit::Rename { .. }]), "{e:?}");
+    }
+
+    #[test]
+    fn reorder_on_one_side_is_kept() {
+        let base = "fn a() {\n    1;\n}\n\nfn b() {\n    2;\n}\n\nfn c() {\n    3;\n}\n";
+        let moved = "fn c() {\n    3;\n}\n\nfn a() {\n    1;\n}\n\nfn b() {\n    2;\n}\n";
+        let edited = "fn a() {\n    1;\n}\n\nfn b() {\n    22;\n}\n\nfn c() {\n    3;\n}\n";
+        let want = "fn c() {\n    3;\n}\n\nfn a() {\n    1;\n}\n\nfn b() {\n    22;\n}\n";
+        let m = merge_text("x.rs", base, edited, moved);
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.text, want);
+        let m = merge_text("x.rs", base, moved, edited);
+        assert_eq!(m.text, want);
+    }
+
+    #[test]
+    fn rename_against_delete_conflicts() {
+        let base = "fn parse(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn other() {}\n";
+        let renamed = "fn parse_all(x: u8) -> u8 {\n    let y = x + 1;\n    y * 2\n}\n\nfn other() {}\n";
+        let deleted = "fn other() {}\n";
+        let m = merge_text("x.rs", base, deleted, renamed);
+        assert_eq!(m.conflicts.len(), 1, "{:?}", m.conflicts);
+        assert_eq!(m.conflicts[0].kind, ConflictKind::ModifiedDeleted);
     }
 
     #[test]

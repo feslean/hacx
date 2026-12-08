@@ -80,15 +80,21 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A tag, with its stack refreshed if its base tag moved or went away.
 pub fn load(repo: &Repo, name: &str) -> Result<Tag> {
     validate_name(name)?;
     let path = repo.tag_path(name);
     let bytes = std::fs::read(&path).with_context(|| format!("no tag {name:?}"))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("reading tag {name}"))
+    let mut tag: Tag = serde_json::from_slice(&bytes).with_context(|| format!("reading tag {name}"))?;
+    if tag.base.is_some() {
+        let all = read_all(repo)?;
+        refresh(repo, &mut tag, &all)?;
+    }
+    Ok(tag)
 }
 
-/// All tags, newest first.
-pub fn list(repo: &Repo) -> Result<Vec<Tag>> {
+/// All tags as stored, newest first.
+fn read_all(repo: &Repo) -> Result<Vec<Tag>> {
     let dir = repo.hacx_dir().join("tags");
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(out) };
@@ -103,6 +109,36 @@ pub fn list(repo: &Repo) -> Result<Vec<Tag>> {
     }
     out.sort_by(|a, b| b.created.cmp(&a.created).then(a.name.cmp(&b.name)));
     Ok(out)
+}
+
+/// All tags, newest first; stacks whose base tag moved are refreshed.
+pub fn list(repo: &Repo) -> Result<Vec<Tag>> {
+    let all = read_all(repo)?;
+    let mut out = all.clone();
+    for t in &mut out {
+        refresh(repo, t, &all)?;
+    }
+    Ok(out)
+}
+
+/// Recompute a tag's stack when its base tag was moved (`tag --force`) or
+/// deleted, and save it. Returns whether anything changed.
+pub fn refresh(repo: &Repo, tag: &mut Tag, all: &[Tag]) -> Result<bool> {
+    let Some(base_name) = tag.base.clone() else { return Ok(false) };
+    let new_base = match all.iter().find(|t| t.name == base_name) {
+        Some(b) if Some(b.target) == tag.base_target => return Ok(false),
+        Some(b) => Some(b.clone()),
+        // The base is gone: fall back to the nearest remaining tagged ancestor.
+        None => nearest_in(repo, all, tag.target, &tag.name)?,
+    };
+    let (stack, truncated) = stack(repo, tag.target, new_base.as_ref().map(|b| b.target))?;
+    tag.base = new_base.as_ref().map(|b| b.name.clone());
+    tag.base_target = new_base.map(|b| b.target);
+    tag.stack = stack;
+    tag.truncated = truncated;
+    // Best effort: a read-only repo still gets the fresh stack in memory.
+    let _ = hx_core::repo::write_atomic(&repo.tag_path(&tag.name), &serde_json::to_vec_pretty(&tag)?);
+    Ok(true)
 }
 
 fn entry(id: ObjectId, c: &Change) -> StackEntry {
@@ -140,11 +176,16 @@ pub fn stack(repo: &Repo, target: ObjectId, base: Option<ObjectId>) -> Result<(V
 
 /// The newest tag whose target is an ancestor of (or equal to) `target`.
 fn nearest_base(repo: &Repo, target: ObjectId, exclude: &str) -> Result<Option<Tag>> {
+    nearest_in(repo, &read_all(repo)?, target, exclude)
+}
+
+fn nearest_in(repo: &Repo, all: &[Tag], target: ObjectId, exclude: &str) -> Result<Option<Tag>> {
     let anc = ancestors(repo, target)?;
-    Ok(list(repo)?
-        .into_iter()
+    Ok(all
+        .iter()
         .filter(|t| t.name != exclude && anc.contains(&t.target))
-        .max_by_key(|t| Change::load(repo, t.target).map(|c| c.timestamp).unwrap_or(0)))
+        .max_by_key(|t| Change::load(repo, t.target).map(|c| c.timestamp).unwrap_or(0))
+        .cloned())
 }
 
 pub struct CreateOpts {
@@ -302,7 +343,19 @@ mod tests {
         let p: crate::patch::Patch = serde_json::from_slice(&std::fs::read(out.join(&names[0])).unwrap()).unwrap();
         assert_eq!(p.verified_on, vec!["debug", "release"]);
 
+        // Moving the base tag forward shrinks the stack built on it.
+        let fix_id = fix.id;
+        create(&repo, "v1", fix_id, CreateOpts { force: true, ..opts() }).unwrap();
+        let r2 = load(&repo, "release/2").unwrap();
+        assert_eq!(r2.base_target, Some(fix_id));
+        assert_eq!(r2.stack.len(), 1);
+        assert_eq!(r2.stack[0].summary, "feature");
+
         delete(&repo, "v1").unwrap();
         assert!(load(&repo, "v1").is_err());
+        // With its base gone, the stack falls back to the nearest tag left.
+        let r2 = list(&repo).unwrap().into_iter().find(|t| t.name == "release/2").unwrap();
+        assert_ne!(r2.base.as_deref(), Some("v1"));
+        assert_eq!(r2.stack.len(), 3);
     }
 }

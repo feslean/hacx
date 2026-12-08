@@ -51,7 +51,53 @@ pub struct TreeMerge {
 
 /// Three-way merge of snapshots. Conflicted files hold marker text in the
 /// result tree (for writing to the working copy, never for committing).
+/// Files one side renamed (from, to) that the other side still has under
+/// the old name.
+fn side_renames(repo: &Repo, base: &FlatTree, side: &FlatTree, other: &FlatTree) -> Vec<(String, String)> {
+    let changes = worktree::compare(base, side);
+    crate::find_renames(&changes, |c| c.new.or(c.old).and_then(|id| repo.get_kind(id, ObjectKind::Blob).ok()))
+        .into_iter()
+        .filter(|r| other.contains_key(&r.from) && !other.contains_key(&r.to))
+        .map(|r| (r.from, r.to))
+        .collect()
+}
+
 pub fn merge_trees(repo: &Repo, base: &FlatTree, ours: &FlatTree, theirs: &FlatTree) -> Result<TreeMerge> {
+    // A rename on one side is merged as an edit under the old name, then
+    // moved: the other side's changes to that file follow it.
+    let mut moves = side_renames(repo, base, ours, theirs);
+    let theirs_moves = side_renames(repo, base, theirs, ours);
+    let (mut ours, mut theirs) = (ours.clone(), theirs.clone());
+    for (from, to) in &moves {
+        if let Some(e) = ours.remove(to) {
+            ours.insert(from.clone(), e);
+        }
+    }
+    for (from, to) in theirs_moves {
+        if let Some(e) = theirs.remove(&to) {
+            theirs.insert(from.clone(), e);
+            moves.push((from, to));
+        }
+    }
+    let (ours, theirs) = (&ours, &theirs);
+    let mut out = merge_paths(repo, base, ours, theirs)?;
+    for (from, to) in &moves {
+        if let Some(e) = out.tree.remove(from) {
+            out.tree.insert(to.clone(), e);
+        }
+        for p in out.merged.iter_mut().chain(out.conflicts.iter_mut().map(|c| &mut c.path)) {
+            if p == from {
+                *p = to.clone();
+            }
+        }
+        if !out.merged.contains(to) && !out.conflicts.iter().any(|c| &c.path == to) {
+            out.merged.push(to.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn merge_paths(repo: &Repo, base: &FlatTree, ours: &FlatTree, theirs: &FlatTree) -> Result<TreeMerge> {
     let mut out = TreeMerge { tree: ours.clone(), ..Default::default() };
     let paths: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
     let blob = |e: Option<&FileEntry>| -> Result<Option<Vec<u8>>> { e.map(|e| repo.get_kind(e.id, ObjectKind::Blob)).transpose().map_err(Into::into) };
@@ -250,5 +296,27 @@ mod tests {
         let id = commit(&mut repo, "resolve");
         assert_eq!(Change::load(&repo, id).unwrap().parents, vec![Change::load(&repo, id).unwrap().parents[0], feat2]);
         assert!(state(&repo).unwrap().is_none());
+    }
+
+    #[test]
+    fn edits_follow_a_file_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(tmp.path()).unwrap();
+        let body = "fn a() {\n    1;\n}\n\nfn b() {\n    2;\n}\n\nfn c() {\n    3;\n}\n";
+        write(&repo, "old.rs", body);
+        commit(&mut repo, "base");
+        switch(&repo, "feat", true).unwrap();
+        fs::remove_file(repo.root().join("old.rs")).unwrap();
+        write(&repo, "new.rs", body);
+        let feat = commit(&mut repo, "rename");
+        switch(&repo, "main", false).unwrap();
+        write(&repo, "old.rs", &body.replace("2;", "22;"));
+        commit(&mut repo, "edit");
+        match merge(&mut repo, feat, "feat", None, true).unwrap() {
+            MergeOut::Merged { merged, .. } => assert_eq!(merged, vec!["new.rs".to_string()]),
+            other => panic!("{other:?}"),
+        }
+        assert!(!repo.root().join("old.rs").exists());
+        assert_eq!(fs::read_to_string(repo.root().join("new.rs")).unwrap(), body.replace("2;", "22;"));
     }
 }

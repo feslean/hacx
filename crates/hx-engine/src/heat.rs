@@ -2,14 +2,16 @@
 //! symbol changed.
 //!
 //! Each change's touches (files, line counts, symbols) are computed once and
-//! cached under `.hacx/cache/touch/<id>.json`: changes are immutable, so the
-//! cache never goes stale.
+//! cached under `.hacx/cache/touch2/<id>.json`: changes are immutable, so
+//! the cache never goes stale. Renamed files and symbols carry their old
+//! names, so heat (and `why`) follow them back in time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use hx_core::change::{self, Change};
 use hx_core::{ObjectId, Repo};
+use hx_symbols::SymbolStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::change_report;
@@ -17,15 +19,27 @@ use crate::change_report;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Touch {
     pub path: String,
+    /// Old path of a renamed file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub added: usize,
     pub removed: usize,
-    /// (symbol path, kind)
-    pub symbols: Vec<(String, String)>,
+    pub symbols: Vec<TouchSymbol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TouchSymbol {
+    pub path: String,
+    pub kind: String,
+    pub status: SymbolStatus,
+    /// Old name of a renamed symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// Files and symbols one change touched (cached).
 pub fn touches(repo: &Repo, id: ObjectId, c: &Change) -> Result<Vec<Touch>> {
-    let path = repo.hacx_dir().join("cache").join("touch").join(format!("{id}.json"));
+    let path = repo.hacx_dir().join("cache").join("touch2").join(format!("{id}.json"));
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(t) = serde_json::from_slice(&bytes)
     {
@@ -35,9 +49,15 @@ pub fn touches(repo: &Repo, id: ObjectId, c: &Change) -> Result<Vec<Touch>> {
         .into_iter()
         .map(|f| Touch {
             path: f.path,
+            from: f.from,
             added: f.added,
             removed: f.removed,
-            symbols: f.symbols.unwrap_or_default().into_iter().map(|s| (s.path, s.kind)).collect(),
+            symbols: f
+                .symbols
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| TouchSymbol { path: s.path, kind: s.kind, status: s.status, from: s.from })
+                .collect(),
         })
         .collect();
     if let Some(dir) = path.parent() {
@@ -115,6 +135,9 @@ pub fn heat(repo: &Repo, tip: Option<ObjectId>, opts: &HeatOpts) -> Result<Heat>
     }
     let mut files: BTreeMap<String, Acc> = BTreeMap::new();
     let mut newest: Option<i64> = None;
+    // Older names -> the name the file (or symbol) has at the tip.
+    let mut file_alias: HashMap<String, String> = HashMap::new();
+    let mut sym_alias: HashMap<(String, String), String> = HashMap::new();
 
     for (id, c) in change::walk(repo, &[tip])? {
         if opts.limit.is_some_and(|l| out.scanned >= l) {
@@ -135,10 +158,14 @@ pub fn heat(repo: &Repo, tip: Option<ObjectId>, opts: &HeatOpts) -> Result<Heat>
         let weight = 2f64.powf(-((now - c.timestamp).max(0) as f64) / half);
         let author = author_name(&c.author);
         for t in touches(repo, id, &c)? {
-            if opts.prefix.as_ref().is_some_and(|p| !t.path.starts_with(p.as_str())) {
+            let name = file_alias.get(&t.path).cloned().unwrap_or_else(|| t.path.clone());
+            if let Some(old) = &t.from {
+                file_alias.insert(old.clone(), name.clone());
+            }
+            if opts.prefix.as_ref().is_some_and(|p| !name.starts_with(p.as_str())) {
                 continue;
             }
-            let acc = files.entry(t.path.clone()).or_insert_with(|| Acc {
+            let acc = files.entry(name.clone()).or_insert_with(|| Acc {
                 changes: 0,
                 added: 0,
                 removed: 0,
@@ -155,7 +182,12 @@ pub fn heat(repo: &Repo, tip: Option<ObjectId>, opts: &HeatOpts) -> Result<Heat>
             acc.first = acc.first.min(c.timestamp);
             acc.last = acc.last.max(c.timestamp);
             acc.score += weight;
-            for (sym, kind) in t.symbols {
+            for ts in t.symbols {
+                let sym = sym_alias.get(&(name.clone(), ts.path.clone())).cloned().unwrap_or(ts.path);
+                if let Some(old) = ts.from {
+                    sym_alias.insert((name.clone(), old), sym.clone());
+                }
+                let kind = ts.kind;
                 let s = acc.symbols.entry(sym.clone()).or_insert_with(|| SymbolHeat {
                     symbol: sym,
                     kind,
@@ -234,9 +266,24 @@ mod tests {
         assert!(h.files[1].heat < 1.0);
 
         // Cached touches are reused; limit restricts the window.
-        assert!(repo.hacx_dir().join("cache/touch").read_dir().unwrap().count() >= 3);
+        assert!(repo.hacx_dir().join("cache/touch2").read_dir().unwrap().count() >= 3);
         let h = heat(&repo, tip, &HeatOpts { limit: Some(2), ..Default::default() }).unwrap();
         assert_eq!(h.files.len(), 1);
         assert_eq!(h.files[0].changes, 2);
+
+        // A renamed file keeps its history, and so does a renamed symbol.
+        std::fs::remove_file(dir.path().join("a.rs")).unwrap();
+        w("c.rs", "fn uno() { 2 }\nfn two() {}\n");
+        commit(&mut repo, "rename".into(), None, Some("Ann <a@x>".into()), false).unwrap();
+        let h = heat(&repo, repo.head().unwrap().id, &HeatOpts::default()).unwrap();
+        let c = h.files.iter().find(|f| f.path == "c.rs").unwrap();
+        assert_eq!(c.changes, 4);
+        assert!(!h.files.iter().any(|f| f.path == "a.rs"));
+        assert_eq!(c.symbols.iter().find(|s| s.symbol == "uno").unwrap().changes, 4);
+
+        let ev = crate::history::symbol_history(&repo, repo.head().unwrap().id.unwrap(), "uno", None, None).unwrap();
+        assert_eq!(ev.len(), 4, "{ev:?}");
+        assert_eq!(ev[0].from.as_deref(), Some("one"));
+        assert_eq!(ev[3].file, "a.rs");
     }
 }

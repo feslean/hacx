@@ -3,11 +3,16 @@
 //! A profile (from `hacx.builds.toml` at the repository root) names the macros,
 //! features and cfg flags of one build. Each source file is then cut into the
 //! regions guarded by `#if`-family directives (C, C++, C#, Objective-C) or by
-//! `#[cfg(...)]` attributes (Rust), and each region is evaluated against the
-//! profile: active, inactive, or unknown when the profile does not say.
+//! `#[cfg(...)]` attributes (Rust, on items and statements; `cfg_attr` gives
+//! "soft" regions whose code is always compiled) or by Go build constraints
+//! (`//go:build`, `// +build`, `_GOOS_GOARCH.go` file names), and each
+//! region is evaluated against the profile: active, inactive, or unknown when
+//! the profile does not say. Macros defined in `#include "..."` headers of the
+//! working copy count. CMake presets (`CMakePresets.json`) become profiles
+//! named `cmake:<preset>`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use hx_core::Repo;
@@ -37,6 +42,9 @@ pub struct Profile {
     pub compile_commands: Option<String>,
     /// Patch stacks verified against this profile carry its name.
     pub verify: Option<String>,
+    /// Go build tags, GOOS and GOARCH in effect (`linux`, `amd64`, `cgo`,
+    /// custom tags). Empty: Go constraints are unknown.
+    pub tags: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -58,14 +66,100 @@ pub fn parse(text: &str) -> Result<Vec<Profile>> {
         .collect())
 }
 
-/// The profiles defined in the working copy (none when the file is absent).
+/// The profiles defined in the working copy: `hacx.builds.toml`, then CMake
+/// presets (as `cmake:<name>`).
 pub fn load(repo: &Repo) -> Result<Vec<Profile>> {
     let path = repo.root().join(FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    let mut out = match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    for p in cmake_presets(repo.root()) {
+        if !out.iter().any(|q| q.name == p.name) {
+            out.push(p);
+        }
     }
+    Ok(out)
+}
+
+/// Configure presets of `CMakePresets.json` / `CMakeUserPresets.json`: each
+/// reads its build directory's compile_commands.json, and the build type
+/// decides `NDEBUG`.
+pub fn cmake_presets(root: &Path) -> Vec<Profile> {
+    use serde_json::Value;
+    let mut presets: Vec<Value> = Vec::new();
+    for f in ["CMakePresets.json", "CMakeUserPresets.json"] {
+        if let Ok(t) = std::fs::read_to_string(root.join(f))
+            && let Ok(v) = serde_json::from_str::<Value>(&t)
+            && let Some(a) = v.get("configurePresets").and_then(Value::as_array)
+        {
+            presets.extend(a.iter().cloned());
+        }
+    }
+    let by_name: HashMap<String, &Value> =
+        presets.iter().filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p))).collect();
+    // The preset and its ancestors, nearest first.
+    fn chain<'a>(p: &'a Value, by_name: &HashMap<String, &'a Value>, out: &mut Vec<&'a Value>) {
+        if out.len() > 16 || out.iter().any(|q| std::ptr::eq(*q, p)) {
+            return;
+        }
+        out.push(p);
+        let parents: Vec<&str> = match p.get("inherits") {
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for n in parents {
+            if let Some(q) = by_name.get(n) {
+                chain(q, by_name, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in &presets {
+        let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
+        if p.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let mut lineage = Vec::new();
+        chain(p, &by_name, &mut lineage);
+        let field = |k: &str| lineage.iter().find_map(|q| q.get(k).and_then(Value::as_str).map(str::to_string));
+        let mut cache: BTreeMap<String, String> = BTreeMap::new();
+        for q in lineage.iter().rev() {
+            if let Some(m) = q.get("cacheVariables").and_then(Value::as_object) {
+                for (k, v) in m {
+                    let v = match v {
+                        Value::Object(o) => o.get("value").map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())),
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(if *b { "ON".into() } else { "OFF".into() }),
+                        other => Some(other.to_string()),
+                    };
+                    if let Some(v) = v {
+                        cache.insert(k.clone(), v);
+                    }
+                }
+            }
+        }
+        let mut prof = Profile {
+            name: format!("cmake:{name}"),
+            description: Some(field("displayName").unwrap_or_else(|| format!("CMake preset {name}"))),
+            ..Profile::default()
+        };
+        if let Some(dir) = field("binaryDir") {
+            let dir = dir.replace("${sourceDir}/", "").replace("${sourceDir}", "").replace("${presetName}", name);
+            prof.compile_commands = Some(format!("{}/compile_commands.json", dir.trim_end_matches('/')));
+        }
+        match cache.get("CMAKE_BUILD_TYPE").map(String::as_str) {
+            Some("Release" | "RelWithDebInfo" | "MinSizeRel") => {
+                prof.defines.insert("NDEBUG".into(), "1".into());
+            }
+            Some("Debug") => prof.undefines.push("NDEBUG".into()),
+            _ => {}
+        }
+        out.push(prof);
+    }
+    out
 }
 
 pub fn find(repo: &Repo, name: &str) -> Result<Profile> {
@@ -90,6 +184,12 @@ pub struct Env {
     cfg_flags: BTreeSet<String>,
     cfg_pairs: BTreeSet<(String, String)>,
     cfg_known_keys: BTreeSet<String>,
+    /// Go build tags; None when the profile names none.
+    go_tags: Option<BTreeSet<String>>,
+    /// Working-copy root for resolving `#include "..."`.
+    root: Option<PathBuf>,
+    /// Headers already read (include guards, cycles).
+    seen: BTreeSet<String>,
 }
 
 const WELL_KNOWN_CFG: &[&str] = &[
@@ -116,6 +216,7 @@ impl Env {
             undefined: profile.undefines.iter().cloned().collect(),
             strict: profile.strict,
             features: profile.features.iter().cloned().collect(),
+            go_tags: (!profile.tags.is_empty()).then(|| profile.tags.iter().cloned().collect()),
             ..Env::default()
         };
         for entry in &profile.cfg {
@@ -139,6 +240,7 @@ impl Env {
     /// The environment for `path`, adding its compile_commands flags.
     pub fn for_file(repo: &Repo, profile: &Profile, path: &str) -> Env {
         let mut env = Env::new(profile);
+        env.root = Some(repo.root().to_path_buf());
         if let Some(cc) = &profile.compile_commands
             && let Some(flags) = compile_flags(&repo.root().join(cc), repo.root(), path)
         {
@@ -247,6 +349,10 @@ pub struct Region {
     pub line: usize,
     /// Nesting depth (0 = top level).
     pub depth: usize,
+    /// The code is compiled either way; only an attribute is conditional
+    /// (`cfg_attr`). Never counts as compiled out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub soft: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -254,6 +360,7 @@ pub struct Region {
 pub enum Dialect {
     Preprocessor,
     RustCfg,
+    GoBuild,
 }
 
 pub fn dialect(path: &str) -> Option<Dialect> {
@@ -262,6 +369,7 @@ pub fn dialect(path: &str) -> Option<Dialect> {
         "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp" | "m" | "mm"
         | "cs" | "cu" | "cuh" => Some(Dialect::Preprocessor),
         "rs" => Some(Dialect::RustCfg),
+        "go" => Some(Dialect::GoBuild),
         _ => None,
     }
 }
@@ -269,8 +377,9 @@ pub fn dialect(path: &str) -> Option<Dialect> {
 /// Conditional regions of a file under `env` (empty for other languages).
 pub fn regions(path: &str, src: &str, env: &Env) -> Vec<Region> {
     match dialect(path) {
-        Some(Dialect::Preprocessor) => preprocessor(src, env.clone()),
+        Some(Dialect::Preprocessor) => preprocessor(path, src, env.clone()),
         Some(Dialect::RustCfg) => rust_cfg(src, env),
+        Some(Dialect::GoBuild) => go_build(path, src, env),
         None => Vec::new(),
     }
 }
@@ -278,7 +387,7 @@ pub fn regions(path: &str, src: &str, env: &Env) -> Vec<Region> {
 /// Lines (1-based) compiled out by at least one inactive region.
 pub fn inactive_lines(regions: &[Region]) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
-    for r in regions.iter().filter(|r| r.active == Some(false)) {
+    for r in regions.iter().filter(|r| r.active == Some(false) && !r.soft) {
         out.extend(r.start..=r.end);
     }
     out
@@ -314,7 +423,48 @@ struct Frame {
     guard: Option<String>,
 }
 
-fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
+fn preprocessor(path: &str, src: &str, mut env: Env) -> Vec<Region> {
+    preprocess(path, src, &mut env)
+}
+
+/// `a/b/../c.h` -> `a/c.h`; None when it climbs out of the root.
+fn normalize(p: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Macros a quoted `#include` defines (read from the working copy, next to
+/// the including file first, then from the root).
+fn include_defines(from: &str, name: &str, env: &mut Env) {
+    let Some(root) = env.root.clone() else { return };
+    if env.seen.len() >= 64 {
+        return;
+    }
+    let dir = from.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let cands = [if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }, name.to_string()];
+    for c in cands {
+        let Some(c) = normalize(&c) else { continue };
+        if env.seen.contains(&c) {
+            return;
+        }
+        if let Ok(text) = std::fs::read_to_string(root.join(&c)) {
+            env.seen.insert(c.clone());
+            preprocess(&c, &text, env);
+            return;
+        }
+    }
+}
+
+fn preprocess(path: &str, src: &str, env: &mut Env) -> Vec<Region> {
     // Join continuation lines but keep 1-based numbering of the first line.
     let raw: Vec<&str> = src.lines().collect();
     let mut logical: Vec<(usize, usize, String)> = Vec::new(); // (first, last, text)
@@ -383,7 +533,7 @@ fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
                     }
                     _ => {
                         let names = expr_names(arg);
-                        (eval_expr(arg, &env), names, None)
+                        (eval_expr(arg, env), names, None)
                     }
                 };
                 let label = format!("#{word} {}", arg.trim());
@@ -396,6 +546,7 @@ fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
                     names,
                     line: *first,
                     depth: stack.len(),
+                    soft: false,
                 });
                 stack.push(Frame { outer, taken: cond, open: Some(ix), head: label, guard });
             }
@@ -412,7 +563,7 @@ fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
                         let n = first_ident(arg);
                         (not3(env.is_defined(&n)), vec![n])
                     }
-                    _ => (eval_expr(arg, &env), expr_names(arg)),
+                    _ => (eval_expr(arg, env), expr_names(arg)),
                 };
                 let branch = and3(not3(frame.taken), cond);
                 frame.taken = match (frame.taken, cond) {
@@ -436,6 +587,7 @@ fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
                     names,
                     line: *first,
                     depth,
+                    soft: false,
                 });
                 frame.open = Some(ix);
             }
@@ -460,6 +612,11 @@ fn preprocessor(src: &str, mut env: Env) -> Vec<Region> {
             "undef" if active_now(&stack, &out) == Some(true) => {
                 let name = first_ident(arg);
                 env.undef(&name);
+            }
+            "include" if active_now(&stack, &out) == Some(true) => {
+                if let Some(name) = arg.trim().strip_prefix('"').and_then(|r| r.split('"').next()) {
+                    include_defines(path, name, env);
+                }
             }
             _ => {}
         }
@@ -1028,7 +1185,9 @@ fn rust_cfg(src: &str, env: &Env) -> Vec<Region> {
         }
         let body_start = src.len() - rest.len() + 1;
         let body = src[body_start..].trim_start();
-        if !(body.starts_with("cfg") && body[3..].trim_start().starts_with('(')) {
+        let attr = body.starts_with("cfg_attr") && body[8..].trim_start().starts_with('(');
+        let plain = body.starts_with("cfg") && body[3..].trim_start().starts_with('(');
+        if !(attr || plain) {
             k += 1;
             continue;
         }
@@ -1055,10 +1214,31 @@ fn rust_cfg(src: &str, env: &Env) -> Vec<Region> {
         let Some((end_k, end_pos)) = attr_end else { break };
         let attr_text = &src[pos..=end_pos];
         let inside = src[body_start..end_pos].trim();
-        let pred_text = inside[3..].trim_start();
+        let pred_text = inside[if attr { 8 } else { 3 }..].trim_start();
         let pred_text = pred_text.strip_prefix('(').and_then(|p| p.strip_suffix(')')).unwrap_or("");
-        let pred = parse_cfg(pred_text);
-        let active = pred.as_ref().and_then(|p| eval_cfg(p, env));
+        let mut soft = false;
+        let (pred, active) = if attr {
+            // cfg_attr(pred, attrs...): a nested cfg(c) compiles the item out
+            // when pred holds and c does not; other attributes are soft.
+            let parts = split_top(pred_text);
+            let pred = parts.first().and_then(|p| parse_cfg(p));
+            let when = pred.as_ref().and_then(|p| eval_cfg(p, env));
+            let inner = parts[1..].iter().find_map(|a| a.trim().strip_prefix("cfg").and_then(|r| r.trim_start().strip_prefix('(')).and_then(|r| r.strip_suffix(')')).and_then(parse_cfg));
+            match (pred, inner) {
+                (Some(p), Some(c)) => {
+                    let active = not3(and3(eval_cfg(&p, env), not3(eval_cfg(&c, env))));
+                    (Some(Cfg::All(vec![p, c])), active)
+                }
+                (p, _) => {
+                    soft = true;
+                    (p, when)
+                }
+            }
+        } else {
+            let pred = parse_cfg(pred_text);
+            let active = pred.as_ref().and_then(|p| eval_cfg(p, env));
+            (pred, active)
+        };
         let mut names = Vec::new();
         if let Some(p) = &pred {
             cfg_names(p, &mut names);
@@ -1111,6 +1291,7 @@ fn rust_cfg(src: &str, env: &Env) -> Vec<Region> {
             names,
             line,
             depth: 0,
+            soft,
         });
         k = end_k + 1;
     }
@@ -1122,6 +1303,209 @@ fn rust_cfg(src: &str, env: &Env) -> Vec<Region> {
             .enumerate()
             .filter(|&(j, &(s, e))| j != i && s <= r.start && e >= r.end && (s, e) != (r.start, r.end))
             .count();
+    }
+    out
+}
+
+/// Split at top-level commas (outside parentheses and strings).
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start, mut quoted) = (Vec::new(), 0i32, 0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !s[start..].trim().is_empty() {
+        out.push(s[start..].trim());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Go build constraints.
+
+const GOOS: &[&str] = &[
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl", "netbsd", "openbsd",
+    "plan9", "solaris", "wasip1", "windows", "zos",
+];
+const GOARCH: &[&str] = &[
+    "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "loong64", "mips", "mipsle", "mips64", "mips64le",
+    "mips64p32", "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64", "wasm",
+];
+const UNIX_GOOS: &[&str] =
+    &["aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris"];
+
+/// `//go:build` expression: `&&`, `||`, `!`, parentheses, tags.
+fn parse_go(s: &str) -> Option<Cfg> {
+    let mut toks: Vec<String> = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if s[i..].starts_with("&&") || s[i..].starts_with("||") {
+            toks.push(s[i..i + 2].to_string());
+            i += 2;
+        } else if matches!(c, b'!' | b'(' | b')') {
+            toks.push((c as char).to_string());
+            i += 1;
+        } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                i += 1;
+            }
+            toks.push(s[st..i].to_string());
+        } else {
+            return None;
+        }
+    }
+    fn or(t: &[String], i: &mut usize) -> Option<Cfg> {
+        let mut l = vec![and(t, i)?];
+        while t.get(*i).is_some_and(|x| x == "||") {
+            *i += 1;
+            l.push(and(t, i)?);
+        }
+        Some(if l.len() == 1 { l.pop()? } else { Cfg::Any(l) })
+    }
+    fn and(t: &[String], i: &mut usize) -> Option<Cfg> {
+        let mut l = vec![unary(t, i)?];
+        while t.get(*i).is_some_and(|x| x == "&&") {
+            *i += 1;
+            l.push(unary(t, i)?);
+        }
+        Some(if l.len() == 1 { l.pop()? } else { Cfg::All(l) })
+    }
+    fn unary(t: &[String], i: &mut usize) -> Option<Cfg> {
+        let x = t.get(*i)?;
+        *i += 1;
+        match x.as_str() {
+            "!" => Some(Cfg::Not(Box::new(unary(t, i)?))),
+            "(" => {
+                let e = or(t, i)?;
+                (t.get(*i)? == ")").then_some(())?;
+                *i += 1;
+                Some(e)
+            }
+            "&&" | "||" | ")" => None,
+            name => Some(Cfg::Name(name.to_string())),
+        }
+    }
+    let mut i = 0;
+    let e = or(&toks, &mut i)?;
+    (i == toks.len()).then_some(e)
+}
+
+/// Legacy `// +build a,b c` lines: space = or, comma = and; lines and.
+fn parse_plus_build(lines: &[&str]) -> Option<Cfg> {
+    let mut all = Vec::new();
+    for l in lines {
+        let mut any = Vec::new();
+        for opt in l.split_whitespace() {
+            let terms: Vec<Cfg> = opt
+                .split(',')
+                .map(|t| match t.strip_prefix('!') {
+                    Some(n) => Cfg::Not(Box::new(Cfg::Name(n.to_string()))),
+                    None => Cfg::Name(t.to_string()),
+                })
+                .collect();
+            any.push(Cfg::All(terms));
+        }
+        all.push(Cfg::Any(any));
+    }
+    (!all.is_empty()).then_some(Cfg::All(all))
+}
+
+fn eval_go(c: &Cfg, env: &Env) -> Option<bool> {
+    let tags = env.go_tags.as_ref()?;
+    fn ev(c: &Cfg, tags: &BTreeSet<String>) -> bool {
+        match c {
+            Cfg::Name(n) if n == "unix" => tags.contains(n) || UNIX_GOOS.iter().any(|g| tags.contains(*g)),
+            Cfg::Name(n) => tags.contains(n),
+            Cfg::Pair(..) => false,
+            Cfg::All(l) => l.iter().all(|c| ev(c, tags)),
+            Cfg::Any(l) => l.iter().any(|c| ev(c, tags)),
+            Cfg::Not(c) => !ev(c, tags),
+        }
+    }
+    Some(ev(c, tags))
+}
+
+/// File name constraints: `x_test.go`, `x_linux.go`, `x_amd64.go`,
+/// `x_linux_amd64.go`.
+fn go_file_tags(path: &str) -> Vec<String> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let Some(stem) = file.strip_suffix(".go") else { return Vec::new() };
+    let mut out = Vec::new();
+    let stem = match stem.strip_suffix("_test") {
+        Some(s) => {
+            out.push("test".to_string());
+            s
+        }
+        None => stem,
+    };
+    let parts: Vec<&str> = stem.split('_').collect();
+    let n = parts.len();
+    if n >= 3 && GOOS.contains(&parts[n - 2]) && GOARCH.contains(&parts[n - 1]) {
+        out.push(parts[n - 2].to_string());
+        out.push(parts[n - 1].to_string());
+    } else if n >= 2 && (GOOS.contains(&parts[n - 1]) || GOARCH.contains(&parts[n - 1])) {
+        out.push(parts[n - 1].to_string());
+    }
+    out
+}
+
+fn go_build(path: &str, src: &str, env: &Env) -> Vec<Region> {
+    let total = src.lines().count().max(1);
+    let mut out = Vec::new();
+    let mut go_line: Option<(usize, &str)> = None;
+    let mut plus: Vec<(usize, &str)> = Vec::new();
+    for (i, l) in src.lines().enumerate() {
+        let t = l.trim();
+        if t.starts_with("package ") {
+            break;
+        }
+        if let Some(e) = t.strip_prefix("//go:build ") {
+            go_line = Some((i + 1, e));
+        } else if let Some(e) = t.strip_prefix("// +build ") {
+            plus.push((i + 1, e));
+        }
+    }
+    let mut push = |line: usize, cond: String, c: Option<Cfg>| {
+        let mut names = Vec::new();
+        if let Some(c) = &c {
+            cfg_names(c, &mut names);
+        }
+        out.push(Region {
+            start: 1,
+            end: total,
+            active: c.as_ref().and_then(|c| eval_go(c, env)),
+            cond,
+            names,
+            line,
+            depth: 0,
+            soft: false,
+        });
+    };
+    match go_line {
+        Some((line, e)) => push(line, format!("//go:build {}", e.trim()), parse_go(e)),
+        None if !plus.is_empty() => {
+            let lines: Vec<&str> = plus.iter().map(|x| x.1).collect();
+            push(plus[0].0, format!("// +build {}", lines.join(" / ")), parse_plus_build(&lines));
+        }
+        None => {}
+    }
+    let ft = go_file_tags(path);
+    if !ft.is_empty() {
+        let c = Cfg::All(ft.iter().map(|t| Cfg::Name(t.clone())).collect());
+        push(1, format!("file name: {}", ft.join(" && ")), Some(c));
     }
     out
 }
@@ -1311,6 +1695,101 @@ mod tests {
         let rs = regions("lib.rs", src, &env);
         assert_eq!(rs.iter().find(|r| r.cond.contains("windows")).unwrap().active, None);
         assert_eq!(rs.iter().find(|r| r.cond.contains("serde")).unwrap().active, Some(false));
+    }
+
+    #[test]
+    fn rust_cfg_attr_and_statements() {
+        let src = r#"#[cfg_attr(test, derive(Debug))]
+struct S;
+
+#[cfg_attr(unix, cfg(test))]
+fn unix_tests_only() {}
+
+fn body() {
+    #[cfg(windows)]
+    let x = 1;
+    #[cfg(unix)]
+    {
+        call();
+    }
+    done();
+}
+"#;
+        let env = Env::new(&profile("[profile.l]\ncfg = [\"unix\"]\n"));
+        let rs = regions("lib.rs", src, &env);
+        let by = |c: &str| rs.iter().find(|r| r.cond.contains(c)).unwrap();
+        let a = by("derive");
+        assert!(a.soft && a.active == Some(false));
+        let b = by("cfg(test))");
+        assert!(!b.soft);
+        assert_eq!((b.start, b.end, b.active), (4, 5, Some(false)));
+        let w = by("cfg(windows)");
+        assert_eq!((w.start, w.end, w.active), (8, 9, Some(false)));
+        let u = by("cfg(unix)]");
+        assert_eq!((u.start, u.end, u.active), (10, 13, Some(true)));
+        let dim = inactive_lines(&rs);
+        assert!(!dim.contains(&1) && dim.contains(&5) && dim.contains(&9) && !dim.contains(&14));
+    }
+
+    #[test]
+    fn go_build_constraints() {
+        let src = "//go:build linux && (amd64 || arm64) && !cgo\n\npackage x\n\nfunc F() {}\n";
+        let linux = Env::new(&profile("[profile.l]\ntags = [\"linux\", \"amd64\"]\n"));
+        let rs = regions("x/f.go", src, &linux);
+        assert_eq!(rs.len(), 1);
+        assert_eq!((rs[0].start, rs[0].end, rs[0].active), (1, 5, Some(true)));
+        let cgo = Env::new(&profile("[profile.c]\ntags = [\"linux\", \"amd64\", \"cgo\"]\n"));
+        assert_eq!(regions("x/f.go", src, &cgo)[0].active, Some(false));
+        assert_eq!(regions("x/f.go", src, &Env::new(&Profile::default()))[0].active, None);
+
+        let legacy = "// +build linux,386 darwin,!cgo\n\npackage x\n";
+        assert_eq!(regions("x/g.go", legacy, &linux)[0].active, Some(false));
+        let mac = Env::new(&profile("[profile.m]\ntags = [\"darwin\", \"arm64\"]\n"));
+        assert_eq!(regions("x/g.go", legacy, &mac)[0].active, Some(true));
+
+        let rs = regions("x/sys_windows_amd64.go", "package x\n", &linux);
+        assert_eq!(rs[0].names, vec!["windows", "amd64"]);
+        assert_eq!(rs[0].active, Some(false));
+        assert_eq!(regions("x/sys_linux.go", "package x\n", &linux)[0].active, Some(true));
+        assert_eq!(regions("x/x_test.go", "package x\n", &linux)[0].active, Some(false));
+        assert!(regions("x/plain.go", "package x\n", &linux).is_empty());
+        assert!(regions("x/unix.go", "//go:build unix\npackage x\n", &linux)[0].active == Some(true));
+    }
+
+    #[test]
+    fn macros_from_quoted_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("include")).unwrap();
+        std::fs::write(dir.path().join("src/config.h"), "#ifndef CONFIG_H\n#define CONFIG_H\n#define USE_FAST 1\n#include \"../include/more.h\"\n#endif\n").unwrap();
+        std::fs::write(dir.path().join("include/more.h"), "#define LEVEL 3\n").unwrap();
+        let src = "#include \"config.h\"\n#include <stdio.h>\n#if USE_FAST\nfast();\n#endif\n#if LEVEL > 2\nhigh();\n#endif\n#ifdef MISSING\nx();\n#endif\n";
+        let mut env = Env::new(&Profile { strict: true, ..Profile::default() });
+        env.root = Some(dir.path().to_path_buf());
+        let rs = regions("src/main.c", src, &env);
+        let act: Vec<_> = rs.iter().map(|r| r.active).collect();
+        assert_eq!(act, vec![Some(true), Some(true), Some(false)], "{rs:?}");
+    }
+
+    #[test]
+    fn cmake_presets_become_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("CMakePresets.json"),
+            r#"{"version": 3, "configurePresets": [
+                {"name": "base", "hidden": true, "binaryDir": "${sourceDir}/build/${presetName}"},
+                {"name": "debug", "inherits": "base", "cacheVariables": {"CMAKE_BUILD_TYPE": "Debug"}},
+                {"name": "release", "inherits": ["base"], "displayName": "Release", "cacheVariables": {"CMAKE_BUILD_TYPE": {"type": "STRING", "value": "Release"}}}
+            ]}"#,
+        )
+        .unwrap();
+        let ps = cmake_presets(dir.path());
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0].name, "cmake:debug");
+        assert_eq!(ps[0].compile_commands.as_deref(), Some("build/debug/compile_commands.json"));
+        assert_eq!(ps[0].undefines, vec!["NDEBUG"]);
+        assert_eq!(ps[1].description.as_deref(), Some("Release"));
+        assert_eq!(ps[1].defines.get("NDEBUG").map(String::as_str), Some("1"));
     }
 
     #[test]

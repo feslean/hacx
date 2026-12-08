@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Client, type FileReport, type Graph, type Info, type Status } from "./api";
+import { Client, type FileReport, type Graph, type Info, type LeaseViolation, type MergeInfo, type Status } from "./api";
 import { inTauri, sessionFromUrl, type Session } from "./connect";
 import StartScreen from "./components/StartScreen";
 import TopBar, { type View } from "./components/TopBar";
@@ -8,6 +8,7 @@ import MapView from "./components/MapView";
 import CodeView from "./components/CodeView";
 import SymbolPanel from "./components/SymbolPanel";
 import HistoryView from "./components/HistoryView";
+import CommitBox from "./components/CommitBox";
 import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
 import { LensContext, type FileHeat, type Lens, type Profile } from "./lens";
 
@@ -41,6 +42,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [heatOn, setHeatOn] = useState(false);
   const [heat, setHeat] = useState<Map<string, FileHeat> | null>(null);
   const [tagsRev, setTagsRev] = useState(0);
+  const [merge, setMerge] = useState<MergeInfo | null>(null);
+  const [alerts, setAlerts] = useState<(LeaseViolation & { at: number })[]>([]);
 
   const loadProfiles = useCallback(() => {
     client
@@ -73,10 +76,11 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
 
   const refresh = useCallback(async () => {
     try {
-      const [i, g, s] = await Promise.all([client.info(), client.graph(), client.status()]);
+      const [i, g, s, m] = await Promise.all([client.info(), client.graph(), client.status(), client.merge().catch(() => null)]);
       setInfo(i);
       setGraph(g);
       setStatus(s);
+      setMerge(m);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -103,7 +107,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           setRevision((r) => r + 1);
         }
         if (e.type === "tags_changed") setTagsRev((r) => r + 1);
-        if (e.type === "coord_changed") setCoord({ leases: e.leases, lanes: e.lanes, marks: e.marks });
+        if (e.type === "coord_changed") setCoord({ leases: e.leases, lanes: e.lanes, marks: e.marks, presence: e.presence });
+        if (e.type === "lease_violation") setAlerts((a) => [...a.slice(-4), { ...e, at: Date.now() }]);
         if (e.type === "lagged") client.coord().then(setCoord).catch(() => {});
         if (e.type === "files_changed" || e.type === "head_changed" || e.type === "lagged") {
           clearTimeout(timer.current);
@@ -125,6 +130,10 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         const now = Date.now();
         const n = new Map([...m].filter(([, at]) => now - at < 8000));
         return n.size === m.size ? m : n;
+      });
+      setAlerts((a) => {
+        const keep = a.filter((x) => Date.now() - x.at < 12000);
+        return keep.length === a.length ? a : keep;
       });
     }, 1000);
     return () => clearInterval(t);
@@ -158,12 +167,13 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const lens: Lens = { profiles, profile, setProfile, heatOn, setHeatOn, heat: heatOn ? heat : null };
   const showRight = view !== "history";
   return (
-    <CoordContext.Provider value={coord}>
+    <CoordContext.Provider value={{ ...coord, me: info?.agent }}>
     <LensContext.Provider value={lens}>
     <div className="app">
       <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={status} onClose={inTauri() ? onClose : undefined} />
       <div className={`main ${showRight ? "" : "no-right"}`}>
         <aside className="pane pane-left">
+          <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(p) => navigate({ path: p })} />
           <FileList graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, view !== "map")} />
         </aside>
         <section className="pane pane-center">
@@ -184,6 +194,15 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           </aside>
         )}
       </div>
+      {alerts.length > 0 && (
+        <div className="toasts">
+          {alerts.map((a) => (
+            <div key={`${a.seq}-${a.at}`} className="toast warn" onClick={() => navigate({ path: a.path })}>
+              🔒 <b>{a.by}</b> edited <span className="mono">{a.target}</span> under <b>{a.holder}</b>'s lease
+            </div>
+          ))}
+        </div>
+      )}
     </div>
     </LensContext.Provider>
     </CoordContext.Provider>
