@@ -25,6 +25,33 @@ Before editing code another agent may touch, hx_claim it; hx_release when done. 
 Leave hx_mark checkpoints at milestones (summary + next step) and start a session with hx_resume. \
 For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done. Merges (hx_merge, lane sync, hx_pick) work symbol by symbol; a conflict names the symbol and leaves diff3 markers to resolve.";
 
+/// The coding workflow, in tool names. Each call re-reads the whole
+/// context, so the point is few, big calls.
+const WORKFLOW: &str = "\
+For a coding task, use 4-5 calls in all. Each call re-reads your whole context, so fewer, bigger calls save tokens; don't explore file by file.
+  1. hx_explore {terms: 6-10 words from the task}: the best-matching code with source and callers, the tests, docs, the project's RULES, MEMORY from earlier agents, and a PRECEDENT (the past change that did the same kind of thing). Follow the precedent: it shows every file such a change touches.
+  2. hx_code {targets: [FILE::NAME, ...]}: every other definition you need, in one call.
+  3. hx_edit {script}: every edit and new file in one call, anchored by definition name; use it instead of your editor tools. It prints the changed lines, so no diff, status or Read is needed to check them. Nothing is written unless every edit applies.
+  4. The project's own steps from RULES (shell), then hx_commit {message}, then hx_remember {text, about: [FILE::NAME]} with what the next agent should know that the code doesn't say.";
+
+/// Everything the server tells the agent up front: it lands in the cached
+/// part of the prompt, the same for every agent on this repository state.
+fn instructions() -> String {
+    let mut text = format!("{INSTRUCTIONS}\n\n{WORKFLOW}");
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(o) = Command::new(exe).arg("brief").stdin(std::process::Stdio::null()).output()
+        && o.status.success()
+    {
+        let brief = String::from_utf8_lossy(&o.stdout);
+        let brief: String = brief.chars().take(8000).collect();
+        if !brief.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(brief.trim_end());
+        }
+    }
+    text
+}
+
 struct Tool {
     name: &'static str,
     description: &'static str,
@@ -63,6 +90,102 @@ fn tools() -> Vec<Tool> {
     let bool_ = |d: &str| json!({ "type": "boolean", "description": d });
     let int_ = |d: &str| json!({ "type": "integer", "description": d });
     vec![
+        Tool {
+            name: "hx_explore",
+            description: "Start every coding task here, in ONE call: the code that best matches the task (source and callers), the tests that cover it, docs, the project's rules for agents, memory from earlier agents and a precedent change that did the same kind of thing.",
+            props: json!({ "terms": { "type": "array", "items": { "type": "string" }, "description": "6-10 words from the task (names, concepts)" }, "paths": { "type": "array", "items": { "type": "string" }, "description": "Only look under these paths" }, "budget": int_("Output size in tokens (default 7000)") }),
+            required: &["terms"],
+            argv: |a| {
+                let mut v = vec!["explore".to_string()];
+                for p in a.get("paths").and_then(Value::as_array).into_iter().flatten() {
+                    opt(&mut v, "--in", p.as_str().map(str::to_string));
+                }
+                opt(&mut v, "--budget", s(a, "budget"));
+                v.push("--".into());
+                match a.get("terms") {
+                    Some(Value::Array(ts)) => v.extend(ts.iter().filter_map(|t| t.as_str().map(str::to_string))),
+                    _ => v.extend(s(a, "terms")),
+                }
+                v
+            },
+        },
+        Tool {
+            name: "hx_code",
+            description: "Source of definitions, all in ONE call: FILE::NAME, FILE:LINE or a bare NAME. Definitions already shown in this session and unchanged are named, not repeated (again: true prints them).",
+            props: json!({ "targets": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME, FILE:LINE or NAME" }, "max_lines": int_("Lines per definition (default 400)"), "again": bool_("Print definitions already shown") }),
+            required: &["targets"],
+            argv: |a| {
+                let mut v = vec!["code".to_string()];
+                opt(&mut v, "--max-lines", s(a, "max_lines"));
+                flag(&mut v, "--again", b(a, "again"));
+                v.push("--".into());
+                match a.get("targets") {
+                    Some(Value::Array(ts)) => v.extend(ts.iter().filter_map(|t| t.as_str().map(str::to_string))),
+                    _ => v.extend(s(a, "targets")),
+                }
+                v
+            },
+        },
+        Tool {
+            name: "hx_edit",
+            description: "Every edit and new file in ONE call, all or nothing, anchored by definition name (no Read needed). Script ops: `@@ create FILE` (whole file follows); `@@ insert-after FILE::NAME`, `insert-before`, `replace`, `delete`, `@@ append FILE` (lines follow); `@@ change FILE::NAME` (or `@@ change FILE`) followed by blocks `<<<` old lines `===` new lines `>>>`, where the old text must occur once in that definition (indentation may differ). Prints the changed lines; on failure names the op to fix, and nothing is written.",
+            props: json!({ "script": str_("The edit script") }),
+            required: &["script"],
+            argv: |_| vec!["edit".into()],
+        },
+        Tool {
+            name: "hx_grep",
+            description: "Search the working copy; hits are grouped by the definition they are in.",
+            props: json!({ "pattern": str_("Regex (or literal with fixed)"), "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or folders" }, "ignore_case": bool_("Any case"), "word": bool_("Whole words"), "fixed": bool_("Literal text") }),
+            required: &["pattern"],
+            argv: |a| {
+                let mut v = vec!["grep".to_string()];
+                flag(&mut v, "-i", b(a, "ignore_case"));
+                flag(&mut v, "-w", b(a, "word"));
+                flag(&mut v, "-F", b(a, "fixed"));
+                v.push("--".into());
+                v.push(s(a, "pattern").unwrap_or_default());
+                v.extend(a.get("paths").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)));
+                v
+            },
+        },
+        Tool {
+            name: "hx_precedent",
+            description: "The past change that last extended FILE::NAME, trimmed to the parts related to it: a recipe for doing the same kind of change again.",
+            props: json!({ "targets": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME" } }),
+            required: &["targets"],
+            argv: |a| {
+                let mut v = vec!["precedent".to_string(), "--".into()];
+                v.extend(a.get("targets").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)));
+                v
+            },
+        },
+        Tool {
+            name: "hx_remember",
+            description: "Leave the next agent a fact the code doesn't say (where things live, conventions, pitfalls), anchored to the code it is about: hx_explore shows it to later agents, marked when that code changes.",
+            props: json!({ "text": str_("The fact, a sentence or two"), "about": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME or FILE it is about" } }),
+            required: &["text"],
+            argv: |a| {
+                let mut v = vec!["remember".to_string()];
+                for x in a.get("about").and_then(Value::as_array).into_iter().flatten() {
+                    opt(&mut v, "--about", x.as_str().map(str::to_string));
+                }
+                v.push("--".into());
+                v.push(s(a, "text").unwrap_or_default());
+                v
+            },
+        },
+        Tool {
+            name: "hx_memory",
+            description: "Everything earlier agents left in project memory (facts and task trails), or forget one fact by id.",
+            props: json!({ "forget": str_("Fact id to forget") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["memory".to_string()];
+                opt(&mut v, "--forget", s(a, "forget"));
+                v
+            },
+        },
         Tool {
             name: "hx_status",
             description: "Changed files and the symbols changed in them (vs the last change), plus leases others hold on them.",
@@ -394,11 +517,21 @@ fn call(t: &Tool, args: &Value, agent: &str) -> (String, bool) {
         Err(e) => return (format!("cannot locate hx: {e}"), true),
     };
     let mut cmd = Command::new(exe);
-    cmd.args(&argv).env("HX_AGENT", agent).stdin(std::process::Stdio::null());
+    // HX_SESSION: what this session was shown (hx code names repeats).
+    cmd.args(&argv).env("HX_AGENT", agent).env("HX_SESSION", agent);
     if let Some(ws) = s(args, "workspace") {
         cmd.current_dir(ws);
     }
-    match cmd.output() {
+    let script = if t.name == "hx_edit" { s(args, "script") } else { None };
+    cmd.stdin(if script.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let run = cmd.spawn().and_then(|mut child| {
+        if let (Some(text), Some(mut stdin)) = (script, child.stdin.take()) {
+            stdin.write_all(text.as_bytes())?;
+        }
+        child.wait_with_output()
+    });
+    match run {
         Ok(o) => {
             let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
             let err = String::from_utf8_lossy(&o.stderr);
@@ -458,7 +591,7 @@ pub fn serve() -> Result<()> {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "hacx", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": instructions(),
                 }))
             }
             "ping" => Ok(json!({})),

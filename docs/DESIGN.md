@@ -160,6 +160,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 8.2 ✅ | Token-cheap code reading for agents (`hx grep`, `hx code`, outline filters), GDScript, `hx diff <path>`, rtk filter |
 | 8.3 ✅ | Agents do whole steps in one call: `hx explore`, `hx precedent`, batch `hx edit`; catalog reference churn hidden |
 | 8.4 ✅ | Project memory: facts anchored to symbols (`hx remember`), task trails, recalled by `hx explore` and checked against the code |
+| 8.5 ✅ | Context levers: `hx brief` (a stable, cacheable project brief), the agent workflow as MCP tools with the brief in the server instructions, `hx edit` echoes its diff, per-session dedupe in `hx code` |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -170,7 +171,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 4 | Studio shell | **Tauri desktop app** |
 | 5 | Online | **Self-hosted hub**; real time = **presence + live read-only view** (no shared-buffer co-editing) |
 
-## 8. Implemented (phases 0–8.4)
+## 8. Implemented (phases 0–8.5)
 
 | Crate | Contents |
 |---|---|
@@ -182,7 +183,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | `hxd` | Local daemon: HTTP JSON API + WebSocket `/api/events` on 127.0.0.1; token in `.hacx/daemon.json` + loopback Host check; file watcher (150 ms debounce) pushing `files_changed` (with symbol status vs HEAD) and `head_changed`; `/api/graph`, `/api/file`, `/api/symbols`, `/api/origin`, `/api/why`, `/api/log`; CORS only for the Studio origins |
 | `hx-engine` (phase 4) | `coord`: agent identity (`HX_AGENT` → lane agent → author); leases on `path` / `path::Symbol` (a file or type lease covers what is inside it), TTL-expiring, exclusive-create files, renew/force/release, commit and status check overlaps (`config leases warn|block`); marks with summary, next step, questions and the files/symbols in flight; `resume` context block. `checkout`: working-copy update that refuses to clobber local edits; `switch`. `lane`: create (branch `lane/<name>` + workspace), sync (fast-forward, or replay lane changes onto the new base keeping change ids when files are disjoint; otherwise a symbol-level overlap report and no rewrite), land (sync + fast-forward, updating the main working copy), remove (protects unlanded work) |
 | `hx-core` (phase 4) | Shared store vs per-workspace state: a lane's `.hacx/` holds only `lane.json`, `HEAD`, `index`; objects, refs, config, marks, leases resolve to the main store |
-| `hx mcp` | MCP server over stdio (protocol 2025-06-18): 21 tools (`hx_status`, `hx_diff`, `hx_log`, `hx_show`, `hx_origin`, `hx_why`, `hx_symbols`, `hx_commit`, `hx_claim`, `hx_release`, `hx_who`, `hx_mark`, `hx_resume`, `hx_lane`, `hx_merge`, `hx_patch`, `hx_pick`, `hx_heat`, `hx_cond`, `hx_tag`, `hx_switch`), each running `hx` itself so output is the compact CLI text (or `json: true`); optional `workspace` runs it in a lane; identity is `HX_AGENT` or `<client>#<pid>`. Register: `claude mcp add hacx -- hx mcp` |
+| `hx mcp` | MCP server over stdio (protocol 2025-06-18): 30 tools (`hx_explore`, `hx_code`, `hx_edit`, `hx_grep`, `hx_precedent`, `hx_remember`, `hx_memory`, `hx_calls`, `hx_watch`, `hx_status`, `hx_diff`, `hx_log`, `hx_show`, `hx_origin`, `hx_why`, `hx_symbols`, `hx_commit`, `hx_claim`, `hx_release`, `hx_who`, `hx_mark`, `hx_resume`, `hx_lane`, `hx_merge`, `hx_patch`, `hx_pick`, `hx_heat`, `hx_cond`, `hx_tag`, `hx_switch`), each running `hx` itself so output is the compact CLI text (or `json: true`); optional `workspace` runs it in a lane; identity is `HX_AGENT` or `<client>#<pid>`. Register: `claude mcp add hacx -- hx mcp` |
 | `hxd` (phase 4) | `/api/coord` and `coord_changed` events (leases, lanes, marks); Studio shows lease locks per file, the holder in the header banner, and agents/leases/lanes in the top bar, all live |
 | `hx-engine::merge` (phase 5) | Structured three-way merge. Files are cut into units (each definition as whole lines, with its leading comments/attributes/decorators) keyed by `(kind, qualified name, occurrence)`, separated by gaps and framed by head/tail. `diff_text(old,new)` → unit edits (modify / add after X / delete); `apply_text(cur, edits)` replays them by key; a merge is `apply(ours, diff(base, theirs))`. Both-sides-changed units recurse into children (methods of a class / `impl`), then line diff3 inside the unit. Two agents appending functions, or editing neighbouring functions, never conflict. Conflicts are named by symbol (`both_modified`, `deleted_modified`, `modified_deleted`, `both_added`) with diff3 markers that include the base. Safety net: a clean result that stops parsing while both inputs parsed is retried with diff3 or flagged `syntax`. Unsupported languages, binary files and two-definitions-on-one-line fall back to line diff3 |
 | `hx-engine::integrate` (phase 5) | merge-base, tree merge, `hx merge` (fast-forward, clean merge auto-committed with two parents, or conflicts with `.hacx/MERGE` state; `hx commit` finishes once markers are gone; `--abort` restores). Lane sync now replays lane changes with the structured merge and merges uncommitted lane edits into incoming changes; only real overlaps stop it. `land` merges main's local edits the same way. Merge changes export to git as real merge commits |
@@ -277,6 +278,17 @@ Verified on a large real repository (800+ commits): a fresh `git clone` with onl
 | Trails | Recorded without asking: `hx explore` opens a session (its words), `hx code` adds what was read, `hx commit` closes it into a trail with the symbols the change touched. A later exploration sharing at least two words is told which change did similar work, what it changed and what it read |
 | Recall | `hx explore` opens with MEMORY: facts anchored to its best definitions (+3 per symbol, +1 per file) or sharing its words, ✓/! marked, and up to three matching trails |
 | Guide | `hx --help` step 5: in the same call as the commit, `hx remember` what the next agent should know |
+
+Measured (warm runs, 3 each, cost in input-token equivalents): agents doing a follow-up task in the same area cost 426 k with hacx and memory vs 613 k with git (−31 %); only the run that called `hx explore` saw MEMORY (364 k), the two that went straight to `hx show` did not.
+
+**Phase 8.5** (context levers):
+
+| Lever | What |
+|---|---|
+| `hx brief` | A short brief that is identical for every agent on one repository state: top-level files, a LAYOUT of the folders with the most code (file types, biggest code files; hidden, vendored, `qa`/bench/example and date-named one-off folders left out), the project's RULES for agents and how many memory facts exist. No timestamps, sorted output, so it can live in the cached part of a prompt, where it costs a tenth of a tool result. `hx brief --write [FILE]` puts it (without RULES, plus the workflow) between markers in CLAUDE.md or the file given, replacing an earlier one |
+| MCP agent tools | `hx mcp` gains `hx_explore`, `hx_code`, `hx_edit` (script on stdin), `hx_grep`, `hx_precedent`, `hx_remember` and `hx_memory`; its instructions now carry the 4-5 call workflow in tool names and the brief, so an agent needs no `--help` call and sees the workflow as native tools |
+| Edit echo | `hx edit` prints the changed lines of each modified file (1 line of context, 70 lines per file, 160 in all) and says no diff, status or Read is needed to check them; `hx --help` step 4 drops `hx diff --stat` |
+| Session dedupe | With `HX_SESSION` set (the MCP server sets it to the session's agent id), `hx code` names instead of reprinting definitions this session was already shown and that are unchanged since (`.hacx/memory/shown/`, 6 h); `--again` prints them. Without a session nothing is deduplicated, since agents share a working copy but not a context |
 
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.

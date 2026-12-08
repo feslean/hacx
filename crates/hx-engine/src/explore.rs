@@ -512,8 +512,28 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
     }
     // 5. The project's own rules for agents: lines about the task's words
     // or about tests, translation, formatting and commits.
+    let rules = rules(repo, &terms, 8);
+    if !rules.is_empty() {
+        out.push_str("\nRULES (the project's instructions for agents, lines that bear on this)\n");
+        for r in &rules {
+            out.push_str(r);
+            out.push('\n');
+        }
+    }
+    out.push_str(&recipe);
+
+    out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes and new files (no Read or editor calls needed; see hx --help)\n");
+    Ok(reorder(&out))
+}
+
+
+/// The firm, bulleted lines of the project's instruction files for agents
+/// (CLAUDE.md, AGENTS.md, ...) that bear on `terms` or on tests,
+/// translation, formatting and commits: `file:line text`, at most `per_file`
+/// from each file.
+pub(crate) fn rules(repo: &Repo, terms: &[String], per_file: usize) -> Vec<String> {
     let mut seen_rules: HashSet<String> = HashSet::new();
-    let rules: Vec<String> = RULE_FILES
+    RULE_FILES
         .iter()
         .filter_map(|p| std::fs::read_to_string(repo.root().join(p)).ok().map(|t| (p, t)))
         .flat_map(|(p, t)| {
@@ -532,7 +552,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
                 .filter(|&(_, sc)| sc >= 2)
                 .collect();
             scored.sort_by_key(|&(i, sc)| (std::cmp::Reverse(sc), i));
-            let mut keep: Vec<usize> = scored.iter().take(8).map(|&(i, _)| i).collect();
+            let mut keep: Vec<usize> = scored.iter().take(per_file).map(|&(i, _)| i).collect();
             keep.sort_unstable();
             keep.into_iter()
                 .filter_map(|i| {
@@ -549,20 +569,8 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
                 })
                 .collect::<Vec<_>>()
         })
-        .collect();
-    if !rules.is_empty() {
-        out.push_str("\nRULES (the project's instructions for agents, lines that bear on this)\n");
-        for r in &rules {
-            out.push_str(r);
-            out.push('\n');
-        }
-    }
-    out.push_str(&recipe);
-
-    out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes and new files (no Read or editor calls needed; see hx --help)\n");
-    Ok(reorder(&out))
+        .collect()
 }
-
 
 /// Most useful sections first, for agents that read only the top of the
 /// output: rules, the recipe, code, tests, docs, then the map.

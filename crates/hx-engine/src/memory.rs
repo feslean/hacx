@@ -101,6 +101,35 @@ fn append_jsonl<T: Serialize>(path: &PathBuf, item: &T) -> Result<()> {
     Ok(())
 }
 
+/// What one agent session (`HX_SESSION`, set by `hx mcp`) has already been
+/// shown: `key` -> fingerprint of the text shown. Returns the keys of
+/// `items` that were shown before with the same text, and records the rest.
+/// Without a session nothing is ever "seen": separate agents share a
+/// working copy but not a context.
+pub fn seen_before(repo: &Repo, session: &str, items: &[(String, String)]) -> Vec<String> {
+    if session.trim().is_empty() {
+        return Vec::new();
+    }
+    let path = dir(repo).join("shown").join(format!("{:016x}.json", fnv(session.as_bytes())));
+    let fresh = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < SESSION_SECS as u64);
+    let mut map: std::collections::BTreeMap<String, String> =
+        if fresh { std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() } else { Default::default() };
+    let mut again = Vec::new();
+    for (key, text) in items {
+        let h = format!("{:016x}", fnv(text.as_bytes()));
+        if map.get(key) == Some(&h) {
+            again.push(key.clone());
+        } else {
+            map.insert(key.clone(), h);
+        }
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&path, serde_json::to_string(&map).unwrap_or_default());
+    again
+}
+
 /// Fingerprint of `file::symbol` in the working copy (whitespace at line
 /// ends ignored); None when the file or the symbol is gone.
 pub fn symbol_hash(repo: &Repo, file: &str, symbol: &str) -> Option<String> {

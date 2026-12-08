@@ -6,6 +6,7 @@ pub mod checkout;
 pub mod gitsync;
 pub mod nav;
 pub mod explore;
+pub mod brief;
 pub mod precedent;
 pub mod edit;
 pub mod memory;

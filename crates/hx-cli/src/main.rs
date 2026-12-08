@@ -36,13 +36,24 @@ fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
        is needed. Nothing is written unless every edit applies: fix the one named
        in the error and resend the same script.
   4. the project's own steps from RULES (e.g. a string extractor), then
-       hx diff --stat && hx commit -m \"msg\"
+       hx commit -m \"msg\"   (hx edit already printed every changed line: no diff,
+       status or Read needed to check it)
   5. In the same call as the commit, leave the next agent what you learned that the
      code doesn't say (where things live, conventions, pitfalls), anchored to code:
        hx remember \"Draft notes live in notes.json under 'x'; forget clears them\" \\
          --about FILE::NAME --about FILE::NAME
      hx explore shows it to the next agent (MEMORY), marked when that code changes.
 ";
+
+/// The agent workflow in brief, for `hx brief --write` and the MCP server.
+pub(crate) const BRIEF_WORKFLOW: &str = "\
+VERSION CONTROL: this repository uses hacx (hx). For a coding task, fewer and bigger calls save tokens:
+  1. hx explore <6-10 words from the task>: code, tests, rules, memory and a precedent change in one answer
+  2. hx code FILE::NAME FILE::NAME ...: every other definition you need, in one call
+  3. hx edit: every edit and new file in one call, anchored by definition name (format: hx --help);
+     it prints the changed lines, so no diff, status or Read is needed to check them
+  4. the project's own steps, then hx commit -m \"msg\" and, in the same call,
+     hx remember \"what the next agent should know\" --about FILE::NAME";
 
 const AGENT_GUIDE: &str = "\
 Reading code:
@@ -270,6 +281,16 @@ enum Cmd {
         /// Lines shown at most per definition.
         #[arg(long, default_value_t = 400)]
         max_lines: usize,
+        /// Print definitions this session was already shown, unchanged.
+        #[arg(long)]
+        again: bool,
+    },
+    /// A short project brief, the same for every agent on this repository
+    /// state (layout, rules for agents, memory): for the cached part of a
+    /// prompt. --write puts it into CLAUDE.md (or the file given).
+    Brief {
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "CLAUDE.md")]
+        write: Option<String>,
     },
     /// List branches, or create one at a revision.
     Branch {
@@ -1008,7 +1029,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Code { targets, max_lines } => {
+        Cmd::Code { targets, max_lines, again } => {
             let repo = open()?;
             let mut all = Vec::new();
             hx_engine::memory::note_read(&repo, &targets);
@@ -1016,7 +1037,39 @@ fn run(cli: Cli) -> Result<()> {
                 let t = hx_engine::nav::Target::parse(t, |p| hx_engine::repo_rel(&repo, p))?;
                 all.extend(hx_engine::nav::code(&repo, &t, max_lines)?);
             }
-            emit(json, serde_json::to_value(&all)?, || hx_engine::nav::code_text(&all));
+            // In one agent session, a definition already shown unchanged is
+            // named, not printed again: it is still in the agent's context.
+            let session = std::env::var("HX_SESSION").unwrap_or_default();
+            let keyed: Vec<(String, String)> = all.iter().map(|c| (format!("{}::{}", c.file, c.symbol.path), c.lines.join("\n"))).collect();
+            let seen = hx_engine::memory::seen_before(&repo, &session, &keyed);
+            let shown_again: Vec<String> = if again { Vec::new() } else { seen };
+            let mut fresh = all;
+            fresh.retain(|c| !shown_again.contains(&format!("{}::{}", c.file, c.symbol.path)));
+            emit(json, serde_json::to_value(&fresh)?, || {
+                let mut t = hx_engine::nav::code_text(&fresh);
+                if !shown_again.is_empty() {
+                    t.push_str(&format!("\n(already shown earlier in this session and unchanged since: {}; ask with again (--again) to print them)", shown_again.join(", ")));
+                }
+                t.trim_start().to_string()
+            });
+        }
+
+        Cmd::Brief { write } => {
+            let repo = open()?;
+            match write {
+                Some(f) => {
+                    let f = hx_engine::repo_rel(&repo, &f)?;
+                    // The rules come from that very file when it is CLAUDE.md or AGENTS.md.
+                    let text = hx_engine::brief::brief(&repo, &hx_engine::brief::BriefOpts { rules: false, ..Default::default() })?;
+                    let text = format!("{text}\n{}", BRIEF_WORKFLOW);
+                    let changed = hx_engine::brief::write_into(&repo, &f, &text)?;
+                    emit(json, json!({ "file": f, "changed": changed }), || if changed { format!("brief written to {f}") } else { format!("{f}: brief already up to date") });
+                }
+                None => {
+                    let text = hx_engine::brief::brief(&repo, &Default::default())?;
+                    emit(json, json!({ "text": text }), || text.clone());
+                }
+            }
         }
 
         Cmd::Symbols { file, rev: at, grep, kind } => {

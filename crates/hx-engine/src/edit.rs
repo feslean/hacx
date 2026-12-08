@@ -113,6 +113,25 @@ pub struct FileOut {
     /// false: the file no longer parses (tree-sitter languages only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub syntax_ok: Option<bool>,
+    /// The changed lines with one line of context (modified files only),
+    /// so the agent needn't run `hx diff` to check where an edit landed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// Hunks of a file's diff, LF only, header dropped, at most `cap` lines.
+fn echo_diff(path: &str, old: &[u8], new: &[u8], cap: usize) -> Option<String> {
+    let norm = |b: &[u8]| String::from_utf8_lossy(b).replace("\r\n", "\n").into_bytes();
+    let d = hx_core::worktree::unified_diff(path, &norm(old), &norm(new), 1)?;
+    let lines: Vec<&str> = d.lines().filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ ")).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = lines.iter().take(cap).map(|l| l.to_string()).collect();
+    if lines.len() > cap {
+        out.push(format!("… {} more diff line(s): hx diff {path}", lines.len() - cap));
+    }
+    Some(out.join("\n"))
 }
 
 struct Text {
@@ -327,6 +346,7 @@ pub fn apply(repo: &Repo, ops: &[Op]) -> Result<Vec<FileOut>> {
         bail!("nothing was written; {} of {} operation(s) failed:\n  {}", errors.len(), ops.len(), errors.join("\n  "));
     }
     let mut out = Vec::new();
+    let mut echo_left: usize = 160;
     for (path, (orig, t, n)) in &mut texts {
         if orig.is_none() {
             t.crlf = neighbours_crlf(repo, path);
@@ -347,6 +367,15 @@ pub fn apply(repo: &Repo, ops: &[Op]) -> Result<Vec<FileOut>> {
             removed,
             symbols: hx_symbols::diff(path, orig.as_deref(), Some(&new)),
             syntax_ok: hx_symbols::syntax_ok(path, &new),
+            diff: match orig {
+                Some(o) if echo_left > 0 => {
+                    let d = echo_diff(path, o, &new, echo_left.min(70));
+                    echo_left = echo_left.saturating_sub(d.as_ref().map_or(0, |d| d.lines().count()));
+                    d
+                }
+                Some(_) => Some(format!("(diff not shown: hx diff {path})")),
+                None => None,
+            },
         });
     }
     Ok(out)
@@ -388,7 +417,13 @@ pub fn text(files: &[FileOut]) -> String {
         if f.syntax_ok == Some(false) {
             s.push_str("    ! the file has syntax errors now\n");
         }
+        if let Some(d) = &f.diff {
+            for l in d.lines() {
+                s.push_str(&format!("    {l}\n"));
+            }
+        }
     }
+    s.push_str("(above: every line this edit changed, so no hx diff or status is needed to check it)");
     s.trim_end().to_string()
 }
 
