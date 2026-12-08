@@ -309,7 +309,16 @@ async fn log(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
         let mut out = Vec::new();
         for (id, c) in change::walk(repo, &[tip])?.into_iter().skip(skip).take(limit) {
             let files = if with_symbols { Some(hx_engine::change_report(repo, &c)?) } else { None };
-            out.push(json!({ "id": id, "change": c, "files": files }));
+            // Agents whose marks (context checkpoints) are behind the change.
+            let mut agents: Vec<String> = Vec::new();
+            if with_symbols {
+                for m in hx_engine::coord::marks_for_change(repo, &c).unwrap_or_default() {
+                    if !agents.contains(&m.agent) {
+                        agents.push(m.agent);
+                    }
+                }
+            }
+            out.push(json!({ "id": id, "change": c, "files": files, "agents": agents }));
         }
         Ok(json!({ "changes": out }))
     })

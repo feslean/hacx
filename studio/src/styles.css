@@ -249,6 +249,11 @@ input { font: inherit; }
 .lineage .lin-hits { display: flex; flex-wrap: wrap; gap: 4px; }
 .lineage .lin-hits button { background: transparent; font-family: var(--mono, "JetBrains Mono", Consolas, monospace); font-size: 11px; padding: 1px 6px; border-color: color-mix(in srgb, #f87171 45%, var(--line-2)); }
 .lineage .lin-hits em { color: var(--faint); font-style: normal; }
+.map-zoom { position: absolute; right: 12px; bottom: 44px; display: flex; flex-direction: column; gap: 4px; z-index: 2; }
+.map-zoom button { width: 32px; height: 32px; border-radius: 8px; background: color-mix(in srgb, var(--panel) 92%, transparent); border: 1px solid var(--line-2); color: var(--text, #e8e8ee); font-size: 17px; line-height: 1; cursor: pointer; }
+.map-zoom button:hover { border-color: var(--c-api); }
+.lineage select.lin-who { flex: 0 0 auto; max-width: 170px; }
+.lineage .lin-agent { display: inline-block; margin-right: 8px; padding: 0 6px; border: 1px solid; border-radius: 10px; font-weight: 600; font-size: 11.5px; }
 .map-crumbs button.chip { margin-left: 6px; border-style: dashed; color: var(--text, #e8e8ee); }
 
 /* ---- history ----------------------------------------------------------- */

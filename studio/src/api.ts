@@ -105,12 +105,16 @@ export interface Change {
   timestamp: number;
   message: string;
   intent?: string;
+  /** Agent marks (context checkpoints) behind the change. */
+  marks?: string[];
 }
 
 export interface LogEntry {
   id: string;
   change: Change;
   files: FileReport[] | null;
+  /** Agents from the change's marks (with file reports only). */
+  agents?: string[];
 }
 
 export interface Info {

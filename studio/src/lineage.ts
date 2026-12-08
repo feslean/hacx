@@ -1,5 +1,5 @@
 // Lineage: what one commit touched, and where that ripples through the graph.
-import type { Graph, LogEntry } from "./api";
+import type { Change, Graph, LogEntry } from "./api";
 
 export interface Impact {
   /** Files the commit changed. */
@@ -51,4 +51,27 @@ export const shortId = (id: string) => id.slice(0, 10);
 export function when(ts: number): string {
   const d = new Date(ts * 1000);
   return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+/**
+ * Who worked on a change besides its author: `Co-Authored-By:` trailers (how
+ * coding agents sign git commits) and, when known, the agents of its marks.
+ */
+export function agentsOf(change: Change, markAgents: readonly string[] = []): string[] {
+  const out: string[] = [];
+  for (const m of change.message.matchAll(/^co-authored-by:\s*(.+?)\s*(?:<[^>]*>)?\s*$/gim)) {
+    if (!out.includes(m[1])) out.push(m[1]);
+  }
+  for (const a of markAgents) if (!out.includes(a)) out.push(a);
+  return out;
+}
+
+/** A short tag for the commit list: "Opus 5.5", "Fable 5.2", ... */
+export const agentTag = (name: string) => name.replace(/^claude\s+/i, "");
+
+/** A steady color per agent. */
+export function agentColor(name: string): string {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360}, 70%, 66%)`;
 }

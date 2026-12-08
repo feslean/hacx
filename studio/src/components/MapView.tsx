@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type Client, type FileReport, type Graph, type LogEntry } from "../api";
-import { impactOf, shortId, when } from "../lineage";
+import { agentColor, agentsOf, agentTag, impactOf, shortId, when } from "../lineage";
 import { heatColor, useLens } from "../lens";
 import {
   beyondByFolder,
@@ -108,6 +108,25 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     };
   }, [lineage, client, revision]);
   const idx = log && log.length ? Math.min(at, log.length - 1) : 0;
+  // Step through one agent's commits ("" = all, "-" = none).
+  const [who, setWho] = useState("");
+  const agentsAt = useMemo(() => (log ?? []).map((l) => agentsOf(l.change)), [log]);
+  const allAgents = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const l of agentsAt) for (const a of l) n.set(a, (n.get(a) ?? 0) + 1);
+    return [...n.entries()].sort((x, y) => y[1] - x[1]);
+  }, [agentsAt]);
+  const shownIdx = useMemo(
+    () => (log ?? []).map((_, i) => i).filter((i) => who === "" || (who === "-" ? agentsAt[i].length === 0 : agentsAt[i].includes(who))),
+    [log, agentsAt, who],
+  );
+  const older = () => setAt((i) => shownIdx.find((j) => j > i) ?? i);
+  const newer = () => setAt((i) => [...shownIdx].reverse().find((j) => j < i) ?? i);
+  const pickWho = (w: string) => {
+    setWho(w);
+    const keep = (log ?? []).map((_, i) => i).filter((i) => w === "" || (w === "-" ? agentsAt[i].length === 0 : agentsAt[i].includes(w)));
+    if (keep.length && !keep.includes(idx)) setAt(keep.find((j) => j >= idx) ?? keep[keep.length - 1]);
+  };
   useEffect(() => {
     if (!lineage || !log || !log.length) return;
     let gone = false;
@@ -235,7 +254,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     const c = cytoscape({
       container: box.current,
       elements,
-      wheelSensitivity: 0.3,
+      wheelSensitivity: 1,
       minZoom: 0.08,
       maxZoom: 3,
       textureOnViewport: true,
@@ -321,6 +340,15 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
       const id: string = e.target.id();
       if (e.target.hasClass("file")) handlers.current.onSelect(id);
       handlers.current.setPicked(id);
+      // Too small to read: bring it close.
+      const w = e.target.renderedWidth();
+      if (w < 30) c.animate({ center: { eles: e.target }, zoom: Math.min(c.maxZoom(), c.zoom() * Math.min(5, 46 / Math.max(w, 4))) }, { duration: 280 });
+    });
+    // Double-click empty space zooms in there; with Shift, out.
+    c.on("dbltap", (e) => {
+      if (e.target !== c) return;
+      const f = e.originalEvent && (e.originalEvent as MouseEvent).shiftKey ? 0.5 : 2.2;
+      c.animate({ zoom: { level: Math.max(c.minZoom(), Math.min(c.maxZoom(), c.zoom() * f)), position: e.position } }, { duration: 260 });
     });
     c.on("dbltap", "node", (e) => {
       const id: string = e.target.id();
@@ -348,6 +376,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     const c = cy.current;
     if (!c) return;
     c.batch(() => {
+      const agentLine = entry ? agentsOf(entry.change, entry.agents).map(agentTag).join(", ") : "";
       const owner = new Map<string, string>();
       for (const n of view.nodes) for (const p of n.paths) owner.set(p, n.id);
       const rippled = new Set<string>();
@@ -366,6 +395,10 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         const ch = !!impact && n.paths.some((p) => impact.changed.has(p));
         const hit = !!impact && !ch && n.paths.some((p) => impact.hits.has(p));
         el.toggleClass("lin-changed", ch);
+        // Who made the change, under the node's name.
+        if (el.data("base") === undefined) el.data("base", el.data("label"));
+        el.data("label", ch && agentLine ? `${el.data("base")}
+⚙ ${agentLine}` : el.data("base"));
         el.toggleClass("lin-hit", hit);
         el.toggleClass("lin-dim", !!impact && !ch && !hit);
         if (impact) {
@@ -380,6 +413,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         el.toggleClass("cold", !!heat && h < 0);
       }
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusByPath, liveEdits, heat, view, elements, impact]);
 
   // The blink.
@@ -389,18 +423,42 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     return () => window.clearInterval(t);
   }, [impact]);
 
+  // Zoom by buttons and keys (+, -, 0 to fit).
+  const zoomBy = (f: number) => {
+    const c = cy.current;
+    if (!c) return;
+    c.animate(
+      { zoom: { level: Math.max(c.minZoom(), Math.min(c.maxZoom(), c.zoom() * f)), renderedPosition: { x: c.width() / 2, y: c.height() / 2 } } },
+      { duration: 220 },
+    );
+  };
+  const fit = () => cy.current?.animate({ fit: { eles: cy.current.elements(), padding: 40 } }, { duration: 260 });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!box.current || box.current.offsetParent === null) return;
+      if (e.key === "+" || e.key === "=") zoomBy(1.6);
+      else if (e.key === "-" || e.key === "_") zoomBy(1 / 1.6);
+      else if (e.key === "0") fit();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   // Arrow keys step through commits.
   useEffect(() => {
     if (!lineage) return;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable) return;
-      if (e.key === "ArrowLeft") setAt((i) => Math.min(i + 1, (log?.length ?? 1) - 1));
-      if (e.key === "ArrowRight") setAt((i) => Math.max(i - 1, 0));
+      if (e.key === "ArrowLeft") older();
+      if (e.key === "ArrowRight") newer();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lineage, log]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineage, shownIdx]);
 
   // Open the map down to what the commit changed and what it reaches.
   const showImpact = () => {
@@ -474,6 +532,11 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
   return (
     <>
       <div ref={box} className="map" style={pv ? { right: 424 } : undefined} />
+      <div className="map-zoom" style={pv ? { right: 436 } : undefined}>
+        <button onClick={() => zoomBy(1.6)} title="zoom in (+, or double-click empty space)">+</button>
+        <button onClick={() => zoomBy(1 / 1.6)} title="zoom out (-, or Shift+double-click)">−</button>
+        <button onClick={fit} title="fit everything (0)">⤢</button>
+      </div>
       {pv && (
         <nav className="map-crumbs">
           <button onClick={() => { setPicked(null); setPair(null); }}>‹ back to map</button>
@@ -518,17 +581,29 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
           {log && log.length > 0 && (
             <>
               <div className="lin-row">
-                <button onClick={() => setAt((i) => Math.min(i + 1, log.length - 1))} disabled={at >= log.length - 1} title="older (←)">
+                {allAgents.length > 0 && (
+                  <select className="lin-who" value={who} onChange={(e) => pickWho(e.target.value)} title="step through one agent's commits">
+                    <option value="">every commit</option>
+                    {allAgents.map(([a, n]) => (
+                      <option key={a} value={a}>
+                        {agentTag(a)} ({n})
+                      </option>
+                    ))}
+                    <option value="-">no agent</option>
+                  </select>
+                )}
+                <button onClick={older} disabled={!shownIdx.some((j) => j > idx)} title="older (←)">
                   ‹
                 </button>
                 <select value={idx} onChange={(e) => setAt(Number(e.target.value))}>
-                  {log.map((l, i) => (
-                    <option key={l.id} value={i}>
-                      {shortId(l.id)} · {l.change.message.split("\n")[0].slice(0, 70)}
+                  {(shownIdx.includes(idx) ? shownIdx : [idx, ...shownIdx].sort((x, y) => x - y)).map((i) => (
+                    <option key={log[i].id} value={i}>
+                      {shortId(log[i].id)}
+                      {agentsAt[i].length ? ` [${agentsAt[i].map(agentTag).join(", ")}]` : ""} · {log[i].change.message.split("\n")[0].slice(0, 64)}
                     </option>
                   ))}
                 </select>
-                <button onClick={() => setAt((i) => Math.max(i - 1, 0))} disabled={at <= 0} title="newer (→)">
+                <button onClick={newer} disabled={!shownIdx.some((j) => j < idx)} title="newer (→)">
                   ›
                 </button>
                 <span className="lin-pos">
@@ -543,6 +618,11 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
               ) : (
                 <>
               <div className="lin-meta">
+                {agentsOf(entry.change, entry.agents).map((a) => (
+                  <b key={a} className="lin-agent" style={{ color: agentColor(a), borderColor: agentColor(a) }} title={`${a} worked on this change`}>
+                    ⚙ {a}
+                  </b>
+                ))}
                 {entry.change.author} · {when(entry.change.timestamp)}
                 {entry.change.intent && <i> — {entry.change.intent}</i>}
               </div>
@@ -633,7 +713,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
           </span>
         )}
       </div>
-      <div className="map-hint">{pv ? "click a file or line: its links · scroll: zoom" : "top: code that uses what is below · click a node: links · click a link: everything between its ends · double-click: expand in place"}</div>
+      <div className="map-hint">{pv ? "click a file or line: its links · double-click empty space: zoom in (Shift: out) · + − 0" : "top: code that uses what is below · click a node: links · click a link: everything between its ends · double-click: expand in place · double-click empty space: zoom · + − 0"}</div>
     </>
   );
 }
