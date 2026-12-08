@@ -249,7 +249,7 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "hx_patch",
             description: "hxpatch: a change as symbol-anchored edits that still apply after unrelated edits elsewhere. create writes `file` from `rev`; apply applies `file` to the working copy (check: dry run; commit: record it with the patch's message and intent).",
-            props: json!({ "action": { "type": "string", "enum": ["create", "apply"] }, "rev": str_("For create: the change (default @)"), "file": str_("Patch file path"), "check": bool_("Dry run"), "commit": bool_("Commit after a clean apply") }),
+            props: json!({ "action": { "type": "string", "enum": ["create", "apply"] }, "rev": str_("For create: the change (default @)"), "file": str_("Patch file path"), "check": bool_("Dry run"), "commit": bool_("Commit after a clean apply"), "verified_on": str_("For create: comma-separated build profiles it was verified on") }),
             required: &["action", "file"],
             argv: |a| {
                 let action = s(a, "action").unwrap_or_else(|| "create".into());
@@ -257,6 +257,10 @@ fn tools() -> Vec<Tool> {
                 if action == "create" {
                     v.push(s(a, "rev").unwrap_or_else(|| "@".into()));
                     opt(&mut v, "-o", s(a, "file"));
+                    if let Some(p) = s(a, "verified_on") {
+                        v.push("--verified-on".into());
+                        v.push(p);
+                    }
                 } else {
                     v.extend(s(a, "file"));
                     flag(&mut v, "--check", b(a, "check"));
@@ -273,6 +277,62 @@ fn tools() -> Vec<Tool> {
             argv: |a| {
                 let mut v = vec!["pick".to_string(), s(a, "rev").unwrap_or_default()];
                 flag(&mut v, "--no-commit", b(a, "no_commit"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_heat",
+            description: "Churn heatmap: files (and their symbols) changed most often and most recently. Use it to find fragile or contended code before editing.",
+            props: json!({ "limit": int_("Last N changes"), "since": str_("Only newer than, e.g. 30d"), "path": str_("Path prefix"), "top": int_("Rows (default 20)") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["heat".to_string()];
+                opt(&mut v, "-n", s(a, "limit"));
+                opt(&mut v, "--since", s(a, "since"));
+                opt(&mut v, "--path", s(a, "path"));
+                opt(&mut v, "--top", s(a, "top"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_cond",
+            description: "Build profiles and conditional compilation: which #if/#ifdef (C, C++, C#) and #[cfg] (Rust) regions a build profile compiles out. Without `file`: per-file summary; `macros`: the macro/cfg names guarding code and their state; `list_profiles`: the profiles.",
+            props: json!({ "file": str_("A file"), "profile": str_("Profile (default: first)"), "macros": bool_("Macro usage table"), "list_profiles": bool_("List profiles only") }),
+            required: &[],
+            argv: |a| {
+                if b(a, "list_profiles") {
+                    return vec!["builds".into()];
+                }
+                let mut v = vec!["cond".to_string()];
+                v.extend(s(a, "file"));
+                opt(&mut v, "-p", s(a, "profile"));
+                flag(&mut v, "--macros", b(a, "macros"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_tag",
+            description: "Tags with patch stacks. new: tag `at` (default @) with the stack since the nearest tagged ancestor; list; show: a tag's patches (picked-from, verified-on); diff: patches in tag/rev `name` but not `other` and vice versa, matched across picks.",
+            props: json!({ "action": { "type": "string", "enum": ["new", "list", "show", "diff"] }, "name": str_("Tag (or rev for diff)"), "other": str_("For diff: the other tag or rev"), "at": str_("For new: rev (default @)"), "message": str_("For new"), "profile": str_("For new: build profile it ships with") }),
+            required: &["action"],
+            argv: |a| {
+                let action = s(a, "action").unwrap_or_else(|| "list".into());
+                let mut v = vec!["tag".to_string(), action.clone()];
+                match action.as_str() {
+                    "list" => {}
+                    "diff" => {
+                        v.extend(s(a, "name"));
+                        v.extend(s(a, "other"));
+                    }
+                    _ => {
+                        v.extend(s(a, "name"));
+                        if action == "new" {
+                            opt(&mut v, "--at", s(a, "at"));
+                            opt(&mut v, "-m", s(a, "message"));
+                            opt(&mut v, "-p", s(a, "profile"));
+                        }
+                    }
+                }
                 v
             },
         },

@@ -1,0 +1,9 @@
+# Build profiles: hx cond / Studio dim code these builds compile out.
+
+[profile.dev]
+description = "cargo test on Windows"
+cfg = ["windows", "test", "debug_assertions", 'target_os = "windows"']
+
+[profile.release]
+description = "cargo build --release on Linux"
+cfg = ["unix", 'target_os = "linux"']

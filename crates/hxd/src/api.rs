@@ -11,6 +11,12 @@
 //! | GET  /api/why?symbol=&path=&limit=      | history of one symbol                     |
 //! | GET  /api/log?limit=&symbols=           | history                                   |
 //! | GET  /api/graph                         | files, symbols, import + call edges       |
+//! | GET  /api/coord                         | leases, lanes, marks                      |
+//! | GET  /api/heat?limit=&since=&path=      | churn per file and symbol (since: secs)   |
+//! | GET  /api/builds                        | build profiles (hacx.builds.toml)         |
+//! | GET  /api/regions?path=&profile=&rev=   | #if / #[cfg] regions under a profile      |
+//! | GET  /api/tags                          | tags with their patch stacks              |
+//! | GET  /api/tagdiff?a=&b=                 | patches in one tag/rev but not the other  |
 //! | GET  /api/events (WebSocket)            | live events (files_changed, head_changed) |
 //! | POST /api/shutdown                      | stops the daemon                          |
 
@@ -84,6 +90,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/log", get(log))
         .route("/api/graph", get(graph))
         .route("/api/coord", get(coord))
+        .route("/api/heat", get(heat))
+        .route("/api/builds", get(builds))
+        .route("/api/regions", get(regions))
+        .route("/api/tags", get(tags))
+        .route("/api/tagdiff", get(tagdiff))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -293,6 +304,72 @@ async fn coord(State(s): State<Arc<AppState>>) -> ApiResult {
         let lanes: Vec<_> = lane::list(repo)?.iter().map(|l| lane::status(repo, &l.name)).collect::<anyhow::Result<_>>()?;
         let marks: Vec<_> = coord::marks(repo, None, None)?.into_iter().take(30).collect();
         Ok(json!({ "leases": coord::leases(repo)?, "lanes": lanes, "marks": marks, "lane": repo.lane() }))
+    })
+    .await
+}
+
+fn to_json<T: serde::Serialize>(v: T) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Churn heatmap over recent history (touches are cached per change).
+async fn heat(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::heat::{HeatOpts, heat};
+        let opts = HeatOpts {
+            limit: Some(q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(500)),
+            since: q.get("since").and_then(|v| v.parse::<i64>().ok()).map(|secs| change::now().0 - secs),
+            prefix: q.get("path").cloned(),
+            half_life_days: q.get("half_life").and_then(|v| v.parse().ok()),
+        };
+        to_json(heat(repo, repo.head()?.id, &opts)?)
+    })
+    .await
+}
+
+async fn builds(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| Ok(json!({ "file": hx_engine::builds::FILE, "profiles": hx_engine::builds::load(repo)? }))).await
+}
+
+/// Conditional regions of one file under a profile, plus the lines it compiles out.
+async fn regions(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    blocking(s, move |repo| {
+        use hx_engine::builds::{self, Env};
+        let path = param(&q, "path")?;
+        let profile = builds::find(repo, param(&q, "profile")?)?;
+        let data = read_at(repo, path, q.get("rev").map(String::as_str))?;
+        let env = Env::for_file(repo, &profile, path);
+        let rs = builds::regions(path, &String::from_utf8_lossy(&data), &env);
+        let inactive: Vec<usize> = builds::inactive_lines(&rs).into_iter().collect();
+        let names: std::collections::BTreeSet<&String> = rs.iter().flat_map(|r| &r.names).collect();
+        let macros: Vec<Value> = names
+            .into_iter()
+            .map(|n| {
+                let (value, state) = builds::macro_state(&env, n);
+                json!({ "name": n, "value": value, "state": state })
+            })
+            .collect();
+        Ok(json!({
+            "path": path,
+            "profile": profile.name,
+            "dialect": builds::dialect(path),
+            "regions": rs,
+            "inactive": inactive,
+            "macros": macros,
+        }))
+    })
+    .await
+}
+
+async fn tags(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| Ok(json!({ "tags": hx_engine::tags::list(repo)? }))).await
+}
+
+async fn tagdiff(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    blocking(s, move |repo| {
+        let (a, b) = (param(&q, "a")?, param(&q, "b")?);
+        let (ia, ib) = (rev::resolve(repo, a)?, rev::resolve(repo, b)?);
+        to_json(hx_engine::tags::diff(repo, a, ia, b, ib)?)
     })
     .await
 }

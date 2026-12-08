@@ -3,6 +3,7 @@ import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 // @ts-expect-error -- no type declarations shipped
 import fcose from "cytoscape-fcose";
 import { baseName, dirColor, dirOf, symbolClass, type FileReport, type Graph } from "../api";
+import { heatColor, useLens } from "../lens";
 
 cytoscape.use(fcose);
 
@@ -19,6 +20,7 @@ interface Props {
 export default function MapView({ graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const cy = useRef<Core | null>(null);
+  const { heat } = useLens();
   const handlers = useRef({ onSelect, onOpen });
   handlers.current = { onSelect, onOpen };
 
@@ -113,6 +115,8 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
           },
         },
         { selector: "node.file.changed", style: { "background-color": "#3a2a05", "border-color": "#fbbf24" } },
+        { selector: "node.file.hot", style: { "background-color": "data(heat)", "border-color": "data(heat)" } },
+        { selector: "node.file.cold", style: { "background-color": "#14141a", "border-color": "#2a2a33" } },
         {
           selector: "node.file.live",
           style: { "background-color": "#fb923c", "border-color": "#fb923c", "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 },
@@ -169,6 +173,20 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
     });
   }, [statusByPath, liveEdits, elements]);
 
+  // Heat lens: fill by churn, cold files greyed.
+  useEffect(() => {
+    const c = cy.current;
+    if (!c) return;
+    c.batch(() => {
+      c.nodes("node.file").forEach((n) => {
+        const h = heat?.get(n.id());
+        n.data("heat", h ? heatColor(h.heat) : undefined);
+        n.toggleClass("hot", !!h);
+        n.toggleClass("cold", !!heat && !h);
+      });
+    });
+  }, [heat, elements]);
+
   // Focus the selected file and its neighbourhood.
   useEffect(() => {
     const c = cy.current;
@@ -192,6 +210,11 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         <span><i className="dash" style={{ borderColor: "var(--c-call)" }} />calls (name match)</span>
         <span style={{ color: "var(--c-live)" }}>● editing now</span>
         <span style={{ color: "var(--c-modified)" }}>● changed</span>
+        {heat && (
+          <span className="heat-legend">
+            churn <i style={{ background: `linear-gradient(90deg, ${heatColor(0)}, ${heatColor(0.5)}, ${heatColor(1)})` }} /> hot
+          </span>
+        )}
       </div>
       <div className="map-hint">click: focus · double-click: open code · scroll: zoom</div>
     </>

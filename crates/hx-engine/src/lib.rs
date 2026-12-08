@@ -1,14 +1,17 @@
 //! hacx engine: operations shared by the `hx` CLI and the `hxd` daemon.
 
 pub mod blame;
+pub mod builds;
 pub mod checkout;
 pub mod coord;
 pub mod graph;
+pub mod heat;
 pub mod history;
 pub mod integrate;
 pub mod lane;
 pub mod merge;
 pub mod patch;
+pub mod tags;
 
 use std::path::{Component, PathBuf};
 
@@ -155,9 +158,7 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
         .map(|(t, l)| format!("{t} is leased by {} ({} left)", l.holder, format_age(l.remaining())))
         .collect();
     if !contested.is_empty() && repo.config().leases == hx_core::LeasePolicy::Block {
-        bail!("commit touches leased code (policy: block):
-  {}", contested.join("
-  "));
+        bail!("commit touches leased code (policy: block):\n  {}", contested.join("\n  "));
     }
 
     let (timestamp, tz_offset) = change::now();
@@ -260,6 +261,15 @@ pub fn format_date(t: i64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
+/// Value of a `Key: value` trailer in the last paragraph of a message.
+pub fn trailer(message: &str, key: &str) -> Option<String> {
+    let last = message.trim_end().rsplit("\n\n").next()?;
+    last.lines().rev().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -268,4 +278,3 @@ mod tests {
         assert_eq!(super::format_date(1_765_065_600), "2025-12-07 00:00");
     }
 }
-

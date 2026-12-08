@@ -804,25 +804,16 @@ int b"), "{m}");
             ("api.ts", include_str!("../../../studio/src/api.ts")),
         ];
         for (name, src) in files {
-            let src = src.replace("
-", "
-");
+            let src = src.replace("\r\n", "\n");
             let e = diff_text(name, &src, &src).unwrap_or_else(|| panic!("{name}: could not segment"));
             assert!(e.is_empty(), "{name}: self-diff not empty");
             // Edit the middle unit and append a new one; diff + apply must reproduce it.
             let lines: Vec<&str> = src.lines().collect();
             let mid = lines.len() / 2;
-            let mut new = lines[..mid].join("
-");
-            new.push_str("
-// touched
-");
-            new.push_str(&lines[mid..].join("
-"));
-            new.push_str("
-
-function extra() {}
-");
+            let mut new = lines[..mid].join("\n");
+            new.push_str("\n// touched\n");
+            new.push_str(&lines[mid..].join("\n"));
+            new.push_str("\n\nfunction extra() {}\n");
             let new = if name.ends_with(".rs") { new.replace("function extra() {}", "fn extra() {}") } else { new };
             let e = diff_text(name, &src, &new).unwrap();
             let m = apply_text(name, &src, &e).unwrap();

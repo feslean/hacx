@@ -36,10 +36,21 @@ pub struct Patch {
     /// Change the patch was made against (informational: applying never needs it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<ObjectId>,
-    /// Build profiles the change was verified on (filled in by phase 6).
+    /// Build profiles the change was verified on (`Verified-On:` trailer, or
+    /// given when the patch is made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_on: Vec<String>,
+    /// Symbols outside the patch that its changed code calls: applying onto a
+    /// tree without them compiles but breaks, so `apply` reports them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<Require>,
     pub files: Vec<FilePatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Require {
+    pub symbol: String,
+    pub file: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +180,7 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
     let old = flat_at(repo, c.parents.first().copied())?;
     let new = tree::read_flat(repo, c.tree)?;
     let mut files = Vec::new();
+    let mut texts: Vec<(String, String)> = Vec::new();
     for fc in worktree::compare(&old, &new) {
         let read = |e: Option<&hx_core::FileEntry>| -> Result<Option<String>> {
             e.map(|e| repo.get_kind(e.id, ObjectKind::Blob).map_err(anyhow::Error::from).and_then(|b| utf8(&fc.path, b))).transpose()
@@ -180,6 +192,9 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
             .map(|s| format!("{} {}", s.status.sigil(), s.path))
             .collect();
         let exec = new.get(&fc.path).is_some_and(|e| e.exec);
+        if let Some(n) = &n {
+            texts.push((fc.path.clone(), n.clone()));
+        }
         let mut fp = FilePatch {
             path: fc.path.clone(),
             status: Status::Modified,
@@ -213,9 +228,83 @@ pub fn create(repo: &Repo, id: ObjectId) -> Result<Patch> {
         author: c.author.clone(),
         timestamp: c.timestamp,
         base: c.parents.first().copied(),
-        verified_on: Vec::new(),
+        verified_on: crate::trailer(&c.message, "Verified-On")
+            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default(),
+        requires: requires(repo, &new, &files, &texts),
         files,
     })
+}
+
+/// Unambiguous definitions outside the patch called from symbols it adds or
+/// modifies.
+fn requires(repo: &Repo, tree: &hx_core::FlatTree, files: &[FilePatch], texts: &[(String, String)]) -> Vec<Require> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let patched: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut needed: BTreeSet<String> = BTreeSet::new();
+    let mut langs = std::collections::HashSet::new();
+    for (path, text) in texts {
+        let Some(f) = files.iter().find(|f| &f.path == path) else { continue };
+        let changed: BTreeSet<&str> = f
+            .symbols
+            .iter()
+            .filter(|s| !s.starts_with('-'))
+            .filter_map(|s| s.split_once(' ').map(|(_, p)| p))
+            .collect();
+        if changed.is_empty() {
+            continue;
+        }
+        let Some(a) = hx_symbols::analyze(path, text.as_bytes()) else { continue };
+        langs.insert(a.language);
+        let local: BTreeSet<&str> = a.symbols.iter().map(|s| s.name.as_str()).collect();
+        for call in &a.calls {
+            if call.from.as_deref().is_some_and(|f| changed.contains(f)) && !local.contains(call.name.as_str()) {
+                needed.insert(call.name.clone());
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Vec::new();
+    }
+    let mut defs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut scanned = 0;
+    for (path, entry) in tree {
+        if patched.contains(path.as_str()) || !hx_symbols::language_for_path(path).is_some_and(|l| langs.contains(&l)) {
+            continue;
+        }
+        scanned += 1;
+        if scanned > 3000 {
+            break;
+        }
+        let Ok(bytes) = repo.get_kind(entry.id, ObjectKind::Blob) else { continue };
+        for s in hx_symbols::extract(path, &bytes).unwrap_or_default() {
+            if needed.contains(&s.name) {
+                defs.entry(s.name.clone()).or_default().push((s.path, path.clone()));
+            }
+        }
+    }
+    let mut out: Vec<Require> = defs
+        .into_values()
+        .filter(|d| d.len() == 1)
+        .map(|mut d| {
+            let (symbol, file) = d.pop().unwrap();
+            Require { symbol, file }
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.file, &a.symbol).cmp(&(&b.file, &b.symbol)));
+    out
+}
+
+/// Required symbols missing from the working copy.
+pub fn missing_requires(repo: &Repo, p: &Patch) -> Vec<Require> {
+    p.requires
+        .iter()
+        .filter(|r| {
+            let Ok(bytes) = worktree::read_file(repo, &r.file) else { return true };
+            hx_symbols::extract(&r.file, &bytes).is_some_and(|syms| hx_symbols::find(&syms, &r.symbol).is_empty())
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -242,6 +331,9 @@ pub struct ApplyOut {
     pub files: Vec<FileApplied>,
     /// Whether files were written (false with `check`).
     pub written: bool,
+    /// Symbols the patch calls that the working copy lacks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<Require>,
 }
 
 impl ApplyOut {
@@ -335,7 +427,7 @@ pub fn apply(repo: &Repo, p: &Patch, check: bool) -> Result<ApplyOut> {
             }
         }
     }
-    Ok(ApplyOut { files: out, written: !check })
+    Ok(ApplyOut { files: out, written: !check, missing: missing_requires(repo, p) })
 }
 
 #[cfg(test)]

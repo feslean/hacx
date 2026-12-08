@@ -221,8 +221,7 @@ fn build(lang: Lang) -> Option<Spec> {
     let variants: Vec<String> = queries
         .iter()
         .filter(|_| !calls.is_empty())
-        .map(|q| format!("{q}
-{calls}"))
+        .map(|q| format!("{q}\n{calls}"))
         .chain(queries.iter().cloned())
         .collect();
     let query = variants.iter().find_map(|q| Query::new(&language, q).ok())?;

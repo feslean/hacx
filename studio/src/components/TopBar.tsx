@@ -1,5 +1,6 @@
 import { shortId, type Info, type Status } from "../api";
 import { agentColor, leftOf, useCoord } from "../coord";
+import { useLens } from "../lens";
 
 export type View = "map" | "code" | "history";
 
@@ -17,6 +18,13 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
   const repoName = (info?.root || root).split(/[\\/]/).filter(Boolean).pop() ?? "repo";
   const dirty = status && !status.clean ? status.files.length : 0;
   const coord = useCoord();
+  const lens = useLens();
+  const prof = lens.profiles.find((p) => p.name === lens.profile);
+  const profTitle = prof
+    ? [prof.description, ...Object.entries(prof.defines).map(([k, v]) => `-D${k}${v && v !== "1" ? `=${v}` : ""}`), ...prof.undefines.map((u) => `-U${u}`), ...prof.features.map((f) => `feature="${f}"`), ...prof.cfg.map((c) => `cfg ${c}`)]
+        .filter(Boolean)
+        .join("\n")
+    : "Pick a build profile to dim code it compiles out";
   const agents = [...new Set([...coord.leases.map((l) => l.holder), ...coord.lanes.flatMap((l) => (l.agent ? [l.agent] : []))])];
   const coordTitle = [
     ...coord.leases.map((l) => `🔒 ${l.target} — ${l.holder}, ${leftOf(l)} left${l.note ? ` (${l.note})` : ""}`),
@@ -44,6 +52,22 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
             {coord.lanes.length > 0 && <span>⑂ {coord.lanes.length}</span>}
           </span>
         )}
+      </div>
+      <div className="lenses">
+        {lens.profiles.length > 0 && (
+          <label className={`chip lens ${lens.profile ? "on" : ""}`} title={profTitle}>
+            ⚙
+            <select value={lens.profile ?? ""} onChange={(e) => lens.setProfile(e.target.value || null)}>
+              <option value="">all code</option>
+              {lens.profiles.map((p) => (
+                <option key={p.name} value={p.name}>{p.name}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button className={`chip lens ${lens.heatOn ? "on heat" : ""}`} onClick={() => lens.setHeatOn(!lens.heatOn)} title="Color files by how often and how recently they changed">
+          🔥 heat
+        </button>
       </div>
       <nav className="tabs">
         {(["map", "code", "history"] as View[]).map((v) => (

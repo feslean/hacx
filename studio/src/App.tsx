@@ -9,6 +9,7 @@ import CodeView from "./components/CodeView";
 import SymbolPanel from "./components/SymbolPanel";
 import HistoryView from "./components/HistoryView";
 import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
+import { LensContext, type FileHeat, type Lens, type Profile } from "./lens";
 
 export interface Nav {
   path: string;
@@ -35,6 +36,40 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [liveEdits, setLiveEdits] = useState<Map<string, number>>(new Map());
   const [revision, setRevision] = useState(0);
   const [coord, setCoord] = useState<Coord>(EMPTY_COORD);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profile, setProfile] = useState<string | null>(() => localStorage.getItem(`hacx.profile:${session.root}`));
+  const [heatOn, setHeatOn] = useState(false);
+  const [heat, setHeat] = useState<Map<string, FileHeat> | null>(null);
+  const [tagsRev, setTagsRev] = useState(0);
+
+  const loadProfiles = useCallback(() => {
+    client
+      .builds()
+      .then((b) => {
+        setProfiles(b.profiles);
+        // Drop a remembered profile that no longer exists.
+        setProfile((p) => (p && b.profiles.some((x) => x.name === p) ? p : null));
+      })
+      .catch(() => setProfiles([]));
+  }, [client]);
+  useEffect(loadProfiles, [loadProfiles]);
+  useEffect(() => {
+    if (profile) localStorage.setItem(`hacx.profile:${session.root}`, profile);
+    else localStorage.removeItem(`hacx.profile:${session.root}`);
+  }, [profile, session.root]);
+
+  // Heat follows HEAD: recompute when it moves (touches are cached by hxd).
+  useEffect(() => {
+    if (!heatOn) return;
+    let cancelled = false;
+    client
+      .heat(500)
+      .then((h) => !cancelled && setHeat(new Map(h.files.map((f) => [f.path, f]))))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client, heatOn, info?.head]);
 
   const refresh = useCallback(async () => {
     try {
@@ -64,8 +99,10 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
             for (const c of e.changes) n.set(c.path, Date.now());
             return n;
           });
+          if (e.changes.some((c) => c.path === "hacx.builds.toml")) loadProfiles();
           setRevision((r) => r + 1);
         }
+        if (e.type === "tags_changed") setTagsRev((r) => r + 1);
         if (e.type === "coord_changed") setCoord({ leases: e.leases, lanes: e.lanes, marks: e.marks });
         if (e.type === "lagged") client.coord().then(setCoord).catch(() => {});
         if (e.type === "files_changed" || e.type === "head_changed" || e.type === "lagged") {
@@ -79,7 +116,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
       clearTimeout(timer.current);
       dispose();
     };
-  }, [client, refresh]);
+  }, [client, refresh, loadProfiles]);
 
   // Fade the "live" marker after a while.
   useEffect(() => {
@@ -118,9 +155,11 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     );
   }
 
+  const lens: Lens = { profiles, profile, setProfile, heatOn, setHeatOn, heat: heatOn ? heat : null };
   const showRight = view !== "history";
   return (
     <CoordContext.Provider value={coord}>
+    <LensContext.Provider value={lens}>
     <div className="app">
       <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={status} onClose={inTauri() ? onClose : undefined} />
       <div className={`main ${showRight ? "" : "no-right"}`}>
@@ -137,7 +176,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
             ) : (
               <div className="empty">Pick a file on the left or on the map.</div>
             ))}
-          {view === "history" && <HistoryView client={client} revision={info?.head ?? ""} onOpen={(p) => navigate({ path: p })} />}
+          {view === "history" && <HistoryView client={client} revision={info?.head ?? ""} tagsRev={tagsRev} onOpen={(p) => navigate({ path: p })} />}
         </section>
         {showRight && (
           <aside className="pane pane-right">
@@ -146,6 +185,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         )}
       </div>
     </div>
+    </LensContext.Provider>
     </CoordContext.Provider>
   );
 }

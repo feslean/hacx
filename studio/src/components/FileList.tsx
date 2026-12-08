@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { baseName, dirColor, dirOf, type FileReport, type Graph } from "../api";
 import { agentColor, leasesOn, leftOf, useCoord } from "../coord";
+import { heatColor, useLens } from "../lens";
+import { fmtDate } from "../api";
 
 interface Props {
   graph: Graph | null;
@@ -13,6 +15,7 @@ interface Props {
 export default function FileList({ graph, statusByPath, selected, liveEdits, onSelect }: Props) {
   const [q, setQ] = useState("");
   const coord = useCoord();
+  const { heat } = useLens();
   const groups = useMemo(() => {
     const paths = new Set<string>(graph?.files.map((f) => f.path) ?? []);
     // Changed files that aren't source (docs, config) still deserve a row.
@@ -46,9 +49,14 @@ export default function FileList({ graph, statusByPath, selected, liveEdits, onS
               const st = statusByPath.get(p);
               const ls = leasesOn(coord, p);
               const lockTitle = ls.map((l) => `${l.target} — ${l.holder}, ${leftOf(l)} left`).join("\n");
+              const h = heat?.get(p);
+              const heatTitle = h
+                ? `\n${h.changes} change(s), +${h.added} −${h.removed}, last ${fmtDate(h.last)}${h.symbols.length ? `\nhot: ${h.symbols.slice(0, 4).map((s) => `${s.symbol}×${s.changes}`).join(" ")}` : ""}`
+                : "";
               return (
-                <div key={p} className={`file ${p === selected ? "sel" : ""} ${liveEdits.has(p) ? "live" : ""}`} onClick={() => onSelect(p)} title={ls.length ? `${p}\n${lockTitle}` : p}>
+                <div key={p} className={`file ${p === selected ? "sel" : ""} ${liveEdits.has(p) ? "live" : ""}`} onClick={() => onSelect(p)} title={(ls.length ? `${p}\n${lockTitle}` : p) + heatTitle}>
                   <span className="name">{baseName(p)}</span>
+                  {heat && <span className="heatbar" style={{ width: `${Math.max(2, (h?.heat ?? 0) * 34)}px`, background: h ? heatColor(h.heat) : "transparent" }} />}
                   {ls.length > 0 && <span className="lock" style={{ color: agentColor(ls[0].holder) }}>🔒</span>}
                   <span className={`st ${st?.status ?? ""}`}>{st ? st.status[0].toUpperCase() : ""}</span>
                 </div>

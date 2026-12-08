@@ -446,19 +446,11 @@ mod tests {
 
         // Same file on both sides, different functions: merged symbol by symbol,
         // and an uncommitted lane edit in a third function is carried along.
-        write(&lr, "b.rs", "fn b() { 1; }
-fn c() { 3; }
-");
+        write(&lr, "b.rs", "fn b() { 1; }\nfn c() { 3; }\n");
         commit(&lr, "lane edits c");
-        write(&main, "b.rs", "fn b() {}
-fn c() {}
-fn d() {}
-");
+        write(&main, "b.rs", "fn b() {}\nfn c() {}\nfn d() {}\n");
         commit(&main, "main adds d");
-        write(&lr, "b.rs", "fn b() { 1; }
-fn c() { 3; }
-// local
-");
+        write(&lr, "b.rs", "fn b() { 1; }\nfn c() { 3; }\n// local\n");
         match sync(&main, "ann").unwrap() {
             SyncOut::Rebased { replayed, merged, .. } => {
                 assert_eq!(replayed, 2);
@@ -466,26 +458,13 @@ fn c() { 3; }
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(fs::read_to_string(lr.root().join("b.rs")).unwrap(), "fn b() { 1; }
-fn c() { 3; }
-fn d() {}
-// local
-");
-        write(&lr, "b.rs", "fn b() { 1; }
-fn c() { 3; }
-fn d() {}
-");
+        assert_eq!(fs::read_to_string(lr.root().join("b.rs")).unwrap(), "fn b() { 1; }\nfn c() { 3; }\nfn d() {}\n// local\n");
+        write(&lr, "b.rs", "fn b() { 1; }\nfn c() { 3; }\nfn d() {}\n");
 
         // Both change the same function: reported with the symbol, nothing rewritten.
-        write(&lr, "b.rs", "fn b() { 5; }
-fn c() { 3; }
-fn d() {}
-");
+        write(&lr, "b.rs", "fn b() { 5; }\nfn c() { 3; }\nfn d() {}\n");
         commit(&lr, "lane sets b to 5");
-        write(&main, "b.rs", "fn b() { 6; }
-fn c() {}
-fn d() {}
-");
+        write(&main, "b.rs", "fn b() { 6; }\nfn c() {}\nfn d() {}\n");
         commit(&main, "main sets b to 6");
         let before = lr.read_branch("lane/ann").unwrap();
         match sync(&main, "ann").unwrap() {
@@ -500,18 +479,12 @@ fn d() {}
         assert!(remove(&main, "ann", false).is_err(), "unlanded changes are protected");
 
         // Main backs out its b() change; the lane can now land.
-        write(&main, "b.rs", "fn b() {}
-fn c() {}
-fn d() {}
-");
+        write(&main, "b.rs", "fn b() {}\nfn c() {}\nfn d() {}\n");
         commit(&main, "main reverts b");
         let out = land(&main, "ann").unwrap();
         assert_eq!(out.landed, 3, "{out:?}");
         assert_eq!(main.read_branch("main").unwrap(), out.tip);
-        assert_eq!(fs::read_to_string(main.root().join("b.rs")).unwrap(), "fn b() { 5; }
-fn c() { 3; }
-fn d() {}
-");
+        assert_eq!(fs::read_to_string(main.root().join("b.rs")).unwrap(), "fn b() { 5; }\nfn c() { 3; }\nfn d() {}\n");
         let head = flat_at(&main, main.head().unwrap().id).unwrap();
         assert!(worktree::compare(&head, &worktree::scan(&main, false).unwrap()).is_empty(), "main working copy matches its HEAD");
 

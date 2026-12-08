@@ -21,6 +21,7 @@ tempfile = "3"
 zstd = "0.13"
 ignore = "0.4"
 similar = "2"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 hx-symbols = { path = "crates/hx-symbols" }
 hx-git = { path = "crates/hx-git" }
 hx-engine = { path = "crates/hx-engine" }

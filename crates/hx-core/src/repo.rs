@@ -289,6 +289,21 @@ impl Repo {
         }
     }
 
+    /// File holding tag `name` (`/` in names is kept as `%2F`).
+    pub fn tag_path(&self, name: &str) -> PathBuf {
+        self.hacx_dir().join("tags").join(format!("{}.json", name.replace('%', "%25").replace('/', "%2F")))
+    }
+
+    /// The change a tag points at, if the tag exists.
+    pub fn tag_target(&self, name: &str) -> Option<ObjectId> {
+        if name.is_empty() || name.contains("..") || name.contains('\\') {
+            return None;
+        }
+        let bytes = fs::read(self.tag_path(name)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        v.get("target")?.as_str()?.parse().ok()
+    }
+
     pub fn delete_branch(&self, name: &str) -> Result<bool> {
         validate_ref_name(name)?;
         match fs::remove_file(self.branch_path(name)) {

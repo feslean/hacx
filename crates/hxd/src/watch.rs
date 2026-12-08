@@ -9,6 +9,7 @@
 //!   where `vs_head` is the file's full status against HEAD, symbols included.
 //! - `head_changed`: `{ branch, head }` after a commit, amend or branch switch.
 //! - `coord_changed`: `{ leases, lanes, marks }` when a lease, mark or lane changes.
+//! - `tags_changed`: `{}` when a tag is created, moved or deleted.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ struct Touched {
     work: bool,
     head: bool,
     coord: bool,
+    tags: bool,
 }
 
 fn is_relevant(root: &Path, p: &Path) -> Touched {
@@ -49,6 +51,7 @@ fn is_relevant(root: &Path, p: &Path) -> Touched {
         Some(".hacx") => match comps.get(1).map(String::as_str) {
             Some("HEAD" | "refs") => Touched { head: true, ..Default::default() },
             Some("leases" | "marks") => Touched { coord: true, ..Default::default() },
+            Some("tags") => Touched { tags: true, ..Default::default() },
             // The registry (lanes/<name>.json), not files inside lane workspaces.
             Some("lanes") => Touched { coord: comps.len() == 3 && comps[2].ends_with(".json"), ..Default::default() },
             _ => Touched::default(),
@@ -73,7 +76,7 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
     loop {
         // Wait for the first event, then collect until things go quiet.
         let Ok(first) = rx.recv() else { return };
-        let (mut work, mut head, mut coord) = (false, false, false);
+        let (mut work, mut head, mut coord, mut tags) = (false, false, false, false);
         let mut note = |ev: notify::Result<notify::Event>| {
             if let Ok(ev) = ev {
                 for p in &ev.paths {
@@ -81,6 +84,7 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
                     work |= t.work;
                     head |= t.head;
                     coord |= t.coord;
+                    tags |= t.tags;
                 }
             }
         };
@@ -99,6 +103,9 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
                     // A commit changes every file's status vs HEAD: let clients refresh.
                     work = true;
                 }
+        if tags {
+            let _ = state.events.send(json!({ "type": "tags_changed" }).to_string());
+        }
         if coord {
             match coord_event(&repo) {
                 Ok(ev) => {

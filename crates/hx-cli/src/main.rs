@@ -4,6 +4,7 @@
 //! default output is compact text meant to be cheap in tokens.
 
 mod agent;
+mod human;
 mod mcp;
 mod ops;
 
@@ -73,6 +74,9 @@ enum Cmd {
         /// Replace the last change, keeping its change id.
         #[arg(long)]
         amend: bool,
+        /// Build profiles this change was verified on (adds a Verified-On trailer).
+        #[arg(long, value_delimiter = ',')]
+        verified_on: Vec<String>,
     },
     /// List history.
     Log {
@@ -229,10 +233,78 @@ enum Cmd {
     },
     /// Serve the hx tools to an agent over MCP (stdio).
     Mcp,
+    /// Churn heatmap: which files and symbols change most, most recently.
+    Heat {
+        /// Look at the last N changes.
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+        /// Only changes newer than this (e.g. 30d, 12h).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only paths under this prefix.
+        #[arg(long)]
+        path: Option<String>,
+        /// Rows to show.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        #[arg(long, default_value = "@")]
+        rev: String,
+    },
+    /// Build profiles from hacx.builds.toml.
+    Builds,
+    /// Conditional regions (#if / #[cfg]) under a build profile.
+    Cond {
+        /// A file (default: summary over every supported file).
+        file: Option<String>,
+        /// Profile name (default: the first one).
+        #[arg(long, short)]
+        profile: Option<String>,
+        /// Macro/cfg names used and their state in the profile.
+        #[arg(long)]
+        macros: bool,
+    },
+    /// Tags with the stack of patches each adds.
+    Tag {
+        #[command(subcommand)]
+        cmd: TagCmd,
+    },
     /// Store a file (or stdin with `-`) as a blob and print its id.
     Store { file: PathBuf },
     /// Print an object's content.
     Cat { id: String },
+}
+
+#[derive(Subcommand)]
+enum TagCmd {
+    /// Tag a change; its stack runs from the base tag (default: nearest tagged ancestor).
+    New {
+        name: String,
+        #[arg(long, default_value = "@")]
+        at: String,
+        #[arg(long, short)]
+        message: Option<String>,
+        /// Build profile this tag ships with.
+        #[arg(long, short)]
+        profile: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        /// Move an existing tag.
+        #[arg(long)]
+        force: bool,
+    },
+    /// All tags, newest first.
+    List,
+    /// A tag and its patch stack.
+    Show { name: String },
+    /// Patches in one tag (or rev) but not the other, matched across picks.
+    Diff { a: String, b: String },
+    /// Write a tag's stack as hxpatch files, oldest first.
+    Export {
+        name: String,
+        #[arg(long, short)]
+        output: PathBuf,
+    },
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -244,6 +316,9 @@ enum PatchCmd {
         /// Output file (default: stdout).
         #[arg(long, short)]
         output: Option<PathBuf>,
+        /// Build profiles the change was verified on (overrides its trailer).
+        #[arg(long, value_delimiter = ',')]
+        verified_on: Vec<String>,
     },
     /// Apply an hxpatch to the working copy.
     Apply {
@@ -424,15 +499,22 @@ fn run(cli: Cli) -> Result<()> {
             ops::diff_cmd(&repo, &Side::Tree(&old_flat), &new_side, symbol.as_deref(), stat, context, json)?;
         }
 
-        Cmd::Commit { message, intent, author, amend } => {
+        Cmd::Commit { message, intent, author, amend, verified_on } => {
             let mut repo = open()?;
-            let message = match message {
+            let mut message = match message {
                 Some(m) => m,
                 None => match hx_engine::integrate::state(&repo)? {
                     Some(st) => st.message,
                     None => bail!("a message is required (-m)"),
                 },
             };
+            if !verified_on.is_empty() {
+                for p in &verified_on {
+                    hx_engine::builds::find(&repo, p)?;
+                }
+                let sep = if hx_engine::trailer(&message, "Picked-From").is_some() { "\n" } else { "\n\n" };
+                message = format!("{}{sep}Verified-On: {}", message.trim_end(), verified_on.join(", "));
+            }
             let out = hx_engine::commit(&mut repo, message, intent, author, amend)?;
             emit(json, serde_json::to_value(&out)?, || {
                 let mut s = format!(
@@ -599,13 +681,22 @@ fn run(cli: Cli) -> Result<()> {
                     None => repo.head()?.branch.unwrap_or_else(|| "main".into()),
                 };
                 let st = hx_git::export(&repo, &to, id, &branch)?;
-                emit(json, serde_json::to_value(&st)?, || {
+                let mut tags = Vec::new();
+                for t in hx_engine::tags::list(&repo)? {
+                    if hx_git::export_tag(&repo, &to, &t.name, t.target, t.message.as_deref())?.is_some() {
+                        tags.push(t.name);
+                    }
+                }
+                let mut v = serde_json::to_value(&st)?;
+                v["tags"] = json!(tags);
+                emit(json, v, || {
                     format!(
-                        "exported {} new commit(s) to git {} at {}{}",
+                        "exported {} new commit(s) to git {} at {}{}{}",
                         st.exported,
                         st.branch,
                         &st.tip[..12],
-                        if st.index_synced { " (git index refreshed)" } else { "" }
+                        if st.index_synced { " (git index refreshed)" } else { "" },
+                        if tags.is_empty() { String::new() } else { format!("; tags: {}", tags.join(", ")) }
                     )
                 });
             }
@@ -641,9 +732,15 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Patch { cmd } => match cmd {
-            PatchCmd::Create { rev: spec, output } => {
+            PatchCmd::Create { rev: spec, output, verified_on } => {
                 let repo = open()?;
-                let p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
+                let mut p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
+                if !verified_on.is_empty() {
+                    for name in &verified_on {
+                        hx_engine::builds::find(&repo, name)?;
+                    }
+                    p.verified_on = verified_on;
+                }
                 let text = serde_json::to_string_pretty(&p)?;
                 match output {
                     Some(f) => {
@@ -666,6 +763,25 @@ fn run(cli: Cli) -> Result<()> {
             ops::apply_print(&mut repo, &p, false, !no_commit, json)?;
         }
         Cmd::Mcp => mcp::serve()?,
+        Cmd::Heat { limit, since, path, top, rev: spec } => human::heat(&open()?, &spec, limit, since, path, top, json)?,
+        Cmd::Builds => human::builds(&open()?, json)?,
+        Cmd::Cond { file, profile, macros } => human::cond(&open()?, file, profile, macros, json)?,
+        Cmd::Tag { cmd } => {
+            let repo = open()?;
+            match cmd {
+                TagCmd::New { name, at, message, profile, base, force } => {
+                    human::tag_new(&repo, &name, &at, message, profile, base, force, json)?
+                }
+                TagCmd::List => human::tag_list(&repo, json)?,
+                TagCmd::Show { name } => human::tag_show(&repo, &name, json)?,
+                TagCmd::Diff { a, b } => human::tag_diff(&repo, &a, &b, json)?,
+                TagCmd::Export { name, output } => human::tag_export(&repo, &name, &output, json)?,
+                TagCmd::Rm { name } => {
+                    hx_engine::tags::delete(&repo, &name)?;
+                    emit(json, json!({ "deleted": name }), || format!("deleted tag {name}"));
+                }
+            }
+        }
 
         Cmd::Store { file } => {
             let repo = open()?;

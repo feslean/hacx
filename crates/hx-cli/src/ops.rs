@@ -384,6 +384,9 @@ pub fn apply_print(repo: &mut Repo, p: &hx_engine::patch::Patch, check: bool, co
         let at = if f.conflicts.is_empty() { String::new() } else { format!(": {}", f.conflicts.iter().map(|c| c.at.as_str()).collect::<Vec<_>>().join(", ")) };
         println!("{what:>15} {}{at}", f.path);
     }
+    for m in &r.missing {
+        println!("{:>15} {} in {} (the patch calls it; this tree lacks it)", "MISSING", m.symbol, m.file);
+    }
     match (&committed, check, r.clean()) {
         (Some(c), _, _) => println!("committed {} ({})", c.id.short(), &c.change_id[..12]),
         (None, true, true) => println!("applies cleanly"),

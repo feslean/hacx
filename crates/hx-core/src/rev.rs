@@ -5,6 +5,7 @@
 //! | `@`             | HEAD                                     |
 //! | `<rev>~N`       | N-th first-parent ancestor               |
 //! | `<branch>`      | branch tip                               |
+//! | `<tag>`         | tagged change (`tags/<tag>` to force)    |
 //! | `<hex prefix>`  | change object id (≥ 4 chars)             |
 //! | `<k–z prefix>`  | logical change id (newest version wins)  |
 
@@ -27,6 +28,9 @@ pub fn resolve(repo: &Repo, spec: &str) -> Result<ObjectId> {
         return repo.head()?.id.ok_or_else(|| Error::UnknownRev("@ (no changes yet)".into()));
     }
     if let Ok(Some(id)) = repo.read_branch(spec) {
+        return Ok(id);
+    }
+    if let Some(id) = repo.tag_target(spec.strip_prefix("tags/").unwrap_or(spec)) {
         return Ok(id);
     }
     if spec.len() >= 4 && spec.bytes().all(|b| b.is_ascii_hexdigit())

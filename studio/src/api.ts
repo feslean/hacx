@@ -120,6 +120,7 @@ export type HxEvent =
   | { type: "files_changed"; changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null }[] }
   | { type: "head_changed"; branch: string | null; head: string | null }
   | { type: "coord_changed"; leases: import("./coord").Lease[]; lanes: import("./coord").LaneStatus[]; marks: import("./coord").Mark[] }
+  | { type: "tags_changed" }
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };
 
@@ -152,6 +153,11 @@ export class Client {
   why = (symbol: string, path?: string, limit?: number) =>
     this.get<{ events: SymbolEvent[] }>("/api/why", { symbol, path, limit });
   log = (limit = 100) => this.get<{ changes: LogEntry[] }>("/api/log", { limit, symbols: 1 });
+  heat = (limit = 500, since?: number) => this.get<import("./lens").Heat>("/api/heat", { limit, since });
+  builds = () => this.get<{ file: string; profiles: import("./lens").Profile[] }>("/api/builds");
+  regions = (path: string, profile: string) => this.get<import("./lens").Regions>("/api/regions", { path, profile });
+  tags = () => this.get<{ tags: import("./lens").Tag[] }>("/api/tags");
+  tagdiff = (a: string, b: string) => this.get<import("./lens").TagDiff>("/api/tagdiff", { a, b });
 
   /** Live events; reconnects automatically. Returns a disposer. */
   events(onEvent: (e: HxEvent) => void, onState: (live: boolean) => void): () => void {

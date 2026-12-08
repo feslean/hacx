@@ -4,6 +4,7 @@ import { symbolClass, type Client, type FileNode, type Graph } from "../api";
 import type { Nav } from "../App";
 import Banner from "./Banner";
 import OriginPanel from "./OriginPanel";
+import { useLens, type Regions } from "../lens";
 
 interface Props {
   client: Client;
@@ -41,6 +42,9 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
   const symDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const liveDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const selDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const condDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const { profile } = useLens();
+  const [regions, setRegions] = useState<Regions | null>(null);
   const [originLine, setOriginLine] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [binary, setBinary] = useState(false);
@@ -75,6 +79,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
     symDecor.current = ed.createDecorationsCollection();
     liveDecor.current = ed.createDecorationsCollection();
     selDecor.current = ed.createDecorationsCollection();
+    condDecor.current = ed.createDecorationsCollection();
     editor.current = ed;
     return () => {
       ed.getModel()?.dispose();
@@ -149,6 +154,48 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
     );
   }, [file, revision, loaded]);
 
+  // Build profile: fetch regions for this file (and again after edits).
+  useEffect(() => {
+    if (!profile) {
+      setRegions(null);
+      return;
+    }
+    let cancelled = false;
+    client
+      .regions(nav.path, profile)
+      .then((r) => !cancelled && setRegions(r))
+      .catch(() => !cancelled && setRegions(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [client, nav.path, profile, revision]);
+
+  // Dim compiled-out lines; mark each directive with its verdict.
+  useEffect(() => {
+    if (!regions || regions.regions.length === 0) {
+      condDecor.current?.clear();
+      return;
+    }
+    const decos: monaco.editor.IModelDeltaDecoration[] = [];
+    for (const r of regions.regions) {
+      const verdict = r.active === true ? "on" : r.active === false ? "off" : "unknown";
+      const what = verdict === "on" ? "compiled" : verdict === "off" ? "compiled out" : "unknown (the profile doesn't say)";
+      decos.push({
+        range: new monaco.Range(r.line, 1, r.line, 1),
+        options: {
+          isWholeLine: true,
+          className: `cond-head ${verdict}`,
+          hoverMessage: { value: `**${regions.profile}**: \`${r.cond}\` is ${what}${r.names.length ? `\n\nreads: ${r.names.join(", ")}` : ""}` },
+          overviewRuler: verdict === "off" ? { color: "#55556a", position: monaco.editor.OverviewRulerLane.Right } : undefined,
+        },
+      });
+      if (r.active === false && r.end >= r.start) {
+        decos.push({ range: new monaco.Range(r.start, 1, r.end, 1), options: { isWholeLine: true, className: "dead-code", inlineClassName: "dead-text" } });
+      }
+    }
+    condDecor.current?.set(decos);
+  }, [regions, loaded]);
+
   // Selected symbol: reveal and tint its range.
   const symbol = nav.symbol ? file?.symbols.find((s) => s.path === nav.symbol) : undefined;
   useEffect(() => {
@@ -170,6 +217,11 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       <div className="code-title">
         <span className="p">{nav.path}</span>
         {file && <span>{file.language}</span>}
+        {regions && regions.regions.length > 0 && (
+          <span className="cond-sum" title={regions.macros.map((m) => `${m.name}: ${m.state}${m.value ? ` = ${m.value}` : ""}`).join("\n")}>
+            ⚙ {regions.profile}: {regions.inactive.length} line(s) out · {regions.regions.filter((r) => r.active === null).length} unknown
+          </span>
+        )}
         <span style={{ marginLeft: "auto" }} className="faint">click a line number to see the change that wrote it</span>
       </div>
       {symbol && file && graph && <Banner client={client} file={file} symbol={symbol} graph={graph} onNavigate={onNavigate} onClose={onClearSymbol} />}

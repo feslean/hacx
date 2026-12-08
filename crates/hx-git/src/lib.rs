@@ -479,6 +479,21 @@ fn topo_parents_first(new: &HashMap<ObjectId, Change>) -> Vec<ObjectId> {
     out
 }
 
+/// Point git tag `name` at the commit exported for `target` (annotated when
+/// `message` is given). Returns the git sha, or None when `target` has not
+/// been exported yet.
+pub fn export_tag(repo: &Repo, git_dir: &Path, name: &str, target: ObjectId, message: Option<&str>) -> Result<Option<String>> {
+    let Some(sha) = git_sha_for(repo, target)? else { return Ok(None) };
+    if git_out(git_dir, &["cat-file", "-e", &format!("{sha}^{{commit}}")]).is_err() {
+        return Ok(None);
+    }
+    match message {
+        Some(m) => git_out(git_dir, &["tag", "-f", "-a", name, &sha, "-m", m])?,
+        None => git_out(git_dir, &["tag", "-f", name, &sha])?,
+    };
+    Ok(Some(sha))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
