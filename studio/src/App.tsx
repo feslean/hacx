@@ -13,6 +13,7 @@ import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
 import { LensContext, type FileHeat, type Lens, type Profile } from "./lens";
 import { EMPTY_ORG, OrgContext, type LocalEdit, type Org, type OrgEvent } from "./org";
 import OrgView from "./components/OrgView";
+import SettingsPanel from "./components/SettingsPanel";
 
 export interface Nav {
   path: string;
@@ -44,6 +45,18 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [heatOn, setHeatOn] = useState(false);
   const [heat, setHeat] = useState<Map<string, FileHeat> | null>(null);
   const [tagsRev, setTagsRev] = useState(0);
+  const [showSettings, setShowSettings] = useState(false);
+  // Ctrl+, opens the settings; Esc closes them.
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setShowSettings((s) => !s);
+      } else if (e.key === "Escape") setShowSettings(false);
+    };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, []);
   const [merge, setMerge] = useState<MergeInfo | null>(null);
   const [alerts, setAlerts] = useState<(LeaseViolation & { at: number })[]>([]);
   const [org, setOrg] = useState<Org>(EMPTY_ORG);
@@ -223,7 +236,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     <CoordContext.Provider value={{ ...coord, me: info?.agent }}>
     <LensContext.Provider value={lens}>
     <div className="app">
-      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={importing ? null : status} onClose={inTauri() ? onClose : undefined} />
+      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={importing ? null : status} onClose={inTauri() ? onClose : undefined} onSettings={() => setShowSettings((s) => !s)} />
+      {showSettings && <SettingsPanel onClose={() => setShowSettings(false)} />}
       <div className={`main ${showRight ? "" : "no-right"}`}>
         <aside className="pane pane-left">
           {!importing && <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(p) => navigate({ path: p })} />}

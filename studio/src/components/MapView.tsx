@@ -7,6 +7,7 @@ import { cardArt, type ArtKind } from "../mapArt";
 import AgentLogo from "./AgentLogo";
 // three.js loads only when the 3D view opens.
 import { WHOLE } from "../systemModel";
+import { num, on, slice, str, useSettings, type Values } from "../settings";
 const System3D = lazy(() => import("./System3D"));
 import { heatColor, useLens } from "../lens";
 import {
@@ -88,6 +89,98 @@ function commonDir(a: string, b: string): string {
  * Project map, one folder level at a time (see mapModel.ts): subfolders, name
  * groups and files of the current scope, users above what they use.
  */
+
+/** The map's cytoscape style, from the settings. */
+function mapStyle(S: Values): cytoscape.StylesheetJsonBlock[] {
+  return [
+        {
+    selector: "node",
+    style: {
+      width: "data(w)",
+      height: "data(h)",
+      "background-color": str(S, "map.nodeBg"),
+      "background-opacity": num(S, "map.nodeOpacity"),
+      "background-fit": "contain",
+      "background-clip": "node",
+      "border-width": num(S, "map.border"),
+      "border-color": "data(color)",
+      "border-opacity": 0.8,
+      // A soft shadow under each card.
+      "underlay-color": "#000000",
+      "underlay-opacity": on(S, "map.shadow") ? 0.45 * num(S, "map.nodeOpacity") : 0,
+      "underlay-padding": 4,
+      "underlay-shape": "round-rectangle",
+      label: "data(label)",
+      color: str(S, "map.label"),
+      "text-opacity": num(S, "map.labelAlpha"),
+      "font-family": SANS,
+      "font-size": num(S, "map.labelSize") - 1,
+      "text-wrap": "wrap",
+      "text-max-width": "180px",
+      "text-outline-color": "#0a0a0c",
+      "text-outline-width": 2,
+    },
+        },
+        { selector: "node[img]", style: { "background-image": "data(img)", "background-image-opacity": num(S, "map.nodeOpacity") } },
+        { selector: "node.dir, node.group", style: { shape: "round-rectangle", "corner-radius": `${num(S, "map.cornerDir")}px`, "text-valign": "center", "text-halign": "center", "text-margin-y": 4, "font-weight": 600, "font-size": num(S, "map.labelSize") } },
+        { selector: "node.group", style: { "corner-radius": `${num(S, "map.cornerDir") * 1.5}px`, "border-opacity": 0.6 } },
+        { selector: "node.file", style: { shape: "round-rectangle", "corner-radius": `${num(S, "map.cornerFile")}px`, "text-valign": "bottom", "text-margin-y": 6, "font-family": MONO, "font-size": num(S, "map.fileLabelSize") } },
+        { selector: "node.changed", style: { "background-color": str(S, "map.changed"), "background-opacity": 0.22, "border-color": str(S, "map.changed") } },
+        { selector: "node.hot", style: { "background-color": "data(heat)", "background-opacity": 0.8, "border-color": "data(heat)" } },
+        { selector: "node.cold", style: { "background-color": "#14141a", "background-opacity": 1, "border-color": "#2a2a33" } },
+        { selector: "node.live", style: { "border-color": str(S, "map.liveColor"), "border-width": 2.5, "underlay-color": str(S, "map.liveColor"), "underlay-opacity": 0.35, "underlay-padding": 8 } },
+        { selector: "node.inner", style: { "border-opacity": 0.75 } },
+        { selector: "node.left", style: { "text-valign": "center", "text-halign": "left", "text-margin-x": -8, "text-margin-y": 0, "font-size": 12 } },
+        { selector: "node.right", style: { "text-valign": "center", "text-halign": "right", "text-margin-x": 8, "text-margin-y": 0, "font-size": 12 } },
+        { selector: "node.head", style: { "background-opacity": 0, "border-width": 0, color: "data(color)", "font-size": 16, "font-weight": "bold", "text-valign": "center", "text-halign": "center", events: "no" } },
+        { selector: "node.focus", style: { "border-width": 2, "border-color": str(S, "map.focus"), "border-opacity": 1, "outline-width": 2, "outline-color": str(S, "map.focus"), "outline-opacity": 0.25, "outline-offset": 3 } },
+        {
+    selector: "edge",
+    style: {
+      width: `mapData(w, 0, 10, 0, ${10 * num(S, "map.edgeWidth")})`,
+      "curve-style": "bezier",
+      "target-arrow-shape": "triangle",
+      "arrow-scale": num(S, "map.arrow"),
+      opacity: num(S, "map.edgeOpacity"),
+      // Easier to hit than the line itself.
+      "overlay-padding": 7,
+    },
+        },
+        { selector: "edge.import", style: { "line-color": str(S, "map.importColor"), "target-arrow-color": str(S, "map.importColor") } },
+        { selector: "edge.call", style: { "line-color": str(S, "map.callColor"), "target-arrow-color": str(S, "map.callColor") } },
+        { selector: "edge.guess", style: { "line-style": on(S, "map.dashGuess") ? "dashed" : "solid" } },
+        { selector: "edge.flat", style: { "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
+        { selector: "edge.minor", style: { display: on(S, "map.minor") ? "element" : "none" } },
+        { selector: "edge.minor.hl", style: { display: "element" } },
+        { selector: "node.lin-dim", style: { opacity: num(S, "lin.dim") } },
+        { selector: "edge.lin-dim", style: { opacity: 0.04 } },
+        { selector: "node.lin-hit", style: { "outline-color": str(S, "lin.ripple"), "outline-width": 2, "outline-offset": 4, "outline-style": "dashed", "outline-opacity": 0.9 } },
+        {
+    // What the commit changed: only its outline lights up and blinks.
+    selector: "node.lin-changed",
+    style: {
+      "border-color": str(S, "lin.changed"),
+      "border-opacity": 1,
+      "border-width": 2,
+      "outline-color": str(S, "lin.changed"),
+      "outline-width": 3,
+      "outline-offset": 4,
+      "outline-opacity": on(S, "lin.blinkOn") ? 0.15 : 1,
+      "transition-property": "outline-opacity",
+      "transition-duration": 0.5,
+    },
+        },
+        { selector: "node.lin-changed.blink-on", style: { "outline-opacity": 1 } },
+        {
+    selector: "edge.lin-ripple",
+    style: { display: "element", "line-color": str(S, "lin.ripple"), "target-arrow-color": str(S, "lin.ripple"), opacity: 0.95, "z-index": 9, "transition-property": "opacity", "transition-duration": 0.5 },
+        },
+        { selector: "edge.lin-ripple.blink-on", style: { opacity: 0.3 } },
+        { selector: ".faded", style: { opacity: 0.1 } },
+        { selector: "edge.hl", style: { opacity: 0.95, "z-index": 10, label: on(S, "map.counts") ? "data(count)" : "", "font-size": 9, color: "#c8c8d0", "text-background-color": "#0a0a0c", "text-background-opacity": 0.8, "text-background-padding": "2px" } },
+  ] as cytoscape.StylesheetJsonBlock[];
+}
+
 export default function MapView({ client, revision, repo, graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const cy = useRef<Core | null>(null);
@@ -166,6 +259,12 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
   const [pair, setPair] = useState<{ a: Side; b: Side } | null>(null);
   // The 3D planetary view, with this as its sun.
   const [system, setSystem] = useState<Side | null>(null);
+  const S = useSettings();
+  const settingsRef = useRef(S);
+  settingsRef.current = S;
+  const mapKey = slice(S, "map.") + slice(S, "lin.");
+  const cardSize = num(S, "map.size");
+  const art = on(S, "map.art");
   const showPair = (a: Side, b: Side) => {
     setPicked(null);
     setPair({ a, b });
@@ -229,7 +328,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       }
       for (const n of pv.nodes) {
         els.push({
-          data: { id: n.id, label: n.label, color: nodeColor(n), kind: n.kind, w: n.kind === "file" ? 20 : 30, h: n.kind === "file" ? 20 : 24, img: cardArt(n.kind, nodeColor(n), n.kind === "file" ? 20 : 30, n.kind === "file" ? 20 : 24) },
+          data: { id: n.id, label: n.label, color: nodeColor(n), kind: n.kind, w: (n.kind === "file" ? 20 : 30) * cardSize, h: (n.kind === "file" ? 20 : 24) * cardSize, img: art ? cardArt(n.kind, nodeColor(n), n.kind === "file" ? 20 : 30, n.kind === "file" ? 20 : 24) : undefined },
           position: { x: n.x, y: n.y },
           classes: `${n.kind} ${n.x === 0 ? "left" : "right"}`,
         });
@@ -246,10 +345,10 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
     const maxSym = Math.max(1, ...level.nodes.map((n) => n.symbols));
     for (const n of level.nodes) {
       const scale = Math.sqrt(n.symbols / maxSym);
-      const w = n.kind === "file" ? 28 + 30 * scale : 84 + 70 * scale;
-      const h = n.kind === "file" ? w : 46 + 26 * scale;
+      const w = (n.kind === "file" ? 28 + 30 * scale : 84 + 70 * scale) * cardSize;
+      const h = n.kind === "file" ? w : (46 + 26 * scale) * cardSize;
       els.push({
-        data: { id: n.id, label: nodeLabel(n), color: nodeColor(n), kind: n.kind, w, h, img: cardArt(n.kind, nodeColor(n), w, h) },
+        data: { id: n.id, label: nodeLabel(n), color: nodeColor(n), kind: n.kind, w, h, img: art ? cardArt(n.kind, nodeColor(n), w, h) : undefined },
         position: { x: n.x, y: n.y },
         classes: `${n.kind}${n.parent ? " inner" : ""}`,
       });
@@ -267,104 +366,19 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       });
     }
     return els;
-  }, [level, pv]);
+  }, [level, pv, cardSize, art]);
 
   useEffect(() => {
     if (!box.current) return;
     const c = cytoscape({
       container: box.current,
       elements,
-      wheelSensitivity: 1,
+      wheelSensitivity: num(settingsRef.current, "map.wheel"),
       minZoom: 0.08,
-      maxZoom: 3,
+      maxZoom: num(settingsRef.current, "map.maxZoom"),
       textureOnViewport: true,
       hideEdgesOnViewport: elements.length > 400,
-      style: [
-        {
-          selector: "node",
-          style: {
-            width: "data(w)",
-            height: "data(h)",
-            "background-color": "#121219",
-            "background-opacity": 0.96,
-            "background-fit": "contain",
-            "background-clip": "node",
-            "border-width": 1.5,
-            "border-color": "data(color)",
-            "border-opacity": 0.8,
-            // A soft shadow under each card.
-            "underlay-color": "#000000",
-            "underlay-opacity": 0.45,
-            "underlay-padding": 4,
-            "underlay-shape": "round-rectangle",
-            label: "data(label)",
-            color: "#e4e4ec",
-            "font-family": SANS,
-            "font-size": 11,
-            "text-wrap": "wrap",
-            "text-max-width": "180px",
-            "text-outline-color": "#0a0a0c",
-            "text-outline-width": 2,
-          },
-        },
-        { selector: "node[img]", style: { "background-image": "data(img)" } },
-        { selector: "node.dir, node.group", style: { shape: "round-rectangle", "corner-radius": "12px", "text-valign": "center", "text-halign": "center", "text-margin-y": 4, "font-weight": 600, "font-size": 12 } },
-        { selector: "node.group", style: { "corner-radius": "18px", "border-opacity": 0.6 } },
-        { selector: "node.file", style: { shape: "round-rectangle", "corner-radius": "9px", "text-valign": "bottom", "text-margin-y": 6, "font-family": MONO, "font-size": 10 } },
-        { selector: "node.changed", style: { "background-color": "#fbbf24", "background-opacity": 0.22, "border-color": "#fbbf24" } },
-        { selector: "node.hot", style: { "background-color": "data(heat)", "background-opacity": 0.8, "border-color": "data(heat)" } },
-        { selector: "node.cold", style: { "background-color": "#14141a", "background-opacity": 1, "border-color": "#2a2a33" } },
-        { selector: "node.live", style: { "border-color": "#fb923c", "border-width": 2.5, "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 } },
-        { selector: "node.inner", style: { "border-opacity": 0.75 } },
-        { selector: "node.left", style: { "text-valign": "center", "text-halign": "left", "text-margin-x": -8, "text-margin-y": 0, "font-size": 12 } },
-        { selector: "node.right", style: { "text-valign": "center", "text-halign": "right", "text-margin-x": 8, "text-margin-y": 0, "font-size": 12 } },
-        { selector: "node.head", style: { "background-opacity": 0, "border-width": 0, color: "data(color)", "font-size": 16, "font-weight": "bold", "text-valign": "center", "text-halign": "center", events: "no" } },
-        { selector: "node.focus", style: { "border-width": 2, "border-color": "#ffffff", "border-opacity": 1, "outline-width": 2, "outline-color": "#ffffff", "outline-opacity": 0.25, "outline-offset": 3 } },
-        {
-          selector: "edge",
-          style: {
-            width: "data(w)",
-            "curve-style": "bezier",
-            "target-arrow-shape": "triangle",
-            "arrow-scale": 0.8,
-            opacity: 0.35,
-            // Easier to hit than the line itself.
-            "overlay-padding": 7,
-          },
-        },
-        { selector: "edge.import", style: { "line-color": "#3b82f6", "target-arrow-color": "#3b82f6" } },
-        { selector: "edge.call", style: { "line-color": "#f472b6", "target-arrow-color": "#f472b6" } },
-        { selector: "edge.guess", style: { "line-style": "dashed" } },
-        { selector: "edge.flat", style: { "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
-        { selector: "edge.minor", style: { display: "none" } },
-        { selector: "edge.minor.hl", style: { display: "element" } },
-        { selector: "node.lin-dim", style: { opacity: 0.22 } },
-        { selector: "edge.lin-dim", style: { opacity: 0.04 } },
-        { selector: "node.lin-hit", style: { "outline-color": "#f87171", "outline-width": 2, "outline-offset": 4, "outline-style": "dashed", "outline-opacity": 0.9 } },
-        {
-          // What the commit changed: only its outline lights up and blinks.
-          selector: "node.lin-changed",
-          style: {
-            "border-color": "#fbbf24",
-            "border-opacity": 1,
-            "border-width": 2,
-            "outline-color": "#fbbf24",
-            "outline-width": 3,
-            "outline-offset": 4,
-            "outline-opacity": 0.15,
-            "transition-property": "outline-opacity",
-            "transition-duration": 0.5,
-          },
-        },
-        { selector: "node.lin-changed.blink-on", style: { "outline-opacity": 1 } },
-        {
-          selector: "edge.lin-ripple",
-          style: { display: "element", "line-color": "#f87171", "target-arrow-color": "#f87171", opacity: 0.95, "z-index": 9, "transition-property": "opacity", "transition-duration": 0.5 },
-        },
-        { selector: "edge.lin-ripple.blink-on", style: { opacity: 0.3 } },
-        { selector: ".faded", style: { opacity: 0.1 } },
-        { selector: "edge.hl", style: { opacity: 0.95, "z-index": 10, label: "data(count)", "font-size": 9, color: "#c8c8d0", "text-background-color": "#0a0a0c", "text-background-opacity": 0.8, "text-background-padding": "2px" } },
-      ],
+      style: mapStyle(settingsRef.current),
       layout: { name: "preset", fit: true, padding: 40 },
     });
     c.on("tap", "node", (e) => {
@@ -402,12 +416,21 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
     };
   }, [elements]);
 
+  // Settings apply live.
+  useEffect(() => {
+    const c = cy.current;
+    if (!c) return;
+    c.style(mapStyle(S));
+    c.maxZoom(num(S, "map.maxZoom"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapKey]);
+
   // Status, live edits and heat, folded onto folders and groups.
   useEffect(() => {
     const c = cy.current;
     if (!c) return;
     c.batch(() => {
-      const logos = entry ? agentsOf(entry.change, entry.agents).map(logoData).filter((x): x is string => !!x) : [];
+      const logos = entry && on(S, "lin.logos") ? agentsOf(entry.change, entry.agents).map(logoData).filter((x): x is string => !!x) : [];
       const owner = new Map<string, string>();
       for (const n of view.nodes) for (const p of n.paths) owner.set(p, n.id);
       const rippled = new Set<string>();
@@ -428,7 +451,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
         el.toggleClass("lin-changed", ch);
         // Who made the change: their logos on the card.
         if (el.data("base") === undefined) el.data("base", el.data("img"));
-        el.data("img", ch && logos.length ? cardArt(el.data("kind") as ArtKind, el.data("color"), el.data("w"), el.data("h"), logos) : el.data("base"));
+        if (art) el.data("img", ch && logos.length ? cardArt(el.data("kind") as ArtKind, el.data("color"), el.data("w"), el.data("h"), logos) : el.data("base"));
         el.toggleClass("lin-hit", hit);
         el.toggleClass("lin-dim", !!impact && !ch && !hit);
         if (impact) {
@@ -444,14 +467,15 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusByPath, liveEdits, heat, view, elements, impact, logosReady]);
+  }, [statusByPath, liveEdits, heat, view, elements, impact, logosReady, S]);
 
   // The blink.
   useEffect(() => {
-    if (!impact) return;
-    const t = window.setInterval(() => cy.current?.elements(".lin-changed, .lin-ripple").toggleClass("blink-on"), 650);
+    if (!impact || !on(S, "lin.blinkOn")) return;
+    const t = window.setInterval(() => cy.current?.elements(".lin-changed, .lin-ripple").toggleClass("blink-on"), num(S, "lin.blink"));
     return () => window.clearInterval(t);
-  }, [impact]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [impact, mapKey]);
 
   // Zoom by buttons and keys (+, -, 0 to fit).
   const zoomBy = (f: number) => {

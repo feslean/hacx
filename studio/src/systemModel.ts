@@ -48,9 +48,9 @@ export interface System {
   hidden: { planets: number; links: number };
 }
 
-const MAX_PLANETS = 22;
-const MAX_SUN_MOONS = 90;
-const MAX_PLANET_MOONS = 18;
+const DEF_PLANETS = 22;
+const DEF_SUN_MOONS = 90;
+const DEF_PLANET_MOONS = 18;
 export const SUN = "sun";
 /** A `Side` with this id asks for the whole repository: top folders orbit, root files make the sun. */
 export const WHOLE = "*";
@@ -82,7 +82,10 @@ function planetOf(sunDir: string, path: string): { key: string; label: string } 
 
 const moonLabel = (path: string, symbol: string | null) => (symbol ? symbol : base(path));
 
-export function buildSystem(graph: Graph, sun: Side): System {
+export function buildSystem(graph: Graph, sun: Side, lim?: { planets: number; sunMoons: number; planetMoons: number }): System {
+  const MAX_PLANETS = lim?.planets ?? DEF_PLANETS;
+  const MAX_SUN_MOONS = lim?.sunMoons ?? DEF_SUN_MOONS;
+  const MAX_PLANET_MOONS = lim?.planetMoons ?? DEF_PLANET_MOONS;
   const whole = sun.id === WHOLE;
   const inSun = new Set(whole ? [] : sun.paths);
   const sunDir = whole ? "" : rootOf(sun.paths);
