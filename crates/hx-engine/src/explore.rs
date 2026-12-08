@@ -77,6 +77,34 @@ fn clip(s: &str, n: usize) -> String {
     if t.chars().count() > n { t.chars().take(n).collect::<String>() + "…" } else { t.to_string() }
 }
 
+/// File stems too common to tie a test to a file.
+const COMMON_STEMS: &[&str] = &["main", "util", "utils", "index", "mod", "lib", "init", "core", "common", "app", "types", "test", "tests", "helpers", "config"];
+/// Folders of one-off tooling, weighed down.
+const TOOLING: &[&str] = &["qa", "tools", "bench", "benches", "examples", "scripts_dev"];
+
+/// `notes_panel` -> `NotesPanel` (how many languages name the class of a file).
+fn camel(stem: &str) -> String {
+    stem.split(['_', '-']).filter(|p| !p.is_empty()).map(|p| {
+        let mut c = p.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    }).collect()
+}
+
+/// `k` occurs in `l` as a whole identifier.
+fn has_word(l: &str, k: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = l[from..].find(k) {
+        let a = from + i;
+        let b = a + k.len();
+        if !l[..a].chars().next_back().is_some_and(ident) && !l[b..].chars().next().is_some_and(ident) {
+            return true;
+        }
+        from = b;
+    }
+    false
+}
+
 /// Instruction files for agents, read for RULES.
 const RULE_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md"];
 /// Topics an agent always needs to get right, whatever the task.
@@ -451,35 +479,80 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         ));
     }
 
-    // 3. Tests that name the files or definitions shown.
+    // 3. Tests that name the files or definitions shown, as whole words
+    // (a file stem `main` must not match `remaining`), ranked by how rare
+    // the names they use are; lines that assert on them first.
     let mut keys: Vec<String> = Vec::new();
+    let add_key = |k: String, keys: &mut Vec<String>| {
+        if k.len() >= 4 && !COMMON_STEMS.contains(&k.to_lowercase().as_str()) && !keys.contains(&k) {
+            keys.push(k);
+        }
+    };
     for d in &shown {
         let f = &files[d.file];
         let st = stem(&f.path).to_string();
-        if st.len() >= 4 && !keys.contains(&st) {
-            keys.push(st);
-        }
+        add_key(camel(&st), &mut keys);
+        add_key(st, &mut keys);
         let n = f.syms[d.sym].name.clone();
-        if n.len() >= 6 && !keys.contains(&n) {
-            keys.push(n);
+        if n.len() >= 6 {
+            add_key(n, &mut keys);
         }
     }
+    let tests_in_scope: Vec<&(String, Vec<String>)> = tests.iter().filter(|(p, _)| !p.split('/').any(|c| c.starts_with('.'))).collect();
+    // Document frequency of each key over the test files: a name most tests
+    // use says little about any one of them.
+    let mut kdf: HashMap<&str, usize> = HashMap::new();
+    let mut hits_of: Vec<Vec<(usize, Vec<usize>)>> = Vec::new(); // per test: (line, keys on it)
+    for (_, lines) in &tests_in_scope {
+        let mut per: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut found: HashSet<usize> = HashSet::new();
+        for (li, l) in lines.iter().enumerate() {
+            let ks: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| has_word(l, k)).map(|(ki, _)| ki).collect();
+            if !ks.is_empty() {
+                found.extend(ks.iter().copied());
+                per.push((li, ks));
+            }
+        }
+        for k in found {
+            *kdf.entry(keys[k].as_str()).or_default() += 1;
+        }
+        hits_of.push(per);
+    }
+    let nt = tests_in_scope.len().max(1) as f64;
+    let idf = |k: &str| (nt / (1.0 + *kdf.get(k).unwrap_or(&0) as f64)).ln().max(0.05);
+    let mut ranked: Vec<(f64, usize)> = Vec::new();
+    for (ti, (path, _)) in tests_in_scope.iter().enumerate() {
+        let per = &hits_of[ti];
+        if per.is_empty() {
+            continue;
+        }
+        let distinct: HashSet<usize> = per.iter().flat_map(|(_, ks)| ks.iter().copied()).collect();
+        let mut score: f64 = distinct.iter().map(|&k| idf(&keys[k])).sum::<f64>() + (per.len() as f64).ln_1p() * 0.3;
+        let name = stem(path).to_lowercase();
+        if terms.iter().any(|t| name.contains(t.as_str())) {
+            score += 1.5;
+        }
+        if TOOLING.iter().any(|t| path.split('/').any(|c| c == *t)) {
+            score *= 0.4;
+        }
+        ranked.push((score, ti));
+    }
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    let tcount = ranked.len();
     let mut tblock = String::new();
-    let mut tcount = 0;
-    for (path, lines) in &tests {
-        let hits: Vec<(usize, &String)> = lines.iter().enumerate().filter(|(_, l)| keys.iter().any(|k| l.contains(k.as_str()))).map(|(i, l)| (i + 1, l)).collect();
-        if hits.is_empty() {
-            continue;
-        }
-        tcount += 1;
-        if tcount > 8 {
-            continue;
-        }
-        let sample: Vec<String> = hits.iter().take(3).map(|(n, l)| format!("{n}: {}", clip(l, 110))).collect();
-        tblock.push_str(&format!("{path} ({} lines, {} refs): {}\n", lines.len(), hits.len(), sample.join(" | ")));
+    for &(_, ti) in ranked.iter().take(8) {
+        let (path, lines) = tests_in_scope[ti];
+        let per = &hits_of[ti];
+        let asserting = |l: &str| ["require(", "assert", "expect(", "check(", "==", "is_equal"].iter().any(|w| l.contains(w));
+        let mut pick: Vec<&(usize, Vec<usize>)> = per.iter().filter(|(li, _)| asserting(&lines[*li])).collect();
+        pick.extend(per.iter().filter(|(li, _)| !asserting(&lines[*li])));
+        let mut pick: Vec<usize> = pick.iter().take(4).map(|(li, _)| *li).collect();
+        pick.sort_unstable();
+        let sample: Vec<String> = pick.iter().map(|li| format!("{}: {}", li + 1, clip(lines[*li].trim(), 130))).collect();
+        tblock.push_str(&format!("{path} ({} lines, {} refs): {}\n", lines.len(), per.len(), sample.join(" | ")));
     }
     if tcount > 0 {
-        out.push_str(&format!("\nTESTS that refer to these ({tcount}){}\n", if tcount > 8 { ", first 8" } else { "" }));
+        out.push_str(&format!("\nTESTS that use these ({tcount}, best first){}\n", if tcount > 8 { ", first 8" } else { "" }));
         out.push_str(&tblock);
     }
 

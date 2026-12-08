@@ -160,7 +160,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 8.2 ✅ | Token-cheap code reading for agents (`hx grep`, `hx code`, outline filters), GDScript, `hx diff <path>`, rtk filter |
 | 8.3 ✅ | Agents do whole steps in one call: `hx explore`, `hx precedent`, batch `hx edit`; catalog reference churn hidden |
 | 8.4 ✅ | Project memory: facts anchored to symbols (`hx remember`), task trails, recalled by `hx explore` and checked against the code |
-| 8.5 ✅ | Context levers: `hx brief` (a stable, cacheable project brief), the agent workflow as MCP tools with the brief in the server instructions, `hx edit` echoes its diff, per-session dedupe in `hx code` |
+| 8.5 ✅ | Context levers: `hx brief` (a stable, cacheable project brief), the agent workflow as MCP tools with the brief in the server instructions, `hx edit` echoes its diff and takes part-of-line old text, per-session dedupe in `hx code`, ranked TESTS in `hx explore` |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -289,6 +289,8 @@ Measured (warm runs, 3 each, cost in input-token equivalents): agents doing a fo
 | MCP agent tools | `hx mcp` gains `hx_explore`, `hx_code`, `hx_edit` (script on stdin), `hx_grep`, `hx_precedent`, `hx_remember` and `hx_memory`; its instructions now carry the 4-5 call workflow in tool names and the brief, so an agent needs no `--help` call and sees the workflow as native tools |
 | Edit echo | `hx edit` prints the changed lines of each modified file (1 line of context, 70 lines per file, 160 in all) and says no diff, status or Read is needed to check them; `hx --help` step 4 drops `hx diff --stat` |
 | Session dedupe | With `HX_SESSION` set (the MCP server sets it to the session's agent id), `hx code` names instead of reprinting definitions this session was already shown and that are unchanged since (`.hacx/memory/shown/`, 6 h); `--again` prints them. Without a session nothing is deduplicated, since agents share a working copy but not a context |
+| Edit like an editor | Traces showed most failed `hx edit` calls quoting part of a line (as the built-in Edit tool allows), which whole-line matching refused. Now, when no whole-line match exists, the old text may be any substring of the definition (or file) that occurs exactly once (first line's indentation optional); more than once is an error naming the count. When nothing matches, the error shows the closest lines (≥ 50 % alike, numbered) to copy, so a fix needs no extra Read |
+| Ranked TESTS | `hx explore` TESTS matched file stems and names as substrings (`main` matched `remaining`) and listed tests in path order, so the panel tests agents then hunted for were missing. Names now match as whole identifiers, with each file's class-style name (`notes_panel` → `NotesPanel`) added and common stems (`main`, `utils`, …) dropped; tests are ranked by the rarity (idf) of the names they use, +1.5 when the test's name has a task word, ×0.4 in tooling folders, hidden folders skipped; asserting lines are sampled first |
 
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.

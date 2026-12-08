@@ -237,6 +237,18 @@ fn change_blocks(t: &mut Text, lo: usize, hi: usize, body: &str, what: &str) -> 
             at = window(false);
             reindent = true;
         }
+        if at.is_empty() {
+            // Like an editor's replace: the old text may be part of a line
+            // (or start and end mid-line), as long as it occurs once.
+            match substring_replace(t, lo, hi, &old, &new) {
+                Ok(Some(new_hi)) => {
+                    hi = new_hi;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(n) => bail!("{what}: old text occurs {n} times in it; add more of the line around it"),
+            }
+        }
         let start = match at.as_slice() {
             [s] => *s,
             [] => {
@@ -246,7 +258,12 @@ fn change_blocks(t: &mut Text, lo: usize, hi: usize, body: &str, what: &str) -> 
                     .take(3)
                     .map(|k| format!("L{k}: {}", t.lines[k - 1].trim()))
                     .collect();
-                bail!("{what}: old text not found{}", if near.is_empty() { String::new() } else { format!(" (near: {})", near.join(" | ")) })
+                let closest = closest_lines(t, lo, hi, &old);
+                bail!(
+                    "{what}: old text not found{}{}",
+                    if near.is_empty() { String::new() } else { format!(" (near: {})", near.join(" | ")) },
+                    closest.map(|c| format!("\n    closest text there, to copy exactly:\n{c}")).unwrap_or_default()
+                )
             }
             many => bail!("{what}: old text occurs {} times (lines {}); add a line of context", many.len(), many.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")),
         };
@@ -260,6 +277,65 @@ fn change_blocks(t: &mut Text, lo: usize, hi: usize, body: &str, what: &str) -> 
         hi = (hi + repl.len()).saturating_sub(n);
     }
     Ok(())
+}
+
+/// Replace `old` (joined with newlines, first line's indentation optional)
+/// inside lines [lo, hi] when it occurs exactly once there. Ok(Some(new hi))
+/// when replaced, Ok(None) when absent, Err(count) when ambiguous.
+fn substring_replace(t: &mut Text, lo: usize, hi: usize, old: &[String], new: &[String]) -> std::result::Result<Option<usize>, usize> {
+    let hi = hi.min(t.lines.len());
+    if lo == 0 || lo > hi {
+        return Ok(None);
+    }
+    let region = t.lines[lo - 1..hi].join("\n");
+    let mut needle = old.join("\n");
+    let mut repl = new.join("\n");
+    let count = |n: &str| if n.trim().is_empty() { 0 } else { region.matches(n).count() };
+    let mut n = count(&needle);
+    if n == 0 {
+        // The first line's indentation may be the agent's, not the file's.
+        let (a, b) = (needle.trim_start().to_string(), repl.trim_start().to_string());
+        if a.len() != needle.len() {
+            needle = a;
+            repl = b;
+            n = count(&needle);
+        }
+    }
+    match n {
+        0 => Ok(None),
+        1 => {
+            let replaced = region.replacen(&needle, &repl, 1);
+            let lines: Vec<String> = replaced.split('\n').map(str::to_string).collect();
+            let new_hi = lo - 1 + lines.len();
+            t.lines.splice(lo - 1..hi, lines);
+            Ok(Some(new_hi))
+        }
+        k => Err(k),
+    }
+}
+
+/// The lines in [lo, hi] most like `old` (same count), numbered, when they
+/// are at least half alike: lets the agent fix its old text without reading.
+fn closest_lines(t: &Text, lo: usize, hi: usize, old: &[String]) -> Option<String> {
+    let n = old.len().max(1);
+    let hi = hi.min(t.lines.len());
+    let want = old.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n");
+    let mut best: Option<(f32, usize)> = None;
+    for s in lo.max(1)..=hi.saturating_sub(n - 1).max(lo.max(1)) {
+        if s + n - 1 > t.lines.len() {
+            break;
+        }
+        let got = t.lines[s - 1..s - 1 + n].iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n");
+        let r = similar::TextDiff::from_chars(want.as_str(), got.as_str()).ratio();
+        if best.is_none_or(|(b, _)| r > b) {
+            best = Some((r, s));
+        }
+    }
+    let (r, s) = best?;
+    if r < 0.5 {
+        return None;
+    }
+    Some(t.lines[s - 1..s - 1 + n].iter().enumerate().map(|(k, l)| format!("    L{} {l}", s + k)).collect::<Vec<_>>().join("\n"))
 }
 
 fn apply_op(t: &mut Text, op: &Op, exists: bool) -> Result<()> {
@@ -431,6 +507,24 @@ pub fn text(files: &[FileOut]) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn change_takes_part_of_a_line_like_an_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        let d = dir.path();
+        fs::write(d.join("m.gd"), "func _n():\n\tvar e = A.sane(B.sane(x, 1), 2)\n\treturn e\n").unwrap();
+        let rel = |p: &str| Ok(p.to_string());
+        let script = "@@ change m.gd::_n\n<<<\n\tvar e = A.sane(\n===\n\tvar e = C.sane(A.sane(\n>>>\n<<<\n, 2)\n===\n, 2))\n>>>\n";
+        apply(&repo, &parse(script, rel).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(d.join("m.gd")).unwrap(), "func _n():\n\tvar e = C.sane(A.sane(B.sane(x, 1), 2))\n\treturn e\n");
+        // Ambiguous: named, nothing written.
+        let e = apply(&repo, &parse("@@ change m.gd::_n\n<<<\nsane(\n===\nfoo(\n>>>\n", rel).unwrap()).unwrap_err().to_string();
+        assert!(e.contains("occurs 3 times"), "{e}");
+        // Not there: the closest lines are shown to copy.
+        let e = apply(&repo, &parse("@@ change m.gd::_n\n<<<\n\treturn ee\n===\n\treturn e\n>>>\n", rel).unwrap()).unwrap_err().to_string();
+        assert!(e.contains("closest text there") && e.contains("L3 \treturn e"), "{e}");
+    }
 
     #[test]
     fn script_edits_by_symbol_all_or_nothing() {

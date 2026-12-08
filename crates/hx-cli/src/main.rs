@@ -69,7 +69,8 @@ Changing code:
   <new lines>                        insert-before, replace, delete, append <file>)
   @@ change <file>::<name>           blocks: old text (must occur once inside that
   <<<                                definition, or the file with `@@ change <file>`;
-                                     indentation may differ) → new text
+                                     whole lines or part of one, like an editor's
+                                     replace; indentation may differ) → new text
   <old lines>
   ===
   <new lines>

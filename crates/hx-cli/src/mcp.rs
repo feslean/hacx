@@ -128,7 +128,7 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "hx_edit",
-            description: "Every edit and new file in ONE call, all or nothing, anchored by definition name (no Read needed). Script ops: `@@ create FILE` (whole file follows); `@@ insert-after FILE::NAME`, `insert-before`, `replace`, `delete`, `@@ append FILE` (lines follow); `@@ change FILE::NAME` (or `@@ change FILE`) followed by blocks `<<<` old lines `===` new lines `>>>`, where the old text must occur once in that definition (indentation may differ). Prints the changed lines; on failure names the op to fix, and nothing is written.",
+            description: "Every edit and new file in ONE call, all or nothing, anchored by definition name (no Read needed). Script ops: `@@ create FILE` (whole file follows); `@@ insert-after FILE::NAME`, `insert-before`, `replace`, `delete`, `@@ append FILE` (lines follow); `@@ change FILE::NAME` (or `@@ change FILE`) followed by blocks `<<<` old lines `===` new lines `>>>`, where the old text (whole lines, or part of a line as in an editor's replace) must occur once in that definition; indentation may differ. Prints the changed lines; on failure names the op to fix and shows the closest text to copy, and nothing is written.",
             props: json!({ "script": str_("The edit script") }),
             required: &["script"],
             argv: |_| vec!["edit".into()],
