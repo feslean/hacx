@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
-import { dirColor, dirOf, type FileReport, type Graph } from "../api";
+import { dirColor, dirOf, type Client, type FileReport, type Graph, type LogEntry } from "../api";
+import { impactOf, shortId, when } from "../lineage";
 import { heatColor, useLens } from "../lens";
 import {
   beyondByFolder,
@@ -21,6 +22,9 @@ import {
 } from "../mapModel";
 
 interface Props {
+  client: Client;
+  /** Bumps when history changes. */
+  revision: number;
   graph: Graph;
   statusByPath: Map<string, FileReport>;
   selected: string | null;
@@ -75,13 +79,53 @@ function commonDir(a: string, b: string): string {
  * Project map, one folder level at a time (see mapModel.ts): subfolders, name
  * groups and files of the current scope, users above what they use.
  */
-export default function MapView({ graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
+export default function MapView({ client, revision, graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const cy = useRef<Core | null>(null);
   const { heat } = useLens();
   const [scope, setScope] = useState<string>(ROOT);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [picked, setPicked] = useState<string | null>(null);
+  // Lineage: step through commits; what each changed blinks, and so do the
+  // links that carry it to the code that uses it.
+  const [lineage, setLineage] = useState(false);
+  const [log, setLog] = useState<LogEntry[] | null>(null);
+  const [at, setAt] = useState(0);
+  // Full reports (files, symbols) fetched per commit as you step.
+  const [reports, setReports] = useState<Map<string, LogEntry>>(new Map());
+  const known = useRef(reports);
+  known.current = reports;
+  useEffect(() => {
+    if (!lineage) return;
+    let gone = false;
+    setReports(new Map());
+    client
+      .history(2000)
+      .then((r) => !gone && setLog(r.changes))
+      .catch(() => !gone && setLog([]));
+    return () => {
+      gone = true;
+    };
+  }, [lineage, client, revision]);
+  const idx = log && log.length ? Math.min(at, log.length - 1) : 0;
+  useEffect(() => {
+    if (!lineage || !log || !log.length) return;
+    let gone = false;
+    // This one first, then its neighbours so stepping feels instant.
+    (async () => {
+      for (const i of [idx, idx + 1, idx - 1]) {
+        if (gone || i < 0 || i >= log.length || known.current.has(log[i].id)) continue;
+        const r = await client.report(i).catch(() => null);
+        if (!gone && r) setReports((m) => new Map(m).set(r.id, r));
+      }
+    })();
+    return () => {
+      gone = true;
+    };
+  }, [lineage, log, idx, client]);
+  const entry = lineage && log && log.length ? (reports.get(log[idx].id) ?? null) : null;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const impact = useMemo(() => (entry ? impactOf(graph, entry) : null), [entry, graph.edges]);
   // A relation view: two ends and every link between them.
   const [pair, setPair] = useState<{ a: Side; b: Side } | null>(null);
   const showPair = (a: Side, b: Side) => {
@@ -246,6 +290,28 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         { selector: "edge.flat", style: { "curve-style": "unbundled-bezier", "control-point-distances": "data(bend)", "control-point-weights": 0.5 } },
         { selector: "edge.minor", style: { display: "none" } },
         { selector: "edge.minor.hl", style: { display: "element" } },
+        { selector: "node.lin-dim", style: { opacity: 0.22 } },
+        { selector: "edge.lin-dim", style: { opacity: 0.04 } },
+        { selector: "node.lin-hit", style: { "border-color": "#f87171", "border-style": "double", "border-width": 4, "underlay-color": "#f87171", "underlay-opacity": 0.18, "underlay-padding": 6 } },
+        {
+          selector: "node.lin-changed",
+          style: {
+            "border-color": "#fbbf24",
+            "background-color": "#fbbf24",
+            "background-opacity": 0.25,
+            "underlay-color": "#fbbf24",
+            "underlay-padding": 9,
+            "underlay-opacity": 0.12,
+            "transition-property": "underlay-opacity, background-opacity",
+            "transition-duration": 0.5,
+          },
+        },
+        { selector: "node.lin-changed.blink-on", style: { "underlay-opacity": 0.55, "background-opacity": 0.5 } },
+        {
+          selector: "edge.lin-ripple",
+          style: { display: "element", "line-color": "#f87171", "target-arrow-color": "#f87171", opacity: 0.95, "z-index": 9, "transition-property": "opacity", "transition-duration": 0.5 },
+        },
+        { selector: "edge.lin-ripple.blink-on", style: { opacity: 0.3 } },
         { selector: ".faded", style: { opacity: 0.1 } },
         { selector: "edge.hl", style: { opacity: 0.95, "z-index": 10, label: "data(count)", "font-size": 9, color: "#c8c8d0", "text-background-color": "#0a0a0c", "text-background-opacity": 0.8, "text-background-padding": "2px" } },
       ],
@@ -282,9 +348,30 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
     const c = cy.current;
     if (!c) return;
     c.batch(() => {
+      const owner = new Map<string, string>();
+      for (const n of view.nodes) for (const p of n.paths) owner.set(p, n.id);
+      const rippled = new Set<string>();
+      for (const r of impact?.ripple ?? []) {
+        const a = owner.get(r.from);
+        const b = owner.get(r.to);
+        if (a && b && a !== b) rippled.add(`${a}>${b}`);
+      }
+      c.edges().forEach((e) => {
+        e.toggleClass("lin-ripple", rippled.has(e.id()));
+        e.toggleClass("lin-dim", !!impact && !rippled.has(e.id()));
+      });
       for (const n of view.nodes) {
         const el = c.getElementById(n.id);
         if (el.empty()) continue;
+        const ch = !!impact && n.paths.some((p) => impact.changed.has(p));
+        const hit = !!impact && !ch && n.paths.some((p) => impact.hits.has(p));
+        el.toggleClass("lin-changed", ch);
+        el.toggleClass("lin-hit", hit);
+        el.toggleClass("lin-dim", !!impact && !ch && !hit);
+        if (impact) {
+          el.removeClass("changed live hot cold");
+          continue;
+        }
         el.toggleClass("changed", n.paths.some((p) => statusByPath.has(p)));
         el.toggleClass("live", n.paths.some((p) => liveEdits.has(p)));
         const h = heat ? Math.max(-1, ...n.paths.map((p) => heat.get(p)?.heat ?? -1)) : -1;
@@ -293,7 +380,40 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         el.toggleClass("cold", !!heat && h < 0);
       }
     });
-  }, [statusByPath, liveEdits, heat, view, elements]);
+  }, [statusByPath, liveEdits, heat, view, elements, impact]);
+
+  // The blink.
+  useEffect(() => {
+    if (!impact) return;
+    const t = window.setInterval(() => cy.current?.elements(".lin-changed, .lin-ripple").toggleClass("blink-on"), 650);
+    return () => window.clearInterval(t);
+  }, [impact]);
+
+  // Arrow keys step through commits.
+  useEffect(() => {
+    if (!lineage) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable) return;
+      if (e.key === "ArrowLeft") setAt((i) => Math.min(i + 1, (log?.length ?? 1) - 1));
+      if (e.key === "ArrowRight") setAt((i) => Math.max(i - 1, 0));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lineage, log]);
+
+  // Open the map down to what the commit changed and what it reaches.
+  const showImpact = () => {
+    if (!impact) return;
+    const want = [...impact.changed, ...[...impact.hits.entries()].sort((x, y) => y[1] - x[1]).map(([p]) => p)].filter((p) =>
+      graph.files.some((f) => f.path === p),
+    );
+    let o: ReadonlySet<string> = new Set();
+    for (const p of want.slice(0, 16)) o = expandTowards(graph, ROOT, o, p);
+    setPair(null);
+    setPicked(null);
+    go(ROOT, o);
+  };
 
   // Focus: the picked node (or the selected file) and its links.
   const focus = picked ?? (selected && view.nodes.some((n) => n.id === selected) ? selected : null);
@@ -357,6 +477,9 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
       {pv && (
         <nav className="map-crumbs">
           <button onClick={() => { setPicked(null); setPair(null); }}>‹ back to map</button>
+          <button className={`lin-toggle${lineage ? " here" : ""}`} onClick={() => setLineage((v) => !v)}>
+            ⟲ lineage
+          </button>
           <b className="pair-title">
             {pv.a.label} ⇄ {pv.b.label}
           </b>
@@ -380,11 +503,73 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
             {shown(id).slice(dirOfId(scope).length ? dirOfId(scope).length + 1 : 0)} ×
           </button>
         ))}
+        <button className={`lin-toggle${lineage ? " here" : ""}`} onClick={() => setLineage((v) => !v)} title="step through commits on the map">
+          ⟲ lineage
+        </button>
         <em>
           {level.nodes.length} item{level.nodes.length === 1 ? "" : "s"}
           {level.edges.some((e) => !e.major) ? ` · strongest ${level.edges.filter((e) => e.major).length} of ${level.totalEdges} links` : ` · ${level.totalEdges} links`}
         </em>
       </nav>
+      {lineage && (
+        <div className="lineage">
+          {!log && <span>Loading history…</span>}
+          {log && log.length === 0 && <span>No commits yet.</span>}
+          {log && log.length > 0 && (
+            <>
+              <div className="lin-row">
+                <button onClick={() => setAt((i) => Math.min(i + 1, log.length - 1))} disabled={at >= log.length - 1} title="older (←)">
+                  ‹
+                </button>
+                <select value={idx} onChange={(e) => setAt(Number(e.target.value))}>
+                  {log.map((l, i) => (
+                    <option key={l.id} value={i}>
+                      {shortId(l.id)} · {l.change.message.split("\n")[0].slice(0, 70)}
+                    </option>
+                  ))}
+                </select>
+                <button onClick={() => setAt((i) => Math.max(i - 1, 0))} disabled={at <= 0} title="newer (→)">
+                  ›
+                </button>
+                <span className="lin-pos">
+                  {log.length - idx} / {log.length}
+                </span>
+                <button onClick={() => setLineage(false)} title="close">
+                  ×
+                </button>
+              </div>
+              {!entry || !impact ? (
+                <div className="lin-meta">Reading {shortId(log[idx].id)}…</div>
+              ) : (
+                <>
+              <div className="lin-meta">
+                {entry.change.author} · {when(entry.change.timestamp)}
+                {entry.change.intent && <i> — {entry.change.intent}</i>}
+              </div>
+              <div className="lin-sum">
+                <span className="lin-c">● {impact.changed.size} file{impact.changed.size === 1 ? "" : "s"} changed</span>
+                <span className="lin-h">◎ {impact.hits.size} more use{impact.hits.size === 1 ? "s" : ""} what changed</span>
+                <span>{impact.ripple.length} link{impact.ripple.length === 1 ? "" : "s"} carry it</span>
+                <button onClick={showImpact}>open on map</button>
+              </div>
+              {impact.hits.size > 0 && (
+                <div className="lin-hits">
+                  {[...impact.hits.entries()]
+                    .sort((x, y) => y[1] - x[1])
+                    .slice(0, 10)
+                    .map(([p, n]) => (
+                      <button key={p} title={`${n} link(s) into this commit's changes`} onClick={() => onSelect(p)}>
+                        {p} <em>{n}</em>
+                      </button>
+                    ))}
+                </div>
+              )}
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
       {info && (
         <div className="map-info">
           <b>{info.kind === "file" ? info.id : info.label}</b>

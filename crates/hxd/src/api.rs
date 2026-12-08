@@ -304,9 +304,10 @@ async fn log(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
     blocking(s, move |repo| {
         let Some(tip) = repo.head()?.id else { return Ok(json!({ "changes": [] })) };
         let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50);
+        let skip: usize = q.get("skip").and_then(|l| l.parse().ok()).unwrap_or(0);
         let with_symbols = q.get("symbols").is_some_and(|v| v == "1" || v == "true");
         let mut out = Vec::new();
-        for (id, c) in change::walk(repo, &[tip])?.into_iter().take(limit) {
+        for (id, c) in change::walk(repo, &[tip])?.into_iter().skip(skip).take(limit) {
             let files = if with_symbols { Some(hx_engine::change_report(repo, &c)?) } else { None };
             out.push(json!({ "id": id, "change": c, "files": files }));
         }

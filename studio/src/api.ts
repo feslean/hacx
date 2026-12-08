@@ -239,6 +239,10 @@ export class Client {
   why = (symbol: string, path?: string, limit?: number) =>
     this.get<{ events: SymbolEvent[] }>("/api/why", { symbol, path, limit });
   log = (limit = 100) => this.get<{ changes: LogEntry[] }>("/api/log", { limit, symbols: 1 });
+  /** Commits without their file reports (fast). */
+  history = (limit = 1000) => this.get<{ changes: LogEntry[] }>("/api/log", { limit });
+  /** The `skip`-th commit from the tip, with files and symbols. */
+  report = (skip: number) => this.get<{ changes: LogEntry[] }>("/api/log", { limit: 1, skip, symbols: 1 }).then((r) => r.changes[0] ?? null);
   heat = (limit = 500, since?: number) => this.get<import("./lens").Heat>("/api/heat", { limit, since });
   builds = () => this.get<{ file: string; profiles: import("./lens").Profile[] }>("/api/builds");
   regions = (path: string, profile: string) => this.get<import("./lens").Regions>("/api/regions", { path, profile });
