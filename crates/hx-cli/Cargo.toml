@@ -1,0 +1,22 @@
+[package]
+name = "hx-cli"
+description = "hx: the hacx command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hx"
+path = "src/main.rs"
+
+[dependencies]
+hx-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hx-symbols.workspace = true
+hx-git.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

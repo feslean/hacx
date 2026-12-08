@@ -1,0 +1,408 @@
+//! `hx` — the hacx command line.
+//!
+//! Every command supports `--json` (stable, machine-readable) for agents;
+//! default output is compact text meant to be cheap in tokens.
+
+mod ops;
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use hx_core::change::Change;
+use hx_core::{Eol, ObjectKind, Repo, rev};
+use serde_json::json;
+
+use ops::Side;
+
+#[derive(Parser)]
+#[command(name = "hx", version, about = "hacx: version control for humans and agents")]
+struct Cli {
+    /// Machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a new hacx repository.
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Show changed files and the symbols changed in them.
+    Status {
+        /// Files only, skip symbol analysis.
+        #[arg(long)]
+        no_symbols: bool,
+    },
+    /// Show differences. No revs: last change → working copy.
+    /// One rev: rev → working copy. Two revs: rev → rev.
+    Diff {
+        revs: Vec<String>,
+        /// Only show changes inside this symbol (qualified or bare name).
+        #[arg(long, short)]
+        symbol: Option<String>,
+        /// Summary only: files, line counts, symbols.
+        #[arg(long)]
+        stat: bool,
+        /// Lines of context.
+        #[arg(long, short = 'U', default_value_t = 3)]
+        context: usize,
+    },
+    /// Record the working copy as a new change.
+    Commit {
+        #[arg(long, short)]
+        message: String,
+        /// Why this change exists (kept separate from the message).
+        #[arg(long, short)]
+        intent: Option<String>,
+        /// Author, e.g. "Ada <ada@x.org>" or "agent:claude".
+        #[arg(long)]
+        author: Option<String>,
+        /// Replace the last change, keeping its change id.
+        #[arg(long)]
+        amend: bool,
+    },
+    /// List history.
+    Log {
+        #[arg(default_value = "@")]
+        rev: String,
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+        /// Include changed symbols for each change.
+        #[arg(long)]
+        symbols: bool,
+        /// Only changes that touched this symbol.
+        #[arg(long, short)]
+        symbol: Option<String>,
+    },
+    /// Show one change: metadata, symbols and diff.
+    Show {
+        #[arg(default_value = "@")]
+        rev: String,
+        #[arg(long)]
+        stat: bool,
+    },
+    /// List the symbols defined in a file.
+    Symbols {
+        file: String,
+        /// Read the file from this revision instead of the working copy.
+        #[arg(long, short)]
+        rev: Option<String>,
+    },
+    /// List branches, or create one at a revision.
+    Branch {
+        name: Option<String>,
+        #[arg(long, default_value = "@")]
+        at: String,
+    },
+    /// Read or set repository config: eol (keep|lf), user.
+    Config { key: Option<String>, value: Option<String> },
+    /// Git interoperability.
+    Git {
+        #[command(subcommand)]
+        cmd: GitCmd,
+    },
+    /// Store a file (or stdin with `-`) as a blob and print its id.
+    Store { file: PathBuf },
+    /// Print an object's content.
+    Cat { id: String },
+}
+
+#[derive(Subcommand)]
+enum GitCmd {
+    /// Import history from a git repository (incremental).
+    Import {
+        /// Path to the git repository.
+        #[arg(long, default_value = ".")]
+        from: PathBuf,
+        /// Git branch/ref to import (default: its HEAD).
+        #[arg(long, default_value = "HEAD")]
+        branch: String,
+        /// hacx branch to write (default: current branch).
+        #[arg(long)]
+        into: Option<String>,
+    },
+    /// Export hacx history to a git repository (incremental, SHA-preserving).
+    Export {
+        /// Path to the git repository (created if missing).
+        #[arg(long, default_value = ".")]
+        to: PathBuf,
+        /// Git branch to write (default: current hacx branch).
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long, default_value = "@")]
+        rev: String,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(e) = run(cli) {
+        if json {
+            println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
+        } else {
+            eprintln!("error: {e:#}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn open() -> Result<Repo> {
+    Ok(Repo::discover(std::env::current_dir()?)?)
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let json = cli.json;
+    match cli.cmd {
+        Cmd::Init { path } => {
+            std::fs::create_dir_all(&path)?;
+            let repo = Repo::init(&path)?;
+            let root = ops::display_path(repo.root().canonicalize()?);
+            emit(json, json!({ "ok": true, "root": root }), || format!("initialized hacx repo in {}", root.display()));
+        }
+
+        Cmd::Status { no_symbols } => {
+            let repo = open()?;
+            let head = repo.head()?;
+            let base = ops::flat_at(&repo, head.id)?;
+            let work = hx_core::worktree::scan(&repo, false)?;
+            let files = ops::report(&repo, &Side::Tree(&base), &Side::Work(&work), !no_symbols)?;
+            let summary = match head.id {
+                Some(id) => Some((id, Change::load(&repo, id)?)),
+                None => None,
+            };
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "branch": head.branch,
+                        "head": head.id,
+                        "change_id": summary.as_ref().map(|s| &s.1.change_id),
+                        "clean": files.is_empty(),
+                        "files": files,
+                    })
+                );
+            } else {
+                let on = head.branch.as_deref().unwrap_or("(detached)");
+                match &summary {
+                    Some((id, c)) => println!("on {on} @ {} ({}) {}", id.short(), &c.change_id[..12], c.summary()),
+                    None => println!("on {on} (no changes yet)"),
+                }
+                if files.is_empty() {
+                    println!("clean");
+                }
+                ops::print_reports(&files);
+            }
+        }
+
+        Cmd::Diff { revs, symbol, stat, context } => {
+            let repo = open()?;
+            let work;
+            let (old_flat, new_side_flat);
+            match revs.as_slice() {
+                [] => {
+                    old_flat = ops::flat_at(&repo, repo.head()?.id)?;
+                    work = hx_core::worktree::scan(&repo, false)?;
+                    new_side_flat = None;
+                }
+                [a] => {
+                    old_flat = ops::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
+                    work = hx_core::worktree::scan(&repo, false)?;
+                    new_side_flat = None;
+                }
+                [a, b] => {
+                    old_flat = ops::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
+                    new_side_flat = Some(ops::flat_at(&repo, Some(rev::resolve(&repo, b)?))?);
+                    work = Default::default();
+                }
+                _ => bail!("diff takes at most two revisions"),
+            }
+            let new_side = match &new_side_flat {
+                Some(f) => Side::Tree(f),
+                None => Side::Work(&work),
+            };
+            ops::diff_cmd(&repo, &Side::Tree(&old_flat), &new_side, symbol.as_deref(), stat, context, json)?;
+        }
+
+        Cmd::Commit { message, intent, author, amend } => {
+            let mut repo = open()?;
+            let out = ops::commit(&mut repo, message, intent, author, amend)?;
+            emit(json, serde_json::to_value(&out)?, || {
+                format!(
+                    "{} {} ({}) {} file(s){}",
+                    if amend { "amended" } else { "committed" },
+                    out.id.short(),
+                    &out.change_id[..12],
+                    out.files,
+                    if out.symbols > 0 { format!(", {} symbol(s)", out.symbols) } else { String::new() }
+                )
+            });
+        }
+
+        Cmd::Log { rev: spec, limit, symbols, symbol } => {
+            let repo = open()?;
+            let Some(tip) = (if spec == "@" { repo.head()?.id } else { Some(rev::resolve(&repo, &spec)?) }) else {
+                emit(json, json!([]), || "no changes yet".into());
+                return Ok(());
+            };
+            ops::log_cmd(&repo, tip, limit, symbols, symbol.as_deref(), json)?;
+        }
+
+        Cmd::Show { rev: spec, stat } => {
+            let repo = open()?;
+            let id = rev::resolve(&repo, &spec)?;
+            ops::show_cmd(&repo, id, stat, json)?;
+        }
+
+        Cmd::Symbols { file, rev: at } => {
+            let repo = open()?;
+            let file = ops::repo_rel(&repo, &file)?;
+            let data = match at {
+                Some(r) => {
+                    let flat = ops::flat_at(&repo, Some(rev::resolve(&repo, &r)?))?;
+                    let e = flat.get(&file).with_context(|| format!("{file} not in {r}"))?;
+                    repo.get_kind(e.id, ObjectKind::Blob)?
+                }
+                None => hx_core::worktree::read_file(&repo, &file).with_context(|| format!("reading {file}"))?,
+            };
+            let syms = hx_symbols::extract(&file, &data).with_context(|| format!("no symbol support for {file}"))?;
+            if json {
+                println!("{}", json!({ "file": file, "language": hx_symbols::language_for_path(&file), "symbols": syms }));
+            } else {
+                for s in syms {
+                    println!("{:>5}-{:<5} {:<10} {}", s.start_line, s.end_line, s.kind, s.path);
+                }
+            }
+        }
+
+        Cmd::Branch { name, at } => {
+            let repo = open()?;
+            match name {
+                Some(n) => {
+                    let id = rev::resolve(&repo, &at)?;
+                    repo.write_branch(&n, id)?;
+                    emit(json, json!({ "branch": n, "id": id }), || format!("branch {n} at {}", id.short()));
+                }
+                None => {
+                    let cur = repo.head()?.branch;
+                    let list = repo.branches()?;
+                    if json {
+                        let v: Vec<_> = list.iter().map(|(n, id)| json!({ "name": n, "id": id, "current": Some(n) == cur.as_ref() })).collect();
+                        println!("{}", json!(v));
+                    } else {
+                        for (n, id) in list {
+                            let mark = if Some(&n) == cur.as_ref() { '*' } else { ' ' };
+                            println!("{mark} {n} {}", id.short());
+                        }
+                    }
+                }
+            }
+        }
+
+        Cmd::Config { key, value } => {
+            let mut repo = open()?;
+            let mut cfg = repo.config().clone();
+            match (key.as_deref(), value) {
+                (None, _) => {
+                    emit(json, serde_json::to_value(&cfg)?, || serde_json::to_string_pretty(&cfg).unwrap());
+                    return Ok(());
+                }
+                (Some("eol"), Some(v)) => {
+                    cfg.eol = match v.as_str() {
+                        "keep" => Eol::Keep,
+                        "lf" => Eol::Lf,
+                        _ => bail!("eol must be keep or lf"),
+                    }
+                }
+                (Some("user"), Some(v)) => cfg.user = Some(v),
+                (Some(k @ ("eol" | "user")), None) => {
+                    let v = serde_json::to_value(&cfg)?[k].clone();
+                    emit(json, json!({ k: v }), || v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+                    return Ok(());
+                }
+                (Some(k), _) => bail!("unknown config key {k} (known: eol, user)"),
+            }
+            repo.save_config(cfg.clone())?;
+            emit(json, json!({ "ok": true }), || "ok".into());
+        }
+
+        Cmd::Git { cmd } => match cmd {
+            GitCmd::Import { from, branch, into } => {
+                let mut repo = open()?;
+                let into = match into {
+                    Some(b) => b,
+                    None => repo.head()?.branch.unwrap_or_else(|| "main".into()),
+                };
+                let st = hx_git::import(&mut repo, &from, &branch, &into)?;
+                emit(json, serde_json::to_value(&st)?, || {
+                    format!(
+                        "imported {} change(s) into {} ({} already present){}",
+                        st.imported,
+                        st.branch,
+                        st.skipped,
+                        if st.eol == Eol::Lf { "; eol=lf to match git autocrlf" } else { "" }
+                    )
+                });
+            }
+            GitCmd::Export { to, branch, rev: spec } => {
+                let repo = open()?;
+                let id = rev::resolve(&repo, &spec)?;
+                let branch = match branch {
+                    Some(b) => b,
+                    None => repo.head()?.branch.unwrap_or_else(|| "main".into()),
+                };
+                let st = hx_git::export(&repo, &to, id, &branch)?;
+                emit(json, serde_json::to_value(&st)?, || {
+                    format!(
+                        "exported {} new commit(s) to git {} at {}{}",
+                        st.exported,
+                        st.branch,
+                        &st.tip[..12],
+                        if st.index_synced { " (git index refreshed)" } else { "" }
+                    )
+                });
+            }
+        },
+
+        Cmd::Store { file } => {
+            let repo = open()?;
+            let data = if file.as_os_str() == "-" {
+                let mut buf = Vec::new();
+                std::io::stdin().read_to_end(&mut buf)?;
+                buf
+            } else {
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?
+            };
+            let id = repo.put(ObjectKind::Blob, &data)?;
+            emit(json, json!({ "id": id, "kind": "blob", "size": data.len() }), || id.to_hex());
+        }
+
+        Cmd::Cat { id } => {
+            let repo = open()?;
+            let id = repo.resolve_prefix(&id)?;
+            let (kind, data) = repo.get(id)?;
+            if json {
+                let text = String::from_utf8_lossy(&data);
+                println!("{}", json!({ "id": id, "kind": kind, "size": data.len(), "content": text }));
+            } else {
+                std::io::stdout().write_all(&data)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit(json: bool, value: serde_json::Value, text: impl FnOnce() -> String) {
+    if json {
+        println!("{value}");
+    } else {
+        println!("{}", text());
+    }
+}
+

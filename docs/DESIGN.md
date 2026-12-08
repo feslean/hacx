@@ -1,0 +1,168 @@
+# hacx — human-agent collaborative experience
+
+> A version-control layer built for agents first, with a visual cockpit for humans.
+
+Status: **phase 1 done** (2026-12-08). See §8 for what is implemented.
+
+---
+
+## 1. Core position
+
+hacx is a **new version-control system** whose data model is symbol-aware from the ground up. (Decided 2026-12-07.)
+
+- Own storage in `.hacx/`: content-addressed objects (BLAKE3), but the unit of history is a **change** (stable id that survives rewrites, like jj), and trees know about **symbols**, not just files.
+- First-class objects alongside commits:
+  - **symbol index** (functions, methods, types, macros, headers),
+  - **leases** (who is editing which symbol right now),
+  - **context marks** (agent checkpoints with summaries),
+  - **intents** (what a change is *for*),
+  - **build profiles** (tags + macro sets per build).
+- Agents and the UI talk to a local daemon.
+- **Git bridge** (required, not optional): `hx git import` / `hx git export` / push to a git remote, so GitHub, CI and existing clones keep working. hacx metadata rides along in git notes where possible. Without this bridge adoption is near zero, so it ships in phase 1.
+
+## 2. Components
+
+```
+            ┌───────────── hx (CLI) ─────────────┐
+ agents ───►│  JSON-first output, symbol commands │
+            └──────────────┬──────────────────────┘
+ agents ───► MCP server ───┤
+                           ▼
+                    hxd (daemon, Rust)
+        ┌──────────┬───────────┬────────────┬──────────┐
+        │ git core │ symbol    │ lease /    │ fs watch │
+        │ (gix)    │ indexer   │ coord bus  │ + live   │
+        │          │(tree-sitter│           │  edits   │
+        │          │ + clangd) │            │          │
+        └──────────┴───────────┴────────────┴──────────┘
+                           │ WebSocket + HTTP
+                           ▼
+                 hacx Studio (human UI)
+          web app, optionally wrapped in Tauri
+```
+
+| Piece | Tech (proposed) | Role |
+|---|---|---|
+| `hx` CLI | Rust | Thin client; every command has `--json`; also works without daemon for basic ops |
+| `hxd` daemon | same as CLI; tree-sitter + language servers | Storage, index, coordination, file watching, event stream |
+| MCP server | built into `hxd` | Native tool surface for Claude Code and other agents |
+| Studio | **Tauri** desktop app: TypeScript + React front end, graph via Sigma.js (WebGL) or Cytoscape.js, Monaco for code | Visualization |
+
+## 3. Agent side
+
+### 3.1 Lightweight, token-cheap output
+- Default output is compact; `--json` gives stable schemas; `--brief` gives one line per item.
+- `hx status` reports **symbols** changed, not just files: `M src/net.c::socket_open (+12 −3)`.
+- Diffs can be scoped: `hx diff --symbol parse_header`, `hx diff --signatures-only`.
+
+### 3.2 Coordination (multiple agents, same repo)
+- **Leases**: `hx claim src/net.c::socket_open --ttl 10m` — soft lock at symbol granularity. Others see it in `hx who` and get a warning (or block, by policy) when they touch it.
+- **Lanes**: lightweight per-agent workspaces (git worktrees managed by hxd) that auto-rebase onto the shared base continuously, so conflicts surface early instead of at merge time.
+- **Event bus**: agents can `hx watch --symbol X` to be told when someone changes something they depend on (call-graph aware: changing a callee notifies callers' owners).
+
+### 3.3 Context-saving marks
+- `hx mark "parser refactor: lexer done, next is AST nodes" --files ... --next "..."` stores a checkpoint: summary, touched symbols, open questions, next step.
+- `hx resume` prints the latest marks for this lane in a compact block — a ready-made context for a fresh agent session.
+- Marks attach to commits but aren't commits; they're cheap and can be squashed away.
+
+### 3.4 Better commands (vs git)
+| Need | git | hx |
+|---|---|---|
+| Who changed this function and why | `git log -L` + reading | `hx why src/net.c::socket_open` (commits + intents) |
+| Line → commit | `git blame` | `hx origin file:line` → commit, intent, mark |
+| Undo my last logical step | reset/revert juggling | `hx undo` (operation log, like jj) |
+| Save work-in-progress safely | stash | automatic: working copy is always snapshotted |
+| Apply a change to another branch | cherry-pick, conflicts | `hx port <change> --to <branch>` with symbol-anchored patch |
+
+### 3.5 Same-file editing and merging
+- **Symbol-anchored edits**: two agents editing *different functions in the same file* never conflict — hx merges at AST-node level, not line level.
+- **Semantic merge**: when both touch the same symbol, hx tries a structured 3-way merge on the syntax tree; if it fails, the conflict is reported as a *symbol-level* conflict with both versions and their intents, which is far easier for an agent to resolve.
+- Rename/move detection at symbol level (moving a function to another file is not a delete + add).
+
+### 3.6 Better patches
+- **hx patch format**: anchors hunks to `file::symbol` + a content hash instead of line numbers, so a patch still applies after unrelated edits above it.
+- Carries intent, required symbols (dependencies), and the build profiles it was verified on.
+- Exports to standard unified diff for interop.
+
+## 4. Human side — hacx Studio
+
+Visual language: black background (`#0a0a0c`), high-contrast accents, one hue per relation type, monospace for code, thin luminous edges.
+
+### 4.1 Views
+1. **Project map** — components → files as a zoomable graph. Edges = include/import/call relations, colored by type. Headers are first-class nodes.
+2. **File view** — code (Monaco, read-only by default) + side menu of symbols.
+3. **Symbol graph** — click a function, follow call edges in/out across files.
+4. **History** — timeline; each commit colors the files and APIs it touched; heatmap mode shows churn over a range.
+5. **Builds & tags** — per tag/build profile: active macros, which code is enabled/disabled, patches applied.
+
+### 4.2 Symbol side menu (color-coded classes)
+| Class | How detected | Accent |
+|---|---|---|
+| Application-callable API | exported / in public header / annotated | cyan |
+| Non-API (module-public) | visible across files but not exported | amber |
+| Internal helper | `static`, private, unexported | violet |
+| Macro / build control | `#define`, feature flags | green |
+| Callback / handler | passed as function pointer / registered | pink |
+
+Overrides via `.hacx/classify.toml` or doc annotations (`@api`, `@internal`).
+
+### 4.3 Function header banners
+Selecting an API shows a banner: signature, doc comment summary, params/returns, owning component, callers count, last changed (commit + intent), current lease holder if any.
+
+### 4.4 Live editing
+hxd streams file-change events; Studio shows edits as they happen, tinted by which agent/human made them (leases give identity).
+
+### 4.5 Line → commit
+Select any line → jump to the commit that last changed it, with intent and mark; step further back through that line's history. Same feature is `hx origin` for agents.
+
+### 4.6 Tags, patches, build macros
+- Tags are richer: a tag can carry a **build profile** (compiler, `-D` macros, target) and a patch stack.
+- Studio shows, per build, which `#if` branches are live (dimming dead code) and which patches differ between two tags.
+- Source of truth for macros: `compile_commands.json` / CMake presets / a `.hacx/builds.toml`.
+
+## 5. Language support
+
+Target: **every major language** (decided). Two tiers so this stays achievable:
+
+- **Tier A — structural (all languages, day one):** tree-sitter grammars give symbols, visibility, headers/imports and AST-level merge for C, C++, C#, Java, Kotlin, Go, Rust, Python, JS/TS, Ruby, PHP, Swift, Lua, Bash, etc. Adding a language = grammar + a small query file (`languages/<lang>/symbols.scm`).
+- **Tier B — semantic (precise cross-file call graph, type resolution):** via LSP when available (clangd, rust-analyzer, gopls, pyright, tsserver, jdtls…). hxd runs them headless; without one, call edges fall back to name-based heuristics and are drawn dashed in Studio.
+- Build macros: C/C++ via `compile_commands.json` / CMake presets; other ecosystems' feature flags (Cargo features, Go build tags, `#if` in C#) map onto the same build-profile model.
+
+## 6. Roadmap
+
+| Phase | Deliverable |
+|---|---|
+| 0 ✅ | Repo scaffold, Rust workspace, this doc agreed (CI still to add) |
+| 1 ✅ | Object store + change model, `hx` status/diff/commit/log with `--json`, symbol-level `status`/`diff` (tree-sitter), git import/export bridge |
+| 2 | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
+| 3 | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
+| 4 | Agent coordination: leases, lanes, marks/resume, MCP server |
+| 5 | Semantic (AST) merge + hx patch format |
+| 6 | History heatmap, build profiles & macro visualization, tag patch stacks |
+
+## 7. Decisions
+| # | Question | Status |
+|---|---|---|
+| 1 | Git layer vs. new VCS | **New VCS** + mandatory git bridge |
+| 2 | Core language | **Rust** — compile-time memory/thread safety for a multi-agent daemon; native fit with Tauri and tree-sitter |
+| 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
+| 4 | Studio shell | **Tauri desktop app** |
+
+## 8. Implemented (phase 0–1)
+
+| Crate | Contents |
+|---|---|
+| `hx-core` | BLAKE3 object store (zstd on disk, ids over uncompressed bytes); trees (sorted JSON, deterministic); changes with stable k–z `change_id` that survives `--amend`; refs/branches/HEAD; rev syntax (`@`, `@~N`, branch, hex prefix, change-id prefix); working-copy scan honoring `.gitignore` + `.hacxignore`; `eol` policy (keep / lf) |
+| `hx-symbols` | tree-sitter tag queries for 17 languages (C, C++, C#, Go, Java, JS, TS, TSX, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, Swift); qualified names (`Parser::parse`, `net::Socket`); symbol diff that ignores moves and doesn't flag a class when only its methods changed |
+| `hx-git` | `git import` / `git export` through the `git` binary; incremental and SHA-preserving via `.hacx/git/map`; change id + intent in `Hacx-Change-Id` / `Hacx-Intent` trailers; adopts `eol=lf` when git uses autocrlf; adds `/.hacx/` to `.git/info/exclude`; refreshes git's index after exporting to the checked-out branch |
+| `hx-cli` | `init status diff commit log show symbols branch config git store cat`, all with `--json` |
+| `hxd` | placeholder |
+
+Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git status` after import, export of a new hx change lands on top of the original git SHA.
+
+**Known gaps** (next phases):
+- `status` re-hashes every file; needs a stat cache (mtime/size → id), ideally kept warm by `hxd`.
+- No rename detection (file or symbol); renames show as delete + add.
+- No checkout/switch, no merge (merge changes only arrive via git import).
+- Symbol tier B (LSP call graphs) not started; C/C++ headers always parse as C++.
+- Windows has no exec bit: it is inherited from the last change.

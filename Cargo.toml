@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+hx-core = { path = "crates/hx-core" }
+anyhow = "1"
+thiserror = "2"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+zstd = "0.13"
+ignore = "0.4"
+similar = "2"
+hx-symbols = { path = "crates/hx-symbols" }
+hx-git = { path = "crates/hx-git" }

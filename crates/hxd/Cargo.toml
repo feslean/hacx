@@ -1,0 +1,10 @@
+[package]
+name = "hxd"
+description = "hacx daemon: index, coordination, live events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hx-core.workspace = true
+anyhow.workspace = true
