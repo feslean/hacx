@@ -1,0 +1,422 @@
+//! `hx explore`: the reading an agent does before a change, in one call.
+//!
+//! Given a few words about the task, rank every definition in the working
+//! copy by how well it matches (names count more than bodies, rare words
+//! more than common ones, definitions matching several words more than
+//! one), then print, within a token budget:
+//! 1. a map: for each file, the matching definitions with line ranges;
+//! 2. the best definitions' code (whole when short; otherwise the
+//!    signature and the matching lines), each with its callers;
+//! 3. tests that refer to those files or definitions;
+//! 4. docs that mention the words.
+//!
+//! Everything printed is meant to stay useful for the rest of the task, so
+//! nothing is repeated and long things are cut with a pointer to `hx code`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::Result;
+use hx_core::{Repo, worktree};
+use hx_symbols::Symbol;
+
+const MAX_FILE: usize = 4 << 20;
+/// Definitions longer than this are shown as signature + matching lines.
+const WHOLE_LINES: usize = 60;
+const CHARS_PER_TOKEN: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct ExploreOpts {
+    pub terms: Vec<String>,
+    /// Repo-relative path prefixes; empty = everything.
+    pub paths: Vec<String>,
+    /// Output size, in tokens (≈ 4 characters each).
+    pub budget: usize,
+}
+
+struct File {
+    path: String,
+    lines: Vec<String>,
+    syms: Vec<Symbol>,
+    calls: Vec<hx_symbols::Call>,
+}
+
+struct Def {
+    file: usize,
+    sym: usize,
+    score: f64,
+    /// Own lines (children excluded) that contain a term, 1-based.
+    hits: Vec<usize>,
+}
+
+fn is_doc(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.ends_with(".md") || p.ends_with(".txt") || p.ends_with(".rst")
+}
+
+fn is_test(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.split('/').any(|s| s == "test" || s == "tests" || s.starts_with("test_") || s.ends_with("_test") || s.contains(".test.") || s.contains("_test."))
+        || p.contains("/test")
+}
+
+fn stem(path: &str) -> &str {
+    let f = path.rsplit('/').next().unwrap_or(path);
+    f.split('.').next().unwrap_or(f)
+}
+
+fn in_scope(path: &str, scope: &[String]) -> bool {
+    scope.is_empty()
+        || scope.iter().any(|s| {
+            let s = s.trim_end_matches('/');
+            s.is_empty() || s == "." || path == s || path.strip_prefix(s).is_some_and(|r| r.starts_with('/'))
+        })
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() > n { t.chars().take(n).collect::<String>() + "…" } else { t.to_string() }
+}
+
+/// Run the exploration; the result is text for the agent.
+pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
+    let terms: Vec<String> = opts.terms.iter().map(|t| t.trim().to_lowercase()).filter(|t| t.len() >= 2).collect();
+    if terms.is_empty() {
+        anyhow::bail!("give a few words about the task, e.g. hx explore tickle notes save");
+    }
+    let work = worktree::scan(repo, false)?;
+    let mut files: Vec<File> = Vec::new();
+    let mut docs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut tests: Vec<(String, Vec<String>)> = Vec::new();
+    for path in work.keys() {
+        if !in_scope(path, &opts.paths) {
+            continue;
+        }
+        let code = hx_symbols::language_for_path(path).is_some();
+        let doc = is_doc(path);
+        let test = is_test(path);
+        if !code && !doc && !test {
+            continue;
+        }
+        let Ok(data) = worktree::read_file(repo, path) else { continue };
+        if data.len() > MAX_FILE || data[..data.len().min(8000)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data);
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if test {
+            tests.push((path.clone(), lines.clone()));
+        }
+        let lower = text.to_lowercase();
+        if !terms.iter().any(|t| lower.contains(t.as_str())) {
+            continue;
+        }
+        if doc {
+            docs.push((path.clone(), lines));
+            continue;
+        }
+        if test {
+            continue;
+        }
+        if let Some(a) = hx_symbols::analyze(path, &data) {
+            files.push(File { path: path.clone(), lines, syms: a.symbols, calls: a.calls });
+        }
+    }
+
+    // Score definitions on their own lines (a class doesn't win by its methods).
+    let mut defs: Vec<Def> = Vec::new();
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    type Raw = (usize, usize, Vec<bool>, Vec<usize>, Vec<usize>); // file, sym, in_name, counts, hit lines
+    let mut raw: Vec<Raw> = Vec::new();
+    for (fi, f) in files.iter().enumerate() {
+        for (si, s) in f.syms.iter().enumerate() {
+            let children: Vec<(usize, usize)> = f
+                .syms
+                .iter()
+                .filter(|c| c.start_line >= s.start_line && c.end_line <= s.end_line && (c.start_line, c.end_line) != (s.start_line, s.end_line))
+                .map(|c| (c.start_line, c.end_line))
+                .collect();
+            let name = s.path.to_lowercase();
+            let in_name: Vec<bool> = terms.iter().map(|t| name.contains(t.as_str())).collect();
+            let mut counts = vec![0usize; terms.len()];
+            let mut hits = Vec::new();
+            for n in s.start_line..=s.end_line.min(f.lines.len()) {
+                if children.iter().any(|&(a, b)| a <= n && n <= b) {
+                    continue;
+                }
+                let l = f.lines[n - 1].to_lowercase();
+                let mut any = false;
+                for (ti, t) in terms.iter().enumerate() {
+                    if l.contains(t.as_str()) {
+                        counts[ti] += 1;
+                        any = true;
+                    }
+                }
+                if any {
+                    hits.push(n);
+                }
+            }
+            if in_name.iter().any(|&b| b) || counts.iter().any(|&c| c > 0) {
+                for (ti, t) in terms.iter().enumerate() {
+                    if in_name[ti] || counts[ti] > 0 {
+                        *df.entry(t.as_str()).or_default() += 1;
+                    }
+                }
+                raw.push((fi, si, in_name, counts, hits));
+            }
+        }
+    }
+    let total = raw.len().max(1) as f64;
+    for (fi, si, in_name, counts, hits) in raw {
+        let s = &files[fi].syms[si];
+        let mut score = 0.0;
+        let mut distinct = 0;
+        for (ti, t) in terms.iter().enumerate() {
+            if !in_name[ti] && counts[ti] == 0 {
+                continue;
+            }
+            distinct += 1;
+            let idf = (1.0 + total / (*df.get(t.as_str()).unwrap_or(&1) as f64)).ln();
+            score += idf * (if in_name[ti] { 4.0 } else { 0.0 } + (1.0 + counts[ti] as f64).ln());
+        }
+        score *= 1.0 + 0.6 * (distinct as f64 - 1.0);
+        let len = (s.end_line + 1 - s.start_line) as f64;
+        score /= 1.0 + 0.8 * (len / 40.0).sqrt();
+        let path = files[fi].path.as_str();
+        if path.split('/').any(|c| c.starts_with('.') || matches!(c, "qa" | "tools" | "scripts_dev" | "bench" | "benches" | "examples" | "vendor" | "third_party")) {
+            score *= 0.4;
+        }
+        if s.name.starts_with("_debug") || s.name.starts_with("debug_") {
+            score *= 0.3;
+        }
+        // Hit lines, rarest words first, so a long body shows what is special in it.
+        let mut hits = hits;
+        if hits.len() > 14 {
+            let lines = &files[fi].lines;
+            let weight = |n: &usize| -> usize {
+                let l = lines[*n - 1].to_lowercase();
+                terms.iter().filter(|t| l.contains(t.as_str())).map(|t| total as usize / df.get(t.as_str()).copied().unwrap_or(1).max(1)).sum()
+            };
+            hits.sort_by_key(|n| std::cmp::Reverse(weight(n)));
+            hits.truncate(14);
+            hits.sort();
+        }
+        defs.push(Def { file: fi, sym: si, score, hits });
+    }
+    defs.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // Coverage: the best definition for each word (rarest word first) goes
+    // right after the top three, so a rare but decisive word isn't drowned.
+    {
+        let mut idx: Vec<usize> = (0..terms.len()).collect();
+        idx.sort_by_key(|&ti| df.get(terms[ti].as_str()).copied().unwrap_or(usize::MAX));
+        let mut lift: Vec<usize> = Vec::new();
+        for ti in idx {
+            let t = terms[ti].as_str();
+            if let Some(k) = defs.iter().position(|d| {
+                let f = &files[d.file];
+                let s = &f.syms[d.sym];
+                s.path.to_lowercase().contains(t) || d.hits.iter().any(|&n| f.lines[n - 1].to_lowercase().contains(t))
+            }) && k > 3
+                && !lift.contains(&k)
+            {
+                lift.push(k);
+            }
+        }
+        lift.sort_unstable_by(|a, b| b.cmp(a));
+        let moved: Vec<Def> = lift.iter().map(|&k| defs.remove(k)).collect();
+        let at = defs.len().min(3);
+        for d in moved.into_iter().rev() {
+            defs.insert(at, d);
+        }
+    }
+
+    let budget = opts.budget.max(500) * CHARS_PER_TOKEN;
+    let mut out = String::new();
+    let nfiles = defs.iter().map(|d| d.file).collect::<HashSet<_>>().len();
+    out.push_str(&format!("explore {}: {} definitions in {} files match\n", terms.join(" "), defs.len(), nfiles));
+    if defs.is_empty() && docs.is_empty() {
+        out.push_str("nothing matches; try other words, or hx grep <regex>\n");
+        return Ok(out);
+    }
+
+    // 1. Map, best files first, capped to a fifth of the budget.
+    let mut by_file: BTreeMap<usize, (f64, Vec<&Def>)> = BTreeMap::new();
+    for d in &defs {
+        let e = by_file.entry(d.file).or_insert((0.0, Vec::new()));
+        e.0 += d.score;
+        e.1.push(d);
+    }
+    let mut order: Vec<(usize, f64)> = by_file.iter().map(|(&f, (s, _))| (f, *s)).collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.push_str("\nMAP (file: matching definitions, best first)\n");
+    let map_cap = budget / 5;
+    let map_start = out.len();
+    let top = order.first().map(|o| o.1).unwrap_or(0.0);
+    for (n, &(fi, fs)) in order.iter().enumerate() {
+        if n >= 25 || fs < top * 0.04 {
+            out.push_str(&format!("… {} more file(s) with weaker matches\n", order.len() - n));
+            break;
+        }
+        let f = &files[fi];
+        let ds = &by_file[&fi].1;
+        let names: Vec<String> =
+            ds.iter().take(10).map(|d| { let s = &f.syms[d.sym]; format!("{} {}-{}", s.path, s.start_line, s.end_line) }).collect();
+        let more = if ds.len() > 10 { format!(", +{} more", ds.len() - 10) } else { String::new() };
+        let line = format!("{} ({} lines): {}{more}\n", f.path, f.lines.len(), names.join(", "));
+        if out.len() - map_start + line.len() > map_cap {
+            out.push_str(&format!("… {} more file(s)\n", order.len() - n));
+            break;
+        }
+        out.push_str(&line);
+    }
+
+    // 2. Code, best definitions first, until the budget (minus room for tests/docs) is used.
+    let code_cap = budget.saturating_sub(budget / 7);
+    out.push_str("\nCODE (best matches; longer ones show only matching lines)\n");
+    let mut shown: Vec<&Def> = Vec::new();
+    let mut skipped: Vec<&Def> = Vec::new();
+    for d in &defs {
+        let f = &files[d.file];
+        let s = &f.syms[d.sym];
+        let len = s.end_line + 1 - s.start_line;
+        let mut block = format!("{}:{}-{} {} {}\n", f.path, s.start_line, s.end_line, s.kind, s.path);
+        if len <= WHOLE_LINES {
+            for n in s.start_line..=s.end_line.min(f.lines.len()) {
+                block.push_str(&format!("{n} {}\n", f.lines[n - 1]));
+            }
+        } else {
+            block.push_str(&format!("{} {}\n", s.start_line, f.lines[s.start_line - 1]));
+            let mut last = s.start_line;
+            for &n in d.hits.iter().filter(|&&n| n != s.start_line).take(14) {
+                if n > last + 1 {
+                    block.push_str("   …\n");
+                }
+                block.push_str(&format!("{n} {}\n", clip(&f.lines[n - 1], 200)));
+                last = n;
+            }
+            block.push_str(&format!("   … {len} lines in all: hx code {}::{}\n", f.path, s.path));
+        }
+        // Callers within the files that matched.
+        let mut callers: Vec<String> = Vec::new();
+        for g in &files {
+            for c in g.calls.iter().filter(|c| c.name == s.name) {
+                if let Some(from) = &c.from
+                    && from != &s.path
+                {
+                    let tag = if g.path == f.path { format!("{from}:{}", c.line) } else { format!("{}::{from}:{}", g.path, c.line) };
+                    if !callers.contains(&tag) {
+                        callers.push(tag);
+                    }
+                }
+            }
+        }
+        if !callers.is_empty() {
+            let more = if callers.len() > 6 { format!(" +{}", callers.len() - 6) } else { String::new() };
+            block.push_str(&format!("   called from: {}{more}\n", callers[..callers.len().min(6)].join(", ")));
+        }
+        if out.len() + block.len() > code_cap {
+            skipped.push(d);
+            continue;
+        }
+        out.push_str(&block);
+        shown.push(d);
+    }
+    if !skipped.is_empty() {
+        let names: Vec<String> = skipped.iter().take(15).map(|d| format!("{}::{}", files[d.file].path, files[d.file].syms[d.sym].path)).collect();
+        out.push_str(&format!(
+            "not shown ({}): {}{}\n",
+            skipped.len(),
+            names.join(", "),
+            if skipped.len() > 15 { ", …" } else { "" }
+        ));
+    }
+
+    // 3. Tests that name the files or definitions shown.
+    let mut keys: Vec<String> = Vec::new();
+    for d in &shown {
+        let f = &files[d.file];
+        let st = stem(&f.path).to_string();
+        if st.len() >= 4 && !keys.contains(&st) {
+            keys.push(st);
+        }
+        let n = f.syms[d.sym].name.clone();
+        if n.len() >= 6 && !keys.contains(&n) {
+            keys.push(n);
+        }
+    }
+    let mut tblock = String::new();
+    let mut tcount = 0;
+    for (path, lines) in &tests {
+        let hits: Vec<(usize, &String)> = lines.iter().enumerate().filter(|(_, l)| keys.iter().any(|k| l.contains(k.as_str()))).map(|(i, l)| (i + 1, l)).collect();
+        if hits.is_empty() {
+            continue;
+        }
+        tcount += 1;
+        if tcount > 8 {
+            continue;
+        }
+        let sample: Vec<String> = hits.iter().take(3).map(|(n, l)| format!("{n}: {}", clip(l, 110))).collect();
+        tblock.push_str(&format!("{path} ({} lines, {} refs): {}\n", lines.len(), hits.len(), sample.join(" | ")));
+    }
+    if tcount > 0 {
+        out.push_str(&format!("\nTESTS that refer to these ({tcount}){}\n", if tcount > 8 { ", first 8" } else { "" }));
+        out.push_str(&tblock);
+    }
+
+    // 4. Docs that mention the words, best line each.
+    let mut dl: Vec<(usize, String)> = Vec::new();
+    for (path, lines) in &docs {
+        let mut best = (0usize, 0usize);
+        let mut count = 0;
+        for (i, l) in lines.iter().enumerate() {
+            let low = l.to_lowercase();
+            let k = terms.iter().filter(|t| low.contains(t.as_str())).count();
+            if k > 0 {
+                count += 1;
+                if k > best.0 {
+                    best = (k, i);
+                }
+            }
+        }
+        if count > 0 {
+            dl.push((count, format!("{path}: {count} line(s); {}: {}", best.1 + 1, clip(&lines[best.1], 120))));
+        }
+    }
+    if !dl.is_empty() {
+        dl.sort_by_key(|x| std::cmp::Reverse(x.0));
+        out.push_str("\nDOCS\n");
+        for (_, l) in dl.iter().take(6) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out.push_str("\nnext: hx code FILE::NAME for any definition above; hx precedent FILE::NAME to see how a past change extended it\n");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn explore_maps_code_tests_and_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        let d = dir.path();
+        fs::create_dir_all(d.join("game")).unwrap();
+        fs::create_dir_all(d.join("tests")).unwrap();
+        fs::write(
+            d.join("game/main.gd"),
+            "extends Node\n\nfunc _on_tickle(ev):\n\t_save_notes(ev)\n\nfunc _save_notes(ev):\n\tprint(ev)\n\nfunc _unrelated():\n\tpass\n",
+        )
+        .unwrap();
+        fs::write(d.join("tests/test_main.gd"), "func run():\n\tassert(_save_notes != null)\n").unwrap();
+        fs::write(d.join("README.md"), "# Game\nTickle it and it keeps notes.\n").unwrap();
+        let out = explore(&repo, &ExploreOpts { terms: vec!["tickle".into(), "notes".into()], paths: vec![], budget: 4000 }).unwrap();
+        assert!(out.contains("game/main.gd:3-4 function _on_tickle"), "{out}");
+        assert!(out.contains("_save_notes") && out.contains("called from: _on_tickle:4"), "{out}");
+        assert!(!out.contains("_unrelated"), "{out}");
+        assert!(out.contains("TESTS") && out.contains("tests/test_main.gd"), "{out}");
+        assert!(out.contains("DOCS") && out.contains("README.md"), "{out}");
+    }
+}

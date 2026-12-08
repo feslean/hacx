@@ -2,7 +2,7 @@
 //! symbol changed.
 //!
 //! Each change's touches (files, line counts, symbols) are computed once and
-//! cached under `.hacx/cache/touch2/<id>.json`: changes are immutable, so
+//! cached under `.hacx/cache/touch3/<id>.json`: changes are immutable, so
 //! the cache never goes stale. Renamed files and symbols carry their old
 //! names, so heat (and `why`) follow them back in time.
 
@@ -39,7 +39,7 @@ pub struct TouchSymbol {
 
 /// Files and symbols one change touched (cached).
 pub fn touches(repo: &Repo, id: ObjectId, c: &Change) -> Result<Vec<Touch>> {
-    let path = repo.hacx_dir().join("cache").join("touch2").join(format!("{id}.json"));
+    let path = repo.hacx_dir().join("cache").join("touch3").join(format!("{id}.json"));
     if let Ok(bytes) = std::fs::read(&path)
         && let Ok(t) = serde_json::from_slice(&bytes)
     {
@@ -266,7 +266,7 @@ mod tests {
         assert!(h.files[1].heat < 1.0);
 
         // Cached touches are reused; limit restricts the window.
-        assert!(repo.hacx_dir().join("cache/touch2").read_dir().unwrap().count() >= 3);
+        assert!(repo.hacx_dir().join("cache/touch3").read_dir().unwrap().count() >= 3);
         let h = heat(&repo, tip, &HeatOpts { limit: Some(2), ..Default::default() }).unwrap();
         assert_eq!(h.files.len(), 1);
         assert_eq!(h.files[0].changes, 2);

@@ -158,6 +158,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 8 ✅ | Online: `hxhub`, push/fetch/pull/clone, live presence across machines, Studio organization view and live editor badges |
 | 8.1 ✅ | Automatic git following (no import step), 2× faster import, tracked-but-ignored files |
 | 8.2 ✅ | Token-cheap code reading for agents (`hx grep`, `hx code`, outline filters), GDScript, `hx diff <path>`, rtk filter |
+| 8.3 ✅ | Agents do whole steps in one call: `hx explore`, `hx precedent`, batch `hx edit`; catalog reference churn hidden |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -168,7 +169,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 4 | Studio shell | **Tauri desktop app** |
 | 5 | Online | **Self-hosted hub**; real time = **presence + live read-only view** (no shared-buffer co-editing) |
 
-## 8. Implemented (phases 0–8)
+## 8. Implemented (phases 0–8.3)
 
 | Crate | Contents |
 |---|---|
@@ -244,6 +245,16 @@ Verified on a large real repository (800+ commits): a fresh `git clone` with onl
 | GDScript | `hx-symbols::gdscript`: no tree-sitter grammar; a line scan over the source with strings and comments masked finds `func` (function / method in an inner class), `class`, `signal`, `enum`, file- and class-level `const`/`var`; extents by indentation (a definition ends at the next statement indented no deeper; bracketed and `\` continuation lines don't count); `#`/`##` doc comments above; `_name` is private; calls (plain, `obj.m()` method, `Type.f()` scoped); imports from `preload`/`load`/`extends "…"`, resolved from `res://` (the folder holding `project.godot`) on the map. A 21 k-line file takes ~0.6 s |
 | CLI | `hx diff` takes paths after its revisions (git style, `--` to force); `hx --help` ends with a short guide for agents |
 | rtk | `integrations/rtk/filters.toml`: an rtk filter for `rtk hx …` (blank lines, colors, import progress, 600-line cap) so rtk tracks hx. rtk's Claude Code hook (0.38) rewrites only commands built into rtk, so `hx` is not prefixed automatically; hx output is compact on its own (rtk measured 0 % to strip from `hx code`) |
+
+**Phase 8.3** (one call per step of an agent's work):
+
+| Area | Contents |
+|---|---|
+| `hx explore <words…>` | `hx-engine::explore`: one answer for "where is the code for this task". Scans code, test and doc files; scores each definition on its own lines (children excluded) by IDF of each word, ×4 when the word is in its name, a bonus for distinct words, a size penalty, lower weight for hidden/`qa`/`tools` folders and `_debug` helpers; the best definition for each word (rarest first) is lifted into the top. Prints a MAP (≤ 25 files, best definitions per file with line ranges), CODE (whole definitions up to 60 lines, else the signature and the 14 lines with the rarest words, plus `called from`), TESTS that name the shown files or definitions, DOCS (best line each), within `--budget` tokens (8000). `--in PATH` limits the scan |
+| `hx precedent FILE::NAME` | `hx-engine::precedent`: walks back (≤ 600 changes, skipping ones where the file is unchanged) to the newest change that added or modified that definition together with other files, then prints that definition's patch and the other parts of the change that share its new identifiers, call it or are called by it, best first, each ≤ 60 lines; docs/config keep only the hunks that mention the new names and come after code; catalogs are counted; the rest is listed by name |
+| `hx edit` | `hx-engine::edit`: a script on stdin (or `-f`) of `@@ create|append FILE`, `@@ replace|insert-after|insert-before|delete FILE::NAME`, `@@ change FILE[::NAME]` with `<<< old === new >>>` blocks (old must occur once in the definition; if only indentation differs it still matches and the new lines take the file's indentation). Operations apply in order with symbols re-read between them; files keep CRLF/LF; everything is checked first and nothing is written if any operation fails (every failure is listed, a missed name suggests similar ones). Reports per file `+/-` and the symbols changed |
+| Catalogs | `.po`/`.pot` `#:` reference lines are left out of `hx status`/`diff`/`show` counts and patches (`FileReport.refs` counts them): a catalog regeneration reads `+308 -2 (845 #: reference lines moved, not shown)` |
+| CLI | `hx grep` accepts `-n -r -R -E -H` as no-ops (always on); the `hx --help` guide leads with explore / precedent / one `hx edit` call / several `hx code` targets at once. The touch cache moved to `touch3` (GDScript symbols are new in it) |
 
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.

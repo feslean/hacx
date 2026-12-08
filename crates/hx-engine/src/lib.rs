@@ -5,6 +5,9 @@ pub mod builds;
 pub mod checkout;
 pub mod gitsync;
 pub mod nav;
+pub mod explore;
+pub mod precedent;
+pub mod edit;
 pub mod coord;
 pub mod graph;
 pub mod heat;
@@ -75,6 +78,26 @@ pub struct FileReport {
     pub symbols: Option<Vec<SymbolChange>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
+    /// Translation catalogs: source-reference (`#:`) lines that changed.
+    /// They are left out of `added`/`removed` and of patches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refs: Option<usize>,
+}
+
+/// gettext catalogs, whose `#:` reference lines churn on every regeneration.
+pub fn is_catalog(path: &str) -> bool {
+    path.ends_with(".po") || path.ends_with(".pot")
+}
+
+/// A catalog without its `#:` reference lines.
+pub fn strip_refs(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    for line in b.split_inclusive(|&c| c == b'\n') {
+        if !line.starts_with(b"#:") {
+            out.extend_from_slice(line);
+        }
+    }
+    out
 }
 
 pub fn flat_at(repo: &Repo, id: Option<ObjectId>) -> Result<FlatTree> {
@@ -105,7 +128,13 @@ pub fn report(repo: &Repo, old: &Side, new: &Side, symbols: bool) -> Result<Vec<
         let n = new.read(repo, &fc.path)?;
         let (ob, nb) = (o.as_deref().unwrap_or(b""), n.as_deref().unwrap_or(b""));
         let binary = ob.contains(&0) || nb.contains(&0);
-        let (added, removed) = if binary { (0, 0) } else { worktree::line_stats(ob, nb) };
+        let (mut added, mut removed) = if binary { (0, 0) } else { worktree::line_stats(ob, nb) };
+        let mut refs = None;
+        if !binary && is_catalog(&fc.path) {
+            let (a, r) = worktree::line_stats(&strip_refs(ob), &strip_refs(nb));
+            refs = Some((added + removed).saturating_sub(a + r));
+            (added, removed) = (a, r);
+        }
         let syms = if symbols && !binary { hx_symbols::diff(&fc.path, o.as_deref(), n.as_deref()) } else { None };
         out.push(FileReport {
             path: fc.path.clone(),
@@ -117,6 +146,7 @@ pub fn report(repo: &Repo, old: &Side, new: &Side, symbols: bool) -> Result<Vec<
             binary,
             symbols: syms,
             patch: None,
+            refs,
         });
     }
     Ok(out)

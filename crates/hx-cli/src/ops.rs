@@ -10,7 +10,10 @@ use serde_json::json;
 pub fn print_reports(files: &[FileReport]) {
     let width = files.iter().map(|f| f.label().chars().count()).max().unwrap_or(0).min(60);
     for f in files {
-        let counts = if f.binary { "binary".to_string() } else { format!("+{} -{}", f.added, f.removed) };
+        let mut counts = if f.binary { "binary".to_string() } else { format!("+{} -{}", f.added, f.removed) };
+        if let Some(r) = f.refs.filter(|&r| r > 0) {
+            counts.push_str(&format!("  ({r} #: reference lines moved, not shown)"));
+        }
         println!("{} {:<width$}  {counts}", f.status.letter(), f.label());
         for s in f.symbols.iter().flatten() {
             println!("    {} {:<9} {}  L{}-{}", s.status.sigil(), s.kind, hx_engine::symbol_label(s), s.start_line, s.end_line);
@@ -25,8 +28,11 @@ pub fn diff_cmd(repo: &Repo, old: &Side, new: &Side, symbol: Option<&str>, stat:
     }
     if !stat {
         for f in &mut files {
-            let o = old.read(repo, &f.path)?.unwrap_or_default();
-            let n = new.read(repo, &f.path)?.unwrap_or_default();
+            let mut o = old.read(repo, &f.path)?.unwrap_or_default();
+            let mut n = new.read(repo, &f.path)?.unwrap_or_default();
+            if f.refs.is_some() {
+                (o, n) = (hx_engine::strip_refs(&o), hx_engine::strip_refs(&n));
+            }
             f.patch = match symbol {
                 Some(q) => symbol_patch(&f.path, &o, &n, q, context),
                 None => worktree::unified_diff(&f.path, &o, &n, context),
@@ -39,6 +45,10 @@ pub fn diff_cmd(repo: &Repo, old: &Side, new: &Side, symbol: Option<&str>, stat:
         print_reports(&files);
     } else {
         for f in &files {
+            if f.refs.is_some_and(|r| r > 0) && f.patch.is_none() && !f.binary {
+                println!("{}: only #: reference lines changed", f.path);
+                continue;
+            }
             match &f.patch {
                 Some(p) => print!("{p}"),
                 None => println!("Binary file {} differs", f.path),

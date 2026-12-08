@@ -21,12 +21,28 @@ use serde_json::json;
 use hx_engine::Side;
 
 const AGENT_GUIDE: &str = "\
+Start here (each replaces many grep/cat calls):
+  hx explore <words...>       a map of the code for a task: best-matching definitions with
+                              their source, callers, related tests and docs, in one answer
+  hx precedent <file>::<name> the past change that last extended that code, trimmed to the
+                              parts related to it: copy how the project did it last time
 Reading code (fewer tokens than grep/cat):
+  hx code <t1> <t2> ...       definitions' source: <file>::<name>, <file>:<line> or <name>;
+                              pass several targets at once
   hx grep <regex> [path...]   hits grouped by the function/class they are in (-w word, -i, -F literal)
   hx symbols <file> [-g text] outline: every definition with its line range
-  hx code <file>::<name>      one definition's source (also <file>:<line>, or just <name>)
-  Big files: outline or grep first, then hx code; read whole files only when small.
+  Big files: never read them whole; explore, grep or symbols first, then hx code.
 Changing code:
+  hx edit <<'EOF'             make ALL edits in one call, anchored to definitions; all or
+  @@ insert-after <file>::<name>     nothing, keeps line endings. Ops: create <file>,
+  <new lines>                        append <file>, replace|insert-after|insert-before|
+  @@ change <file>::<name>           delete <file>::<name>, change <file>[::<name>] with
+  <<<                                <<< old === new >>> blocks (old must occur once)
+  <old lines>
+  ===
+  <new lines>
+  >>>
+  EOF
   hx status                   changed files and the symbols changed in each
   hx diff [path...]           diff vs the last change (--stat for a summary, -s <symbol>)
   hx commit -m \"msg\"          record every change in the working copy (no staging step)
@@ -169,6 +185,47 @@ enum Cmd {
         /// Hits shown at most per file.
         #[arg(long, default_value_t = 25)]
         per_file: usize,
+        /// Accepted for grep habits; line numbers, recursion, extended
+        /// regexes and file names are always on.
+        #[arg(short = 'n', hide = true, action = clap::ArgAction::Count)]
+        _n: u8,
+        #[arg(short = 'r', hide = true, action = clap::ArgAction::Count)]
+        _rr: u8,
+        #[arg(short = 'E', hide = true, action = clap::ArgAction::Count)]
+        _e: u8,
+        #[arg(short = 'H', hide = true, action = clap::ArgAction::Count)]
+        _h: u8,
+        #[arg(short = 'R', hide = true, action = clap::ArgAction::Count)]
+        _r: u8,
+    },
+    /// Map the code for a task: best-matching definitions with source,
+    /// callers, related tests and docs.
+    Explore {
+        /// Words describing the task (names, concepts).
+        #[arg(required = true)]
+        terms: Vec<String>,
+        /// Only look under these paths (repeatable).
+        #[arg(long = "in", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Output size in tokens.
+        #[arg(long, default_value_t = 8000)]
+        budget: usize,
+    },
+    /// The past change that last extended FILE::NAME, trimmed to the parts
+    /// related to it.
+    Precedent {
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Output size in tokens (per target).
+        #[arg(long, default_value_t = 6000)]
+        budget: usize,
+    },
+    /// Apply a batch of symbol-anchored edits from stdin (or -f), all or
+    /// nothing. See `hx --help` for the format.
+    Edit {
+        /// Read the script from this file instead of stdin.
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
     },
     /// Print one definition's source: FILE::NAME, FILE:LINE or NAME.
     Code {
@@ -823,12 +880,48 @@ fn run(cli: Cli) -> Result<()> {
             ops::daemon_cmd(&repo, &action, json)?;
         }
 
-        Cmd::Grep { pattern, paths, ignore_case, word, fixed, max, per_file } => {
+        Cmd::Grep { pattern, paths, ignore_case, word, fixed, max, per_file, .. } => {
             let repo = open()?;
             let paths = paths.iter().map(|p| hx_engine::repo_rel(&repo, p)).collect::<Result<Vec<_>>>()?;
             let opts = hx_engine::nav::GrepOpts { pattern, paths, ignore_case, word, fixed, max, per_file };
             let out = hx_engine::nav::grep(&repo, &opts)?;
             emit(json, serde_json::to_value(&out)?, || hx_engine::nav::grep_text(&out));
+        }
+
+        Cmd::Explore { terms, paths, budget } => {
+            let repo = open()?;
+            let paths = paths.iter().map(|p| hx_engine::repo_rel(&repo, p)).collect::<Result<Vec<_>>>()?;
+            let terms = terms.iter().flat_map(|t| t.split([',', ' '])).filter(|t| !t.is_empty()).map(str::to_string).collect();
+            let out = hx_engine::explore::explore(&repo, &hx_engine::explore::ExploreOpts { terms, paths, budget })?;
+            emit(json, json!({ "text": out }), || out.clone());
+        }
+
+        Cmd::Precedent { targets, budget } => {
+            let repo = open()?;
+            let Some(tip) = repo.head()?.id else { anyhow::bail!("no changes yet") };
+            let mut parts = Vec::new();
+            for t in &targets {
+                let Some((f, name)) = t.split_once("::") else { anyhow::bail!("{t}: expected <file>::<name>") };
+                let f = hx_engine::repo_rel(&repo, f)?;
+                parts.push(hx_engine::precedent::precedent(&repo, tip, &f, name, budget)?);
+            }
+            let out = parts.join("\n\n");
+            emit(json, json!({ "text": out }), || out.clone());
+        }
+
+        Cmd::Edit { file } => {
+            let repo = open()?;
+            let script = match file {
+                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+                None => {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    s
+                }
+            };
+            let ops = hx_engine::edit::parse(&script, |p| hx_engine::repo_rel(&repo, p))?;
+            let out = hx_engine::edit::apply(&repo, &ops)?;
+            emit(json, serde_json::to_value(&out)?, || hx_engine::edit::text(&out));
         }
 
         Cmd::Code { targets, max_lines } => {
