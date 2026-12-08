@@ -2,7 +2,7 @@
 
 > A version-control layer built for agents first, with a visual cockpit for humans.
 
-Status: **phase 1 done** (2026-12-08). See §8 for what is implemented.
+Status: **phase 2 done** (2026-12-08). See §8 for what is implemented.
 
 ---
 
@@ -134,7 +134,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 |---|---|
 | 0 ✅ | Repo scaffold, Rust workspace, this doc agreed (CI still to add) |
 | 1 ✅ | Object store + change model, `hx` status/diff/commit/log with `--json`, symbol-level `status`/`diff` (tree-sitter), git import/export bridge |
-| 2 | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
+| 2 ✅ | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
 | 3 | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
 | 4 | Agent coordination: leases, lanes, marks/resume, MCP server |
 | 5 | Semantic (AST) merge + hx patch format |
@@ -148,21 +148,23 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
 | 4 | Studio shell | **Tauri desktop app** |
 
-## 8. Implemented (phase 0–1)
+## 8. Implemented (phases 0–2)
 
 | Crate | Contents |
 |---|---|
-| `hx-core` | BLAKE3 object store (zstd on disk, ids over uncompressed bytes); trees (sorted JSON, deterministic); changes with stable k–z `change_id` that survives `--amend`; refs/branches/HEAD; rev syntax (`@`, `@~N`, branch, hex prefix, change-id prefix); working-copy scan honoring `.gitignore` + `.hacxignore`; `eol` policy (keep / lf) |
+| `hx-core` | Stat cache (`.hacx/index`: size + mtime → id, racy-mtime safe); BLAKE3 object store (zstd on disk, ids over uncompressed bytes); trees (sorted JSON, deterministic); changes with stable k–z `change_id` that survives `--amend`; refs/branches/HEAD; rev syntax (`@`, `@~N`, branch, hex prefix, change-id prefix); working-copy scan honoring `.gitignore` + `.hacxignore`; `eol` policy (keep / lf) |
 | `hx-symbols` | tree-sitter tag queries for 17 languages (C, C++, C#, Go, Java, JS, TS, TSX, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, Swift); qualified names (`Parser::parse`, `net::Socket`); symbol diff that ignores moves and doesn't flag a class when only its methods changed |
 | `hx-git` | `git import` / `git export` through the `git` binary; incremental and SHA-preserving via `.hacx/git/map`; change id + intent in `Hacx-Change-Id` / `Hacx-Intent` trailers; adopts `eol=lf` when git uses autocrlf; adds `/.hacx/` to `.git/info/exclude`; refreshes git's index after exporting to the checked-out branch |
-| `hx-cli` | `init status diff commit log show symbols branch config git store cat`, all with `--json` |
-| `hxd` | placeholder |
+| `hx-cli` | `init status diff commit log show origin why symbols branch config git daemon store cat`, all with `--json` |
+| `hx-engine` | Logic shared by CLI and daemon: status/diff reports, commit, line origin (blame, first-parent, maps working-copy lines too), symbol history (`why`) |
+| `hxd` | Local daemon: HTTP JSON API + WebSocket `/api/events` on 127.0.0.1; token in `.hacx/daemon.json` + loopback Host check; file watcher (150 ms debounce) pushing `files_changed` (with symbol status vs HEAD) and `head_changed` |
 
 Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git status` after import, export of a new hx change lands on top of the original git SHA.
 
 **Known gaps** (next phases):
-- `status` re-hashes every file; needs a stat cache (mtime/size → id), ideally kept warm by `hxd`.
 - No rename detection (file or symbol); renames show as delete + add.
 - No checkout/switch, no merge (merge changes only arrive via git import).
 - Symbol tier B (LSP call graphs) not started; C/C++ headers always parse as C++.
 - Windows has no exec bit: it is inherited from the last change.
+- `origin` follows first parents only and stops at renames; `why` without `--file` diffs every changed file per change (slow on long histories until hxd keeps a symbol index).
+- `hxd` has no auto-start yet; Studio (phase 3) will launch it.

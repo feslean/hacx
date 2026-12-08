@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git"]
+members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine"]
 
 [workspace.package]
 version = "0.0.1"
@@ -21,3 +21,4 @@ ignore = "0.4"
 similar = "2"
 hx-symbols = { path = "crates/hx-symbols" }
 hx-git = { path = "crates/hx-git" }
+hx-engine = { path = "crates/hx-engine" }

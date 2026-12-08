@@ -38,11 +38,9 @@ pub fn read_file(repo: &Repo, rel: &str) -> Result<Vec<u8>> {
     Ok(normalize(repo.config().eol, fs::read(repo.root().join(rel))?))
 }
 
-/// Scan the working copy. With `store`, blobs are written to the object store
-/// (needed for commit); otherwise ids are only computed (status/diff).
-pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
-    let root = repo.root();
-    let walker = ignore::WalkBuilder::new(root)
+/// Walker over working-copy files, honoring ignore files.
+fn walker(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_exclude(false)
@@ -54,8 +52,16 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
             let n = e.file_name();
             !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && (n == ".git" || n == ".hacx"))
         })
-        .build();
+        .build()
+}
 
+/// Scan the working copy. With `store`, blobs are written to the object store
+/// (needed for commit); otherwise ids are only computed (status/diff).
+///
+/// Files whose size and mtime match the stat cache (`.hacx/index`) are not
+/// re-read, so repeated scans cost roughly one `stat` per file.
+pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
+    let root = repo.root();
     // Filesystems without an exec bit (Windows) keep the flag from the last change.
     let inherited: FlatTree = if cfg!(unix) {
         FlatTree::new()
@@ -66,8 +72,10 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
         }
     };
 
+    let old_cache = StatCache::load(repo);
+    let mut new_cache = StatCache::new(repo.config().eol);
     let mut out = FlatTree::new();
-    for entry in walker {
+    for entry in walker(root) {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue, // unreadable entries are skipped, like git
@@ -76,12 +84,78 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
             continue;
         }
         let Some(rel) = rel_path(root, entry.path()) else { continue };
-        let data = normalize(repo.config().eol, fs::read(entry.path())?);
-        let id = if store { repo.put(ObjectKind::Blob, &data)? } else { object::encode(ObjectKind::Blob, &data).0 };
+        let meta = entry.metadata().ok();
+        let stat = meta.as_ref().map(|m| (m.len(), mtime_ns(m)));
+        let cached = stat.and_then(|(size, mtime)| old_cache.lookup(&rel, size, mtime));
+        let id = match cached {
+            Some(id) if !store || repo.has(id) => id,
+            _ => {
+                let data = normalize(repo.config().eol, fs::read(entry.path())?);
+                if store { repo.put(ObjectKind::Blob, &data)? } else { object::encode(ObjectKind::Blob, &data).0 }
+            }
+        };
+        if let Some((size, mtime)) = stat {
+            new_cache.entries.insert(rel.clone(), CacheEntry { size, mtime_ns: mtime, id });
+        }
         let exec = is_exec(entry.path()) || inherited.get(&rel).is_some_and(|e| e.exec);
         out.insert(rel, FileEntry { id, exec });
     }
+    if new_cache.entries != old_cache.entries || old_cache.eol != new_cache.eol {
+        // Best effort: a failed cache write only costs speed next time.
+        let _ = new_cache.save(repo);
+    }
     Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CacheEntry {
+    size: u64,
+    mtime_ns: u128,
+    id: ObjectId,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StatCache {
+    eol: Eol,
+    /// When the cache was written. Entries modified within RACY_NS of this
+    /// moment are not trusted: the file may have changed again in the same
+    /// mtime tick ("racy git" problem).
+    written_ns: u128,
+    entries: std::collections::BTreeMap<String, CacheEntry>,
+}
+
+const RACY_NS: u128 = 2_000_000_000;
+
+impl StatCache {
+    fn new(eol: Eol) -> StatCache {
+        StatCache { eol, written_ns: 0, entries: Default::default() }
+    }
+
+    fn path(repo: &Repo) -> std::path::PathBuf {
+        repo.hacx_dir().join("index")
+    }
+
+    fn load(repo: &Repo) -> StatCache {
+        fs::read(Self::path(repo))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<StatCache>(&b).ok())
+            .filter(|c| c.eol == repo.config().eol)
+            .unwrap_or_else(|| StatCache::new(repo.config().eol))
+    }
+
+    fn lookup(&self, path: &str, size: u64, mtime_ns: u128) -> Option<ObjectId> {
+        let e = self.entries.get(path)?;
+        (e.size == size && e.mtime_ns == mtime_ns && mtime_ns + RACY_NS < self.written_ns).then_some(e.id)
+    }
+
+    fn save(&mut self, repo: &Repo) -> Result<()> {
+        self.written_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        crate::repo::write_atomic(&Self::path(repo), &serde_json::to_vec(self)?)
+    }
+}
+
+fn mtime_ns(m: &fs::Metadata) -> u128 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
 fn rel_path(root: &Path, p: &Path) -> Option<String> {
@@ -198,6 +272,7 @@ mod tests {
         fs::write(tmp.path().join("skip.log"), "no").unwrap();
         fs::write(tmp.path().join(".gitignore"), "*.log\n").unwrap();
         let flat = scan(&repo, true).unwrap();
+        assert_eq!(scan(&repo, false).unwrap(), flat); // second scan via cache
         let keys: Vec<_> = flat.keys().cloned().collect();
         assert_eq!(keys, vec![".gitignore", "src/a.txt"]);
         assert_eq!(repo.get(flat["src/a.txt"].id).unwrap().1, b"l1\nl2\n");

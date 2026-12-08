@@ -73,6 +73,22 @@ pub fn read_entries(repo: &Repo, id: ObjectId) -> Result<Vec<TreeEntry>> {
     Ok(serde_json::from_slice(&repo.get_kind(id, ObjectKind::Tree)?)?)
 }
 
+/// Find one file in a tree without loading the whole tree.
+pub fn lookup(repo: &Repo, root: ObjectId, path: &str) -> Result<Option<FileEntry>> {
+    let mut id = root;
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        let Some(e) = read_entries(repo, id)?.into_iter().find(|e| e.name == part) else { return Ok(None) };
+        match (e.kind, last) {
+            (EntryKind::File, true) => return Ok(Some(FileEntry { id: e.id, exec: e.exec })),
+            (EntryKind::Dir, false) => id = e.id,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Load a tree recursively into a flat map.
 pub fn read_flat(repo: &Repo, id: ObjectId) -> Result<FlatTree> {
     let mut out = FlatTree::new();
@@ -110,5 +126,8 @@ mod tests {
         let t1 = write_flat(&repo, &flat).unwrap();
         assert_eq!(read_flat(&repo, t1).unwrap(), flat);
         assert_eq!(write_flat(&repo, &flat).unwrap(), t1);
+        assert_eq!(lookup(&repo, t1, "src/util/mod.rs").unwrap().unwrap().id, b);
+        assert!(lookup(&repo, t1, "src/util").unwrap().is_none());
+        assert!(lookup(&repo, t1, "nope.rs").unwrap().is_none());
     }
 }

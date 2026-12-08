@@ -1,79 +1,11 @@
-//! Command implementations shared by several subcommands.
+//! Text/JSON rendering for CLI commands; logic lives in `hx-engine`.
 
-use std::path::{Component, PathBuf};
-
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use hx_core::change::{self, Change};
-use hx_core::worktree::{self, FileStatus};
-use hx_core::{FlatTree, ObjectId, ObjectKind, Repo, tree};
-use hx_symbols::SymbolChange;
+use hx_core::{ObjectId, Repo, tree, worktree};
+use hx_engine::{FileReport, Side, change_report, flat_at, format_date, report, symbol_matches, symbol_patch};
 use serde::Serialize;
 use serde_json::json;
-
-/// One side of a comparison: a stored snapshot or the working copy.
-pub enum Side<'a> {
-    Tree(&'a FlatTree),
-    Work(&'a FlatTree),
-}
-
-impl Side<'_> {
-    fn flat(&self) -> &FlatTree {
-        match self {
-            Side::Tree(f) | Side::Work(f) => f,
-        }
-    }
-
-    fn read(&self, repo: &Repo, path: &str) -> Result<Option<Vec<u8>>> {
-        match self {
-            Side::Tree(f) => match f.get(path) {
-                Some(e) => Ok(Some(repo.get_kind(e.id, ObjectKind::Blob)?)),
-                None => Ok(None),
-            },
-            Side::Work(f) => {
-                if f.contains_key(path) {
-                    Ok(Some(worktree::read_file(repo, path)?))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct FileReport {
-    pub path: String,
-    pub status: FileStatus,
-    pub added: usize,
-    pub removed: usize,
-    pub binary: bool,
-    /// None when the language has no symbol support.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub symbols: Option<Vec<SymbolChange>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub patch: Option<String>,
-}
-
-pub fn flat_at(repo: &Repo, id: Option<ObjectId>) -> Result<FlatTree> {
-    match id {
-        Some(id) => Ok(tree::read_flat(repo, Change::load(repo, id)?.tree)?),
-        None => Ok(FlatTree::new()),
-    }
-}
-
-pub fn report(repo: &Repo, old: &Side, new: &Side, symbols: bool) -> Result<Vec<FileReport>> {
-    let mut out = Vec::new();
-    for fc in worktree::compare(old.flat(), new.flat()) {
-        let o = old.read(repo, &fc.path)?;
-        let n = new.read(repo, &fc.path)?;
-        let (ob, nb) = (o.as_deref().unwrap_or(b""), n.as_deref().unwrap_or(b""));
-        let binary = ob.contains(&0) || nb.contains(&0);
-        let (added, removed) = if binary { (0, 0) } else { worktree::line_stats(ob, nb) };
-        let syms = if symbols && !binary { hx_symbols::diff(&fc.path, o.as_deref(), n.as_deref()) } else { None };
-        out.push(FileReport { path: fc.path, status: fc.status, added, removed, binary, symbols: syms, patch: None });
-    }
-    Ok(out)
-}
 
 pub fn print_reports(files: &[FileReport]) {
     let width = files.iter().map(|f| f.path.len()).max().unwrap_or(0).min(60);
@@ -116,92 +48,6 @@ pub fn diff_cmd(repo: &Repo, old: &Side, new: &Side, symbol: Option<&str>, stat:
     Ok(())
 }
 
-pub fn symbol_matches(path: &str, q: &str) -> bool {
-    path == q || path.ends_with(&format!("::{q}")) || path.ends_with(&format!(".{q}"))
-}
-
-/// Diff of just one symbol's source between two versions of a file.
-fn symbol_patch(path: &str, old: &[u8], new: &[u8], q: &str, context: usize) -> Option<String> {
-    let pick = |src: &[u8]| -> (Vec<u8>, Option<String>) {
-        let syms = hx_symbols::extract(path, src).unwrap_or_default();
-        match syms.iter().find(|s| symbol_matches(&s.path, q)) {
-            Some(s) => (src[s.start_byte..s.end_byte].to_vec(), Some(s.path.clone())),
-            None => (Vec::new(), None),
-        }
-    };
-    let (o, op) = pick(old);
-    let (n, np) = pick(new);
-    let name = np.or(op).unwrap_or_else(|| q.to_string());
-    worktree::unified_diff(&format!("{path}::{name}"), &o, &n, context)
-}
-
-#[derive(Serialize)]
-pub struct CommitOut {
-    pub id: ObjectId,
-    pub change_id: String,
-    pub parents: Vec<ObjectId>,
-    pub files: usize,
-    pub symbols: usize,
-}
-
-pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: Option<String>, amend: bool) -> Result<CommitOut> {
-    let head = repo.head()?;
-    let prev = match head.id {
-        Some(id) => Some(Change::load(repo, id)?),
-        None => None,
-    };
-    let (parents, change_id, base) = if amend {
-        let p = prev.as_ref().context("nothing to amend")?;
-        let base = flat_at(repo, p.parents.first().copied())?;
-        (p.parents.clone(), p.change_id.clone(), base)
-    } else {
-        (head.id.into_iter().collect(), change::new_change_id(), flat_at(repo, head.id)?)
-    };
-
-    let work = worktree::scan(repo, true)?;
-    let tree_id = tree::write_flat(repo, &work)?;
-    if !amend && prev.as_ref().is_some_and(|p| p.tree == tree_id) {
-        bail!("nothing to commit (working copy matches {})", head.id.unwrap().short());
-    }
-    let files = report(repo, &Side::Tree(&base), &Side::Tree(&work), true)?;
-    let symbols = files.iter().map(|f| f.symbols.as_ref().map_or(0, Vec::len)).sum();
-
-    let (timestamp, tz_offset) = change::now();
-    let c = Change {
-        change_id,
-        parents: parents.clone(),
-        tree: tree_id,
-        author: resolve_author(repo, author),
-        timestamp,
-        tz_offset,
-        message: if message.ends_with('\n') { message } else { message + "\n" },
-        intent,
-    };
-    let id = c.store(repo)?;
-    repo.update_head(id)?;
-    Ok(CommitOut { id, change_id: c.change_id, parents, files: files.len(), symbols })
-}
-
-fn resolve_author(repo: &Repo, explicit: Option<String>) -> String {
-    if let Some(a) = explicit.or_else(|| std::env::var("HX_AUTHOR").ok()).or_else(|| repo.config().user.clone()) {
-        return a;
-    }
-    let git = |k: &str| {
-        std::process::Command::new("git")
-            .args(["config", "--get", k])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    match (git("user.name"), git("user.email")) {
-        (Some(n), Some(e)) => format!("{n} <{e}>"),
-        (Some(n), None) => n,
-        _ => std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "unknown".into()),
-    }
-}
-
 #[derive(Serialize)]
 struct LogEntry<'a> {
     id: ObjectId,
@@ -215,12 +61,6 @@ struct LogEntry<'a> {
     intent: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<Vec<FileReport>>,
-}
-
-fn change_report(repo: &Repo, c: &Change) -> Result<Vec<FileReport>> {
-    let old = flat_at(repo, c.parents.first().copied())?;
-    let new = tree::read_flat(repo, c.tree)?;
-    report(repo, &Side::Tree(&old), &Side::Tree(&new), true)
 }
 
 pub fn log_cmd(repo: &Repo, tip: ObjectId, limit: Option<usize>, symbols: bool, symbol: Option<&str>, json: bool) -> Result<()> {
@@ -317,59 +157,162 @@ pub fn show_cmd(repo: &Repo, id: ObjectId, stat: bool, json: bool) -> Result<()>
     Ok(())
 }
 
-/// Path argument (relative to cwd) → repo-relative `/` path.
-pub fn repo_rel(repo: &Repo, p: &str) -> Result<String> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
-    let root = repo.root().canonicalize()?;
-    let mut abs = PathBuf::new();
-    for c in cwd.join(p).components() {
-        match c {
-            Component::ParentDir => {
-                abs.pop();
-            }
-            Component::CurDir => {}
-            other => abs.push(other),
-        }
-    }
-    let rel = abs.strip_prefix(&root).with_context(|| format!("{p} is outside the repository"))?;
-    Ok(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
-}
-
-/// Drop the Windows verbatim prefix (`\\?\`) that `canonicalize` adds.
-pub fn display_path(p: PathBuf) -> PathBuf {
-    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(s) if !s.starts_with("UNC") => PathBuf::from(s),
-        _ => p,
-    }
-}
-
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).collect::<String>() + "…" }
 }
 
-/// Unix seconds → "YYYY-MM-DD HH:MM" (civil calendar, no tz database).
-pub fn format_date(t: i64) -> String {
-    let days = t.div_euclid(86_400);
-    let secs = t.rem_euclid(86_400);
-    // Howard Hinnant's days_from_civil inverse.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+pub fn origin_cmd(repo: &Repo, target: &str, at: Option<&str>, json: bool) -> Result<()> {
+    use hx_engine::blame::{self, Start};
+    // Split "path:line" / "path:a-b"; a bare "C:\..." drive colon is left alone.
+    let (path, range) = match target.rsplit_once(':') {
+        Some((p, r)) if !r.is_empty() && r.chars().all(|c| c.is_ascii_digit() || c == '-') => {
+            let (a, b) = match r.split_once('-') {
+                Some((a, b)) => (a.parse()?, b.parse()?),
+                None => {
+                    let n: usize = r.parse()?;
+                    (n, n)
+                }
+            };
+            (p, Some((a, b)))
+        }
+        _ => (target, None),
+    };
+    let path = hx_engine::repo_rel(repo, path)?;
+    let start = match at {
+        Some(r) => Start::Change(hx_core::rev::resolve(repo, r)?),
+        None => Start::WorkingCopy,
+    };
+    let text = match &start {
+        Start::Change(id) => {
+            let c = Change::load(repo, *id)?;
+            let e = hx_core::tree::lookup(repo, c.tree, &path)?.ok_or_else(|| anyhow::anyhow!("{path} not in revision"))?;
+            repo.get_kind(e.id, hx_core::ObjectKind::Blob)?
+        }
+        Start::WorkingCopy => worktree::read_file(repo, &path)?,
+    };
+    let mut lines = blame::blame(repo, &path, start)?;
+    if let Some((a, b)) = range {
+        lines.retain(|o| o.line >= a && o.line <= b);
+    }
+    // Which symbol each line sits in (innermost).
+    let syms = hx_symbols::extract(&path, &text).unwrap_or_default();
+    let symbol_at = |line: usize| {
+        syms.iter().filter(|s| s.start_line <= line && line <= s.end_line).min_by_key(|s| s.end_line - s.start_line).map(|s| s.path.clone())
+    };
+    let mut meta: std::collections::BTreeMap<ObjectId, (Change, Option<String>)> = Default::default();
+    for o in &lines {
+        if let Some(id) = o.change {
+            if !meta.contains_key(&id) {
+                meta.insert(id, (Change::load(repo, id)?, hx_git::git_sha_for(repo, id)?));
+            }
+        }
+    }
+    if json {
+        let ls: Vec<_> = lines.iter().map(|o| json!({ "line": o.line, "change": o.change, "orig_line": o.orig_line, "symbol": symbol_at(o.line) })).collect();
+        let cs: serde_json::Map<String, serde_json::Value> = meta
+            .iter()
+            .map(|(id, (c, g))| (id.to_hex(), json!({ "change_id": c.change_id, "author": c.author, "timestamp": c.timestamp, "summary": c.summary(), "intent": c.intent, "git": g })))
+            .collect();
+        println!("{}", json!({ "path": path, "lines": ls, "changes": cs }));
+        return Ok(());
+    }
+    let src = String::from_utf8_lossy(&text);
+    let src_lines: Vec<&str> = src.lines().collect();
+    let detailed = lines.len() <= 5;
+    for o in &lines {
+        let code = src_lines.get(o.line - 1).copied().unwrap_or("");
+        match o.change.and_then(|id| meta.get(&id).map(|m| (id, m))) {
+            Some((id, (c, g))) => {
+                let who = c.author.split(" <").next().unwrap_or(&c.author);
+                println!("{:>5} {} {} {:<12} | {code}", o.line, id.short(), &format_date(c.timestamp)[..10], truncate(who, 12));
+                if detailed {
+                    println!("      {} ({}){}", c.summary(), &c.change_id[..12], g.as_ref().map(|g| format!(" git {}", &g[..12])).unwrap_or_default());
+                    if let Some(i) = &c.intent {
+                        println!("      intent: {i}");
+                    }
+                    if let Some(s) = symbol_at(o.line) {
+                        println!("      in: {s}");
+                    }
+                }
+            }
+            None => println!("{:>5} {:<12} {:<10} {:<12} | {code}", o.line, "uncommitted", "", ""),
+        }
+    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn dates() {
-        assert_eq!(super::format_date(0), "1970-01-01 00:00");
-        assert_eq!(super::format_date(1_765_065_600), "2025-12-07 00:00");
+pub fn why_print(_repo: &Repo, symbol: &str, ev: &[hx_engine::history::SymbolEvent], json: bool) -> Result<()> {
+    if json {
+        println!("{}", json!({ "symbol": symbol, "events": ev }));
+        return Ok(());
     }
+    if ev.is_empty() {
+        println!("no changes touched {symbol}");
+    }
+    for e in ev {
+        let who = e.author.split(" <").next().unwrap_or(&e.author);
+        println!(
+            "{} {} {} {:<14} {} {} {}  {}",
+            e.id.short(),
+            &e.change_id[..12],
+            &format_date(e.timestamp)[..10],
+            truncate(who, 14),
+            e.status.sigil(),
+            e.symbol,
+            e.file,
+            e.summary
+        );
+        if let Some(i) = &e.intent {
+            println!("    intent: {i}");
+        }
+    }
+    Ok(())
+}
+
+pub fn daemon_cmd(repo: &Repo, action: &str, json: bool) -> Result<()> {
+    use std::io::{Read, Write};
+    let path = repo.hacx_dir().join("daemon.json");
+    let info: Option<serde_json::Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(info) = info else {
+        if json {
+            println!("{}", json!({ "running": false }));
+        } else {
+            println!("not running (start it with `hxd`)");
+        }
+        return Ok(());
+    };
+    let port = info["port"].as_u64().unwrap_or(0) as u16;
+    let token = info["token"].as_str().unwrap_or("");
+    let request = |method: &str, route: &str| -> Option<String> {
+        let mut s = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_millis(500)).ok()?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+        write!(s, "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Hacx-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).ok()?;
+        out.split_once("\r\n\r\n").map(|(_, body)| body.to_string())
+    };
+    match action {
+        "stop" => {
+            let ok = request("POST", "/api/shutdown").is_some();
+            if !ok {
+                let _ = std::fs::remove_file(&path); // stale file
+            }
+            if json {
+                println!("{}", json!({ "stopped": ok }));
+            } else {
+                println!("{}", if ok { "stopped" } else { "was not running (removed stale daemon.json)" });
+            }
+        }
+        _ => {
+            let alive = request("GET", "/api/info").is_some();
+            if json {
+                println!("{}", json!({ "running": alive, "pid": info["pid"], "port": port, "url": format!("http://127.0.0.1:{port}") }));
+            } else if alive {
+                println!("running: pid {} at http://127.0.0.1:{port}", info["pid"]);
+            } else {
+                println!("not running (stale daemon.json for pid {})", info["pid"]);
+            }
+        }
+    }
+    Ok(())
 }

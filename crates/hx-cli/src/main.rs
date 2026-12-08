@@ -14,7 +14,7 @@ use hx_core::change::Change;
 use hx_core::{Eol, ObjectKind, Repo, rev};
 use serde_json::json;
 
-use ops::Side;
+use hx_engine::Side;
 
 #[derive(Parser)]
 #[command(name = "hx", version, about = "hacx: version control for humans and agents")]
@@ -86,6 +86,29 @@ enum Cmd {
         rev: String,
         #[arg(long)]
         stat: bool,
+    },
+    /// Which change last touched a line (or every line) of a file.
+    Origin {
+        /// `path` or `path:line` or `path:start-end`.
+        target: String,
+        /// Start from this revision instead of the working copy.
+        #[arg(long, short)]
+        rev: Option<String>,
+    },
+    /// Every change that touched a symbol, with intents.
+    Why {
+        /// Qualified (`Parser::parse`) or bare (`parse`) symbol name.
+        symbol: String,
+        /// Only look in this file (much faster on long histories).
+        #[arg(long, short)]
+        file: Option<String>,
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+    },
+    /// Inspect or stop the running daemon (start it with `hxd`).
+    Daemon {
+        #[arg(value_parser = ["status", "stop"], default_value = "status")]
+        action: String,
     },
     /// List the symbols defined in a file.
     Symbols {
@@ -163,16 +186,16 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Init { path } => {
             std::fs::create_dir_all(&path)?;
             let repo = Repo::init(&path)?;
-            let root = ops::display_path(repo.root().canonicalize()?);
+            let root = hx_engine::display_path(repo.root().canonicalize()?);
             emit(json, json!({ "ok": true, "root": root }), || format!("initialized hacx repo in {}", root.display()));
         }
 
         Cmd::Status { no_symbols } => {
             let repo = open()?;
             let head = repo.head()?;
-            let base = ops::flat_at(&repo, head.id)?;
+            let base = hx_engine::flat_at(&repo, head.id)?;
             let work = hx_core::worktree::scan(&repo, false)?;
-            let files = ops::report(&repo, &Side::Tree(&base), &Side::Work(&work), !no_symbols)?;
+            let files = hx_engine::report(&repo, &Side::Tree(&base), &Side::Work(&work), !no_symbols)?;
             let summary = match head.id {
                 Some(id) => Some((id, Change::load(&repo, id)?)),
                 None => None,
@@ -207,18 +230,18 @@ fn run(cli: Cli) -> Result<()> {
             let (old_flat, new_side_flat);
             match revs.as_slice() {
                 [] => {
-                    old_flat = ops::flat_at(&repo, repo.head()?.id)?;
+                    old_flat = hx_engine::flat_at(&repo, repo.head()?.id)?;
                     work = hx_core::worktree::scan(&repo, false)?;
                     new_side_flat = None;
                 }
                 [a] => {
-                    old_flat = ops::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
+                    old_flat = hx_engine::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
                     work = hx_core::worktree::scan(&repo, false)?;
                     new_side_flat = None;
                 }
                 [a, b] => {
-                    old_flat = ops::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
-                    new_side_flat = Some(ops::flat_at(&repo, Some(rev::resolve(&repo, b)?))?);
+                    old_flat = hx_engine::flat_at(&repo, Some(rev::resolve(&repo, a)?))?;
+                    new_side_flat = Some(hx_engine::flat_at(&repo, Some(rev::resolve(&repo, b)?))?);
                     work = Default::default();
                 }
                 _ => bail!("diff takes at most two revisions"),
@@ -232,7 +255,7 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Commit { message, intent, author, amend } => {
             let mut repo = open()?;
-            let out = ops::commit(&mut repo, message, intent, author, amend)?;
+            let out = hx_engine::commit(&mut repo, message, intent, author, amend)?;
             emit(json, serde_json::to_value(&out)?, || {
                 format!(
                     "{} {} ({}) {} file(s){}",
@@ -260,12 +283,33 @@ fn run(cli: Cli) -> Result<()> {
             ops::show_cmd(&repo, id, stat, json)?;
         }
 
+        Cmd::Origin { target, rev: at } => {
+            let repo = open()?;
+            ops::origin_cmd(&repo, &target, at.as_deref(), json)?;
+        }
+
+        Cmd::Why { symbol, file, limit } => {
+            let repo = open()?;
+            let Some(tip) = repo.head()?.id else {
+                emit(json, json!({ "events": [] }), || "no changes yet".into());
+                return Ok(());
+            };
+            let file = file.map(|f| hx_engine::repo_rel(&repo, &f)).transpose()?;
+            let ev = hx_engine::history::symbol_history(&repo, tip, &symbol, file.as_deref(), limit)?;
+            ops::why_print(&repo, &symbol, &ev, json)?;
+        }
+
+        Cmd::Daemon { action } => {
+            let repo = open()?;
+            ops::daemon_cmd(&repo, &action, json)?;
+        }
+
         Cmd::Symbols { file, rev: at } => {
             let repo = open()?;
-            let file = ops::repo_rel(&repo, &file)?;
+            let file = hx_engine::repo_rel(&repo, &file)?;
             let data = match at {
                 Some(r) => {
-                    let flat = ops::flat_at(&repo, Some(rev::resolve(&repo, &r)?))?;
+                    let flat = hx_engine::flat_at(&repo, Some(rev::resolve(&repo, &r)?))?;
                     let e = flat.get(&file).with_context(|| format!("{file} not in {r}"))?;
                     repo.get_kind(e.id, ObjectKind::Blob)?
                 }

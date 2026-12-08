@@ -1,13 +1,123 @@
-//! `hxd` — hacx daemon (phase 2): symbol index, leases, file watching,
-//! WebSocket events for Studio and an MCP server for agents.
+//! `hxd` — the hacx daemon.
 //!
-//! Phase 0: only verifies it can open the repository.
+//! Serves a local HTTP + WebSocket API for hacx Studio and agents, and
+//! watches the working copy to push live, symbol-level change events.
+//!
+//! Security: binds to 127.0.0.1 only; every request needs the random token
+//! written to `.hacx/daemon.json` (header `X-Hacx-Token` or `?token=`), and
+//! the Host header must be a loopback name — this blocks other local web
+//! pages and DNS-rebinding attacks from reading the repository.
 
-use anyhow::Result;
+mod api;
+mod watch;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
 use hx_core::Repo;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, broadcast};
 
-fn main() -> Result<()> {
-    let repo = Repo::discover(std::env::current_dir()?)?;
-    println!("hxd: repository at {} (daemon not implemented yet)", repo.root().display());
+#[derive(Parser)]
+#[command(name = "hxd", version, about = "hacx daemon")]
+struct Args {
+    /// Repository path (default: discover from the current directory).
+    #[arg(long)]
+    repo: Option<PathBuf>,
+    /// Port on 127.0.0.1 (default: pick a free one).
+    #[arg(long, default_value_t = 0)]
+    port: u16,
+}
+
+/// Contents of `.hacx/daemon.json`, read by `hx daemon` and Studio.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+    pub started: u64,
+}
+
+pub struct AppState {
+    pub root: PathBuf,
+    pub token: String,
+    pub port: u16,
+    pub events: broadcast::Sender<String>,
+    pub shutdown: Notify,
+}
+
+impl AppState {
+    pub fn repo(&self) -> Result<Repo> {
+        Ok(Repo::discover(&self.root)?)
+    }
+}
+
+fn new_token() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&std::process::id().to_le_bytes());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    h.update(&now.as_nanos().to_le_bytes());
+    // Mix in per-process randomness from the std hasher's random keys.
+    use std::hash::{BuildHasher, Hasher};
+    let mut sh = std::collections::hash_map::RandomState::new().build_hasher();
+    sh.write_u64(now.as_secs());
+    h.update(&sh.finish().to_le_bytes());
+    let mut sh2 = std::collections::hash_map::RandomState::new().build_hasher();
+    sh2.write_u32(std::process::id());
+    h.update(&sh2.finish().to_le_bytes());
+    h.finalize().to_hex()[..40].to_string()
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let start = match args.repo {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    let repo = Repo::discover(&start)?;
+    let root = repo.root().to_path_buf();
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port)))
+        .await
+        .context("binding 127.0.0.1")?;
+    let port = listener.local_addr()?.port();
+    let token = new_token();
+    let (events, _) = broadcast::channel(256);
+    let state = Arc::new(AppState { root: root.clone(), token: token.clone(), port, events, shutdown: Notify::new() });
+
+    let info_path = repo.hacx_dir().join("daemon.json");
+    let info = DaemonInfo {
+        pid: std::process::id(),
+        port,
+        token,
+        started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
+    };
+    std::fs::write(&info_path, serde_json::to_vec_pretty(&info)?)?;
+
+    let _watcher = watch::start(state.clone())?;
+    println!("hxd: serving {} on http://127.0.0.1:{port}", root.display());
+
+    let app = api::router(state.clone());
+    let st = state.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = st.shutdown.notified() => {}
+            }
+        })
+        .await?;
+
+    // Only remove the file if it is still ours.
+    if let Ok(cur) = std::fs::read(&info_path).map(|b| serde_json::from_slice::<DaemonInfo>(&b)) {
+        if cur.is_ok_and(|c| c.pid == std::process::id()) {
+            let _ = std::fs::remove_file(&info_path);
+        }
+    }
+    println!("hxd: stopped");
     Ok(())
 }

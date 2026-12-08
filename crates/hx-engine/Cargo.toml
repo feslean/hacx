@@ -1,0 +1,17 @@
+[package]
+name = "hx-engine"
+description = "hacx operations shared by CLI and daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hx-core.workspace = true
+hx-symbols.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
