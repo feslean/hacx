@@ -4,7 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { CSS2DObject, CSS2DRenderer } from "three/examples/jsm/renderers/CSS2DRenderer.js";
 import { dirColor, type Graph } from "../api";
 import type { Side } from "../mapModel";
-import { buildSystem, SUN, type Body, type Moon, type SysLink } from "../systemModel";
+import { buildSystem, SUN, WHOLE, type Body, type Moon, type SysLink } from "../systemModel";
 
 interface Props {
   graph: Graph;
@@ -36,6 +36,37 @@ function fibonacci(n: number, r: number): THREE.Vector3[] {
   return out;
 }
 
+/** A moon's (or a cut moon's body's) short name. */
+function moonName(id: string): string {
+  const [path, sym] = id.split("::");
+  return sym ? sym : (path.split("/").pop() ?? path);
+}
+
+/** Glass shell: clear in the middle, lit at the rim, faint latitude lines and a slow sweep. */
+const GLASS_VERT = `
+varying vec3 vN; varying vec3 vV; varying vec3 vP;
+void main() {
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vN = normalize(mat3(modelMatrix) * normal);
+  vV = normalize(cameraPosition - wp.xyz);
+  vP = position;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}`;
+const GLASS_FRAG = `
+uniform vec3 uColor; uniform float uGlow; uniform float uTime;
+varying vec3 vN; varying vec3 vV; varying vec3 vP;
+void main() {
+  vec3 n = normalize(vN); vec3 v = normalize(vV);
+  float rim = pow(1.0 - max(dot(n, v), 0.0), 2.2);
+  float lat = smoothstep(0.93, 1.0, abs(sin(vP.y * 9.0))) * 0.09;
+  float sweep = smoothstep(0.985, 1.0, sin(vP.y * 3.0 - uTime * 0.7)) * 0.16;
+  vec3 L = normalize(vec3(-0.45, 0.8, 0.4));
+  float spec = pow(max(dot(reflect(-L, n), v), 0.0), 40.0) * 0.5;
+  vec3 col = uColor * (0.35 + rim * 1.8 * uGlow) + vec3(spec + rim * 0.16);
+  float a = clamp(0.035 + rim * 0.8 * uGlow + (lat + sweep) * (1.0 - rim) + spec, 0.0, 1.0);
+  gl_FragColor = vec4(col, a);
+}`;
+
 interface Hover {
   x: number;
   y: number;
@@ -53,12 +84,13 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
   const sys = useMemo(() => buildSystem(graph, sun), [graph, sun]);
   const [hover, setHover] = useState<Hover | null>(null);
   const [picked, setPicked] = useState<Body | null>(null);
-  const [paused, setPaused] = useState(false);
-  const pausedRef = useRef(false);
-  pausedRef.current = paused;
+  const [pickedLink, setPickedLink] = useState<SysLink | null>(null);
+  const [still, setStill] = useState(() => localStorage.getItem("hacx.sys.still") === "1");
+  const stillRef = useRef(still);
+  stillRef.current = still;
   const resetRef = useRef<() => void>(() => {});
-  const handlers = useRef({ onOpen, onFocus, setPicked });
-  handlers.current = { onOpen, onFocus, setPicked };
+  const handlers = useRef({ onOpen, onFocus, setPicked, setPickedLink });
+  handlers.current = { onOpen, onFocus, setPicked, setPickedLink };
 
   useEffect(() => {
     const host = box.current;
@@ -67,6 +99,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
     const H = () => host.clientHeight || 600;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
     renderer.setSize(W(), H());
     host.appendChild(renderer.domElement);
@@ -103,20 +136,46 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x6b6b80, size: 1.4, sizeAttenuation: false, fog: false })));
     }
 
-    const glass = (c: THREE.Color, opacity: number) =>
-      new THREE.MeshStandardMaterial({
-        color: c,
-        emissive: c,
-        emissiveIntensity: 0.22,
+    const uTime = { value: 0 };
+    const shells = new Map<string, THREE.ShaderMaterial>(); // body id -> shell
+    const shell = (id: string, c: THREE.Color) => {
+      const m = new THREE.ShaderMaterial({
+        uniforms: { uColor: { value: c }, uGlow: { value: 1 }, uTime },
+        vertexShader: GLASS_VERT,
+        fragmentShader: GLASS_FRAG,
         transparent: true,
-        opacity,
-        roughness: 0.15,
-        metalness: 0.1,
         depthWrite: false,
-        side: THREE.DoubleSide,
       });
-    const rim = (c: THREE.Color) =>
-      new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.1, side: THREE.BackSide, blending: THREE.AdditiveBlending, depthWrite: false });
+      shells.set(id, m);
+      return m;
+    };
+    const glowTex = (() => {
+      const cv = document.createElement("canvas");
+      cv.width = cv.height = 128;
+      const g = cv.getContext("2d")!;
+      const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+      gr.addColorStop(0, "rgba(255,255,255,1)");
+      gr.addColorStop(0.22, "rgba(255,255,255,0.42)");
+      gr.addColorStop(0.55, "rgba(255,255,255,0.08)");
+      gr.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = gr;
+      g.fillRect(0, 0, 128, 128);
+      return new THREE.CanvasTexture(cv);
+    })();
+    const glow = (c: THREE.Color, size: number, opacity: number) => {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false }));
+      s.scale.setScalar(size);
+      return s;
+    };
+    /** A thin tilted ring around a body. */
+    const halo = (c: THREE.Color, r: number, tilt: number, opacity: number) => {
+      const m = new THREE.Mesh(
+        new THREE.RingGeometry(r * 1.3, r * 1.335, 128),
+        new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }),
+      );
+      m.rotation.set(Math.PI / 2 + tilt, 0, tilt * 0.6);
+      return m;
+    };
     const sphere = new THREE.SphereGeometry(1, 48, 32);
     const small = new THREE.SphereGeometry(1, 16, 12);
 
@@ -140,16 +199,21 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       fibonacci(moons.length, r).forEach((p, i) => {
         const m = moons[i];
         const size = scale * (0.45 + 0.75 * Math.sqrt(m.weight / maxW));
-        const mat = new THREE.MeshStandardMaterial({
-          color: m.role === "api" ? c.clone().lerp(new THREE.Color(0xffffff), 0.35) : c.clone().multiplyScalar(0.55),
-          emissive: c,
-          emissiveIntensity: m.role === "api" ? 0.7 : 0.2,
-          roughness: 0.35,
+        const api = m.role === "api";
+        const mat = new THREE.MeshBasicMaterial({
+          color: api ? c.clone().lerp(new THREE.Color(0xffffff), 0.55) : c.clone().multiplyScalar(0.5),
+          transparent: !api,
+          opacity: api ? 1 : 0.75,
         });
         const mesh = new THREE.Mesh(small, mat);
         mesh.scale.setScalar(size);
         mesh.position.copy(p);
         parent.add(mesh);
+        if (api) {
+          const g = glow(c, size * 4.2, 0.4);
+          g.position.copy(p);
+          parent.add(g);
+        }
         moonMeshes.push(mesh);
         anchor.set(m.id, mesh);
         info.set(mesh, { moon: m });
@@ -161,22 +225,29 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
     const R = Math.min(24, 10 + Math.sqrt(sys.sun.moons.length) * 1.1);
     const sunGroup = new THREE.Group();
     scene.add(sunGroup);
-    const sunMesh = new THREE.Mesh(sphere, glass(sunColor, 0.13));
+    const sunMesh = new THREE.Mesh(sphere, shell(SUN, sunColor));
     sunMesh.scale.setScalar(R);
     sunGroup.add(sunMesh);
-    const sunRim = new THREE.Mesh(sphere, rim(sunColor));
-    sunRim.scale.setScalar(R * 1.05);
-    sunGroup.add(sunRim);
-    const core = new THREE.Mesh(small, new THREE.MeshBasicMaterial({ color: sunColor }));
-    core.scale.setScalar(R * 0.07);
+    sunGroup.add(glow(sunColor, R * 3.6, 0.2));
+    sunGroup.add(glow(sunColor, R * 1.25, 0.35));
+    sunGroup.add(halo(sunColor, R, 0.28, 0.35));
+    sunGroup.add(halo(sunColor, R * 1.12, -0.5, 0.14));
+    const core = new THREE.Mesh(small, new THREE.MeshBasicMaterial({ color: sunColor.clone().lerp(new THREE.Color(0xffffff), 0.6) }));
+    core.scale.setScalar(R * 0.06);
     sunGroup.add(core);
+    sunGroup.add(glow(sunColor.clone().lerp(new THREE.Color(0xffffff), 0.5), R * 0.5, 0.9));
     const sunInner = new THREE.Group();
     sunGroup.add(sunInner);
     placeMoons(sunInner, sys.sun.moons, R * 0.68, sunColor, Math.max(0.55, R * 0.045));
     bodyMeshes.push(sunMesh);
     anchor.set(SUN, core);
     info.set(sunMesh, { body: sys.sun });
-    const sunLabel = label(sys.sun.label, `${sys.sun.paths.length} files · ${sys.sun.moons.filter((m) => m.role === "api").length} APIs used outside`, "sun");
+    const whole = sun.id === WHOLE;
+    const sunLabel = label(
+      sys.sun.label,
+      whole ? `repository root · ${sys.sun.paths.length} root files linked` : `${sys.sun.paths.length} files · ${sys.sun.moons.filter((m) => m.role === "api").length} APIs used outside`,
+      "sun",
+    );
     sunLabel.position.set(0, R + 3, 0);
     sunGroup.add(sunLabel);
 
@@ -196,21 +267,21 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       const body = new THREE.Group();
       pivot.add(body);
       const rp = Math.min(8, 2.6 + Math.sqrt(p.paths.length) * 0.75 + Math.sqrt(p.moons.length) * 0.35);
-      const mesh = new THREE.Mesh(sphere, glass(c, 0.16));
+      const mesh = new THREE.Mesh(sphere, shell(p.id, c));
       mesh.scale.setScalar(rp);
       body.add(mesh);
-      const pr = new THREE.Mesh(sphere, rim(c));
-      pr.scale.setScalar(rp * 1.07);
-      body.add(pr);
+      body.add(glow(c, rp * 3.2, 0.16));
+      body.add(halo(c, rp, (((i * 0.73) % 0.9) - 0.45) * 1.2, 0.3));
       const inner = new THREE.Group();
       body.add(inner);
       placeMoons(inner, p.moons, rp * 0.62, c, Math.max(0.32, rp * 0.08));
       bodyMeshes.push(mesh);
       anchor.set(p.id, mesh);
       info.set(mesh, { body: p });
-      const l = label(p.label, `uses ${p.uses} · used by ${p.usedBy}`, "planet");
+      const l = label(p.label, `uses ${p.uses} · used ${p.usedBy}×`, "planet");
       l.position.set(0, rp + 1.6, 0);
       body.add(l);
+      body.position.set(Math.cos(i * 1.7) * r, 0, Math.sin(i * 1.7) * r);
       orbits.push({ pivot, body, inner, r, angle: i * 1.7, speed: 0.05 * Math.pow((R * 2.3) / r, 1.5) });
     });
 
@@ -227,6 +298,8 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       scene.add(line);
       return { l, line, base };
     });
+    const linkOf = new Map<THREE.Object3D, SysLink>(lineObjs.map((o) => [o.line, o.l]));
+    const lineList = lineObjs.map((o) => o.line);
     const PULSES = Math.min(240, sys.links.length * 2);
     const pulseLink = Array.from({ length: PULSES }, (_, i) => i % Math.max(1, sys.links.length));
     const pulsePhase = Array.from({ length: PULSES }, (_, i) => (i * 0.618) % 1);
@@ -247,7 +320,9 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
 
     // What the pointer is on: a moon or a body id.
     let focus: string | null = null;
+    let focusLink: SysLink | null = null;
     const touches = (l: SysLink, id: string) => l.from === id || l.to === id || l.fromBody === id || l.toBody === id;
+    const lit = (l: SysLink) => (focusLink ? l === focusLink : focus === null || touches(l, focus));
 
     const a = new THREE.Vector3();
     const b = new THREE.Vector3();
@@ -284,8 +359,9 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
     const frame = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      if (!pausedRef.current) {
-        time += dt;
+      time += dt;
+      uTime.value = time;
+      if (!stillRef.current) {
         sunInner.rotation.y += dt * 0.06;
         for (const o of orbits) {
           o.angle += dt * o.speed;
@@ -303,12 +379,12 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
         }
         arr.needsUpdate = true;
         const m = line.material as THREE.LineBasicMaterial;
-        m.opacity = focus === null ? base : touches(l, focus) ? 1 : 0.04;
+        m.opacity = focus === null && !focusLink ? base : lit(l) ? 1 : 0.04;
       }
       const pp = pulseGeo.getAttribute("position") as THREE.BufferAttribute;
       for (let i = 0; i < PULSES; i++) {
         const l = sys.links[pulseLink[i]];
-        if (!l || (focus !== null && !touches(l, focus))) {
+        if (!l || !lit(l)) {
           pp.setXYZ(i, 0, -1e5, 0);
           continue;
         }
@@ -318,6 +394,11 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       }
       pp.needsUpdate = true;
 
+      for (const [id, m] of shells) {
+        const on = focus === id || (focusLink !== null && (focusLink.fromBody === id || focusLink.toBody === id));
+        const u = m.uniforms.uGlow;
+        u.value += ((on ? 1.9 : 1) - u.value) * 0.15;
+      }
       if (fly) {
         fly.t = Math.min(1, fly.t + dt * 2.2);
         fly.to.getWorldPosition(tmp);
@@ -342,15 +423,35 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
       ray.setFromCamera(ndc, camera);
       const m = ray.intersectObjects(moonMeshes, false)[0];
-      if (m) return m.object;
-      const hit = ray.intersectObjects(bodyMeshes, false)[0];
-      return hit?.object ?? null;
+      if (m) return { o: m.object, link: null };
+      ray.params.Line = { threshold: camera.position.distanceTo(controls.target) * 0.012 };
+      for (const l of lineList) l.geometry.computeBoundingSphere();
+      const lh = ray.intersectObjects(lineList, false)[0];
+      const bh = ray.intersectObjects(bodyMeshes, false)[0];
+      if (lh && (!bh || lh.distance < bh.distance)) return { o: lh.object, link: linkOf.get(lh.object) ?? null };
+      return bh ? { o: bh.object, link: null } : null;
     };
+    const bodyName = (id: string) => (id === SUN ? sys.sun.label : (sys.planets.find((p) => p.id === id)?.label ?? id));
     const onMove = (ev: PointerEvent) => {
-      const o = pick(ev);
+      const hit = pick(ev);
+      const o = hit?.o ?? null;
       const it = o ? info.get(o) : undefined;
       const r = renderer.domElement.getBoundingClientRect();
-      if (it?.moon) {
+      focusLink = hit?.link ?? null;
+      if (hit?.link) {
+        const l = hit.link;
+        focus = null;
+        setHover({
+          x: ev.clientX - r.left,
+          y: ev.clientY - r.top,
+          title: `${moonName(l.from)} → ${moonName(l.to)}`,
+          lines: [
+            `${l.kind === "import" ? "imports" : "calls"}${l.count > 1 ? ` ×${l.count}` : ""}${l.guess ? " · matched by name (a guess)" : ""}`,
+            `${bodyName(l.fromBody)} → ${bodyName(l.toBody)}`,
+            "click: details · double-click: open the used code",
+          ],
+        });
+      } else if (it?.moon) {
         const m = it.moon;
         const ins = sys.links.filter((l) => l.to === m.id).reduce((n, l) => n + l.count, 0);
         const outs = sys.links.filter((l) => l.from === m.id).reduce((n, l) => n + l.count, 0);
@@ -363,7 +464,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           x: ev.clientX - r.left,
           y: ev.clientY - r.top,
           title: bd.label,
-          lines: bd.id === SUN ? [`${bd.paths.length} files`] : [`${bd.paths.length} linked files`, `uses the sun ${bd.uses}× · used by it ${bd.usedBy}×`],
+          lines: [`${bd.paths.length} linked files`, `uses ${bd.uses}× · used ${bd.usedBy}×`],
         });
       } else {
         focus = null;
@@ -373,20 +474,35 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
     };
     const onLeave = () => {
       focus = null;
+      focusLink = null;
       setHover(null);
     };
     let downAt = { x: 0, y: 0 };
     const onDown = (ev: PointerEvent) => (downAt = { x: ev.clientX, y: ev.clientY });
     const onClick = (ev: MouseEvent) => {
       if (Math.hypot(ev.clientX - downAt.x, ev.clientY - downAt.y) > 4) return; // a drag
-      const o = pick(ev);
+      const hit = pick(ev);
+      if (hit?.link) {
+        handlers.current.setPicked(null);
+        handlers.current.setPickedLink(hit.link);
+        return;
+      }
+      const o = hit?.o;
       const it = o ? info.get(o) : undefined;
       if (!o || !it) return;
       fly = { from: controls.target.clone(), to: o, t: 0 };
-      if (it.body) handlers.current.setPicked(it.body);
+      if (it.body) {
+        handlers.current.setPickedLink(null);
+        handlers.current.setPicked(it.body);
+      }
     };
     const onDbl = (ev: MouseEvent) => {
-      const o = pick(ev);
+      const hit = pick(ev);
+      if (hit?.link) {
+        if (hit.link.to.includes("::")) handlers.current.onOpen(hit.link.to.split("::")[0]);
+        return;
+      }
+      const o = hit?.o;
       const it = o ? info.get(o) : undefined;
       if (it?.moon) handlers.current.onOpen(it.moon.path);
       else if (it?.body && it.body.id !== SUN) {
@@ -429,30 +545,51 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       });
       sphere.dispose();
       small.dispose();
+      glowTex.dispose();
       renderer.dispose();
       host.removeChild(renderer.domElement);
       host.removeChild(labels.domElement);
     };
-  }, [sys, graph]);
+  }, [sys, graph, sun]);
 
   const pickedLinks = picked ? sys.links.filter((l) => l.fromBody === picked.id || l.toBody === picked.id) : [];
-  const moonName = (id: string) => {
-    const [path, sym] = id.split("::");
-    return sym ? `${sym}` : (path.split("/").pop() ?? path);
+  const bodyName = (id: string) => (id === SUN ? sys.sun.label : (sys.planets.find((p) => p.id === id)?.label ?? id));
+  const openable = (id: string) => (id.includes("::") ? id.split("::")[0] : null);
+  const end = (id: string, role: string) => {
+    const path = openable(id);
+    return (
+      <div className="sys-end">
+        <em>{role}</em>
+        {path ? <a onClick={() => onOpen(path)}>{moonName(id)}</a> : <b>{moonName(id)}</b>}
+        <span>{path ?? bodyName(id)}</span>
+      </div>
+    );
   };
+  const pairLinks = pickedLink
+    ? sys.links.filter(
+        (l) =>
+          l !== pickedLink &&
+          ((l.fromBody === pickedLink.fromBody && l.toBody === pickedLink.toBody) || (l.fromBody === pickedLink.toBody && l.toBody === pickedLink.fromBody)),
+      )
+    : [];
+  const toggleStill = () =>
+    setStill((s) => {
+      localStorage.setItem("hacx.sys.still", s ? "0" : "1");
+      return !s;
+    });
 
   return (
     <div className="sys">
       <div ref={box} className="sys-canvas" />
       <nav className="map-crumbs">
         <button onClick={onClose}>‹ back to map</button>
-        <b className="pair-title">☉ {sys.sun.label}</b>
+        <b className="pair-title">{sun.id === WHOLE ? `◍ ${sys.sun.label} · whole repository` : `☉ ${sys.sun.label}`}</b>
         <em>
           {sys.planets.length} planets · {sys.links.length} relations
           {sys.hidden.planets > 0 && ` · ${sys.hidden.planets} smaller planets left out`}
         </em>
-        <button className="sys-btn" onClick={() => setPaused((p) => !p)}>
-          {paused ? "▶ orbit" : "❚❚ pause"}
+        <button className={`sys-btn${still ? " here" : ""}`} onClick={toggleStill} title="stop or start the orbits and spinning; pulses keep flowing">
+          {still ? "⟳ start rotation" : "⏸ stop rotation"}
         </button>
         <button className="sys-btn" onClick={() => resetRef.current()}>
           ⤢ reset view
@@ -476,12 +613,41 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           </div>
           {picked.id !== SUN && (
             <div className="pair-rel">
-              uses the sun {picked.uses}× · used by it {picked.usedBy}× · double-click it to make it the sun
+              uses {picked.uses}× · used {picked.usedBy}× · double-click it to make it the sun
             </div>
           )}
           {pickedLinks.slice(0, 160).map((l) => (
             <div key={l.id} className={`pair-rel ${l.kind}${l.guess ? " guess" : ""}`}>
-              <a onClick={() => onOpen(l.from.split("::")[0])}>{moonName(l.from)}</a> → <a onClick={() => onOpen(l.to.split("::")[0])}>{moonName(l.to)}</a>
+              <a onClick={() => { setPicked(null); setPickedLink(l); }}>{moonName(l.from)} → {moonName(l.to)}</a>
+              {l.count > 1 && <em> ×{l.count}</em>}
+            </div>
+          ))}
+        </div>
+      )}
+      {pickedLink && (
+        <div className="map-pair sys-panel">
+          <div className="pair-head">
+            <b>
+              {pickedLink.kind === "import" ? "import" : "call"}
+              {pickedLink.count > 1 ? ` ×${pickedLink.count}` : ""}
+            </b>
+            <button className="small" onClick={() => setPickedLink(null)}>
+              ×
+            </button>
+          </div>
+          <div className="pair-rel">
+            {bodyName(pickedLink.fromBody)} → {bodyName(pickedLink.toBody)}
+            {pickedLink.guess && " · matched by name only, so a guess"}
+          </div>
+          {end(pickedLink.from, "user")}
+          <div className={`sys-arrow ${pickedLink.kind}`}>↓ {pickedLink.kind === "import" ? "imports" : "calls"}</div>
+          {end(pickedLink.to, "used")}
+          {pairLinks.length > 0 && <div className="pair-rel sys-sub">other relations between these two · {pairLinks.length}</div>}
+          {pairLinks.slice(0, 120).map((l) => (
+            <div key={l.id} className={`pair-rel ${l.kind}${l.guess ? " guess" : ""}`}>
+              <a onClick={() => setPickedLink(l)}>
+                {moonName(l.from)} → {moonName(l.to)}
+              </a>
               {l.count > 1 && <em> ×{l.count}</em>}
             </div>
           ))}
@@ -498,7 +664,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
         <span style={{ color: "#f472b6" }}>— calls</span>
         <span>pulses travel from user to used</span>
       </div>
-      <div className="map-hint">drag: orbit · right-drag: pan · wheel: zoom to cursor · click: fly to · double-click a planet: make it the sun · a moon: open code</div>
+      <div className="map-hint">drag: orbit · right-drag: pan · wheel: zoom to cursor · click: fly to · click a line: that relation · double-click a planet: make it the sun · a moon: open code</div>
     </div>
   );
 }

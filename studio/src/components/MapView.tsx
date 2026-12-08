@@ -6,6 +6,7 @@ import { brandKey, logoData, useLogos } from "../agentLogos";
 import { cardArt, type ArtKind } from "../mapArt";
 import AgentLogo from "./AgentLogo";
 // three.js loads only when the 3D view opens.
+import { WHOLE } from "../systemModel";
 const System3D = lazy(() => import("./System3D"));
 import { heatColor, useLens } from "../lens";
 import {
@@ -30,6 +31,8 @@ interface Props {
   client: Client;
   /** Bumps when history changes. */
   revision: number;
+  /** The repository's name, for the whole-repo 3D view. */
+  repo?: string;
   graph: Graph;
   statusByPath: Map<string, FileReport>;
   selected: string | null;
@@ -85,7 +88,7 @@ function commonDir(a: string, b: string): string {
  * Project map, one folder level at a time (see mapModel.ts): subfolders, name
  * groups and files of the current scope, users above what they use.
  */
-export default function MapView({ client, revision, graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
+export default function MapView({ client, revision, repo, graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const cy = useRef<Core | null>(null);
   const { heat } = useLens();
@@ -598,6 +601,13 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         ))}
         <button className={`lin-toggle${lineage ? " here" : ""}`} onClick={() => setLineage((v) => !v)} title="step through commits on the map">
           ⟲ lineage
+        </button>
+        <button
+          className="lin-toggle"
+          onClick={() => setSystem({ id: WHOLE, label: repo ?? "repository", paths: graph.files.map((f) => f.path) })}
+          title="the whole repository in 3D: top folders orbit, every relation between them"
+        >
+          ◍ 3D
         </button>
         <em>
           {level.nodes.length} item{level.nodes.length === 1 ? "" : "s"}

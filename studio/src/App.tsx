@@ -232,7 +232,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         <section className="pane pane-center">
           {view === "map" && !graph && <div className="empty">Building the code map…</div>}
           {view === "map" && graph && (
-            <MapView client={client} revision={revision} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} />
+            <MapView client={client} revision={revision} repo={session.root.split(/[\\/]/).filter(Boolean).pop()} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} />
           )}
           {view === "code" &&
             (nav ? (

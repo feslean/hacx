@@ -52,6 +52,8 @@ const MAX_PLANETS = 22;
 const MAX_SUN_MOONS = 90;
 const MAX_PLANET_MOONS = 18;
 export const SUN = "sun";
+/** A `Side` with this id asks for the whole repository: top folders orbit, root files make the sun. */
+export const WHOLE = "*";
 
 const dirOf = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
 const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
@@ -81,8 +83,17 @@ function planetOf(sunDir: string, path: string): { key: string; label: string } 
 const moonLabel = (path: string, symbol: string | null) => (symbol ? symbol : base(path));
 
 export function buildSystem(graph: Graph, sun: Side): System {
-  const inSun = new Set(sun.paths);
-  const sunDir = rootOf(sun.paths);
+  const whole = sun.id === WHOLE;
+  const inSun = new Set(whole ? [] : sun.paths);
+  const sunDir = whole ? "" : rootOf(sun.paths);
+  /** The body a file belongs to. */
+  const bodyOf = (path: string): { key: string; label: string } => {
+    if (whole) {
+      const i = path.indexOf("/");
+      return i < 0 ? { key: SUN, label: sun.label } : { key: path.slice(0, i), label: `${path.slice(0, i)}/` };
+    }
+    return inSun.has(path) ? { key: SUN, label: sun.label } : planetOf(sunDir, path);
+  };
 
   const moons = new Map<string, Moon & { body: string }>();
   const bodies = new Map<string, { label: string; paths: Set<string>; weight: number; uses: number; usedBy: number }>();
@@ -96,30 +107,37 @@ export function buildSystem(graph: Graph, sun: Side): System {
     return id;
   };
 
+  const stat = (key: string, label: string) => {
+    const b = bodies.get(key) ?? { label, paths: new Set<string>(), weight: 0, uses: 0, usedBy: 0 };
+    bodies.set(key, b);
+    return b;
+  };
   for (const e of graph.edges) {
     if (e.from === e.to) continue;
-    const a = inSun.has(e.from);
-    const b = inSun.has(e.to);
-    if (a === b) continue;
-    const other = a ? e.to : e.from;
-    const p = planetOf(sunDir, other);
-    const body = bodies.get(p.key) ?? { label: p.label, paths: new Set(), weight: 0, uses: 0, usedBy: 0 };
-    body.paths.add(other);
-    body.weight += e.count;
-    if (a) body.usedBy += e.count;
-    else body.uses += e.count;
-    bodies.set(p.key, body);
-    // Into the sun: the sun's symbol is an API; out of it: the planet's is.
-    const from = moon(e.from, e.from_symbol, a ? SUN : p.key, "caller", e.count);
-    const to = moon(e.to, e.to_symbol, a ? p.key : SUN, "api", e.count);
+    const fb = bodyOf(e.from);
+    const tb = bodyOf(e.to);
+    if (fb.key === tb.key) continue;
+    const f = stat(fb.key, fb.label);
+    const t = stat(tb.key, tb.label);
+    f.paths.add(e.from);
+    t.paths.add(e.to);
+    f.weight += e.count;
+    t.weight += e.count;
+    f.uses += e.count;
+    t.usedBy += e.count;
+    // The used side's symbol is an API; the user's reaches out.
+    const from = moon(e.from, e.from_symbol, fb.key, "caller", e.count);
+    const to = moon(e.to, e.to_symbol, tb.key, "api", e.count);
     const k = `${from}>${to}>${e.kind}`;
-    const x = raw.get(k) ?? { id: k, from, to, fromBody: a ? SUN : p.key, toBody: a ? p.key : SUN, kind: e.kind, count: 0, guess: true };
+    const x = raw.get(k) ?? { id: k, from, to, fromBody: fb.key, toBody: tb.key, kind: e.kind, count: 0, guess: true };
     x.count += e.count;
     x.guess = x.guess && e.confidence === "name";
     raw.set(k, x);
   }
 
   // Keep the strongest planets and moons.
+  const sunStat = bodies.get(SUN);
+  bodies.delete(SUN);
   const ranked = [...bodies.entries()].sort((x, y) => y[1].weight - x[1].weight || x[0].localeCompare(y[0]));
   const kept = new Set(ranked.slice(0, MAX_PLANETS).map(([k]) => k));
   const moonsOf = (body: string, max: number) =>
@@ -142,8 +160,7 @@ export function buildSystem(graph: Graph, sun: Side): System {
   const links = new Map<string, SysLink>();
   let hiddenLinks = 0;
   for (const l of raw.values()) {
-    const planet = l.fromBody === SUN ? l.toBody : l.fromBody;
-    if (!kept.has(planet)) {
+    if ((l.fromBody !== SUN && !kept.has(l.fromBody)) || (l.toBody !== SUN && !kept.has(l.toBody))) {
       hiddenLinks++;
       continue;
     }
@@ -159,11 +176,11 @@ export function buildSystem(graph: Graph, sun: Side): System {
     id: SUN,
     label: sun.label,
     folder: sunDir,
-    paths: sun.paths,
+    paths: whole ? [...(sunStat?.paths ?? [])] : sun.paths,
     moons: sunMoons,
-    weight: ranked.reduce((n, [, b]) => n + b.weight, 0),
-    uses: ranked.reduce((n, [, b]) => n + b.usedBy, 0),
-    usedBy: ranked.reduce((n, [, b]) => n + b.uses, 0),
+    weight: sunStat?.weight ?? 0,
+    uses: sunStat?.uses ?? 0,
+    usedBy: sunStat?.usedBy ?? 0,
   };
   return {
     sun: sunBody,
