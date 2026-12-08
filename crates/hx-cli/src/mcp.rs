@@ -23,7 +23,7 @@ const INSTRUCTIONS: &str = "hacx (hx) is a symbol-aware version control system. 
 Targets are `path` or `path::Symbol` (e.g. `src/parse.rs::Parser::parse`). \
 Before editing code another agent may touch, hx_claim it; hx_release when done. \
 Leave hx_mark checkpoints at milestones (summary + next step) and start a session with hx_resume. \
-For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done.";
+For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done. Merges (hx_merge, lane sync, hx_pick) work symbol by symbol; a conflict names the symbol and leaves diff3 markers to resolve.";
 
 struct Tool {
     name: &'static str,
@@ -145,9 +145,9 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "hx_commit",
-            description: "Record the working copy as a change. Give the intent (why), not just the what.",
-            props: json!({ "message": str_("Commit message"), "intent": str_("Why this change exists"), "amend": bool_("Replace the last change, keeping its change id") }),
-            required: &["message"],
+            description: "Record the working copy as a change. Give the intent (why), not just the what. Also finishes a merge once conflicts are resolved.",
+            props: json!({ "message": str_("Commit message (optional when finishing a merge)"), "intent": str_("Why this change exists"), "amend": bool_("Replace the last change, keeping its change id") }),
+            required: &[],
             argv: |a| {
                 let mut v = vec!["commit".to_string()];
                 opt(&mut v, "-m", s(a, "message"));
@@ -226,6 +226,53 @@ fn tools() -> Vec<Tool> {
                 if action == "new" {
                     opt(&mut v, "--onto", s(a, "onto"));
                 }
+                v
+            },
+        },
+        Tool {
+            name: "hx_merge",
+            description: "Merge a branch or change into the current one. Merges symbol by symbol: edits to different functions of a file never conflict. A clean merge is committed; conflicts are named by symbol with diff3 markers in the file — fix them, then hx_commit. `abort` undoes an unfinished merge.",
+            props: json!({ "rev": str_("Branch or change to merge"), "message": str_("Merge message"), "no_commit": bool_("Leave a clean merge uncommitted"), "abort": bool_("Abandon the unfinished merge") }),
+            required: &[],
+            argv: |a| {
+                let mut v = vec!["merge".to_string()];
+                if b(a, "abort") {
+                    v.push("--abort".into());
+                    return v;
+                }
+                v.extend(s(a, "rev"));
+                opt(&mut v, "-m", s(a, "message"));
+                flag(&mut v, "--no-commit", b(a, "no_commit"));
+                v
+            },
+        },
+        Tool {
+            name: "hx_patch",
+            description: "hxpatch: a change as symbol-anchored edits that still apply after unrelated edits elsewhere. create writes `file` from `rev`; apply applies `file` to the working copy (check: dry run; commit: record it with the patch's message and intent).",
+            props: json!({ "action": { "type": "string", "enum": ["create", "apply"] }, "rev": str_("For create: the change (default @)"), "file": str_("Patch file path"), "check": bool_("Dry run"), "commit": bool_("Commit after a clean apply") }),
+            required: &["action", "file"],
+            argv: |a| {
+                let action = s(a, "action").unwrap_or_else(|| "create".into());
+                let mut v = vec!["patch".to_string(), action.clone()];
+                if action == "create" {
+                    v.push(s(a, "rev").unwrap_or_else(|| "@".into()));
+                    opt(&mut v, "-o", s(a, "file"));
+                } else {
+                    v.extend(s(a, "file"));
+                    flag(&mut v, "--check", b(a, "check"));
+                    flag(&mut v, "--commit", b(a, "commit"));
+                }
+                v
+            },
+        },
+        Tool {
+            name: "hx_pick",
+            description: "Apply one change from another branch or lane onto the working copy (symbol-anchored) and commit it with its message and intent.",
+            props: json!({ "rev": str_("Change to pick"), "no_commit": bool_("Apply only") }),
+            required: &["rev"],
+            argv: |a| {
+                let mut v = vec!["pick".to_string(), s(a, "rev").unwrap_or_default()];
+                flag(&mut v, "--no-commit", b(a, "no_commit"));
                 v
             },
         },

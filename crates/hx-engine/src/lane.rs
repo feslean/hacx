@@ -182,23 +182,41 @@ fn changed_symbols(repo: &Repo, path: &str, base: &FlatTree, side: &FlatTree) ->
         .collect())
 }
 
+/// A file both sides changed that could not be merged automatically.
 #[derive(Debug, Serialize)]
 pub struct Overlap {
     pub path: String,
-    /// Symbols changed on the lane (committed or not), `~ Name`.
+    /// Symbols changed on the lane since its base, `~ Name`.
     pub lane: Vec<String>,
     /// Symbols changed on `onto` since the lane's base.
     pub onto: Vec<String>,
-    /// Both sides changed at least one same symbol.
-    pub same_symbol: bool,
+    /// Where exactly the merge failed.
+    pub conflicts: Vec<crate::merge::Conflict>,
+    /// The conflict is in uncommitted lane edits.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uncommitted: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case", tag = "result")]
 pub enum SyncOut {
     UpToDate,
-    FastForward { to: ObjectId, files: Vec<String> },
-    Rebased { onto: ObjectId, replayed: usize, tip: ObjectId, files: Vec<String> },
+    FastForward {
+        to: ObjectId,
+        files: Vec<String>,
+        /// Files whose uncommitted edits were merged with incoming changes.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        merged: Vec<String>,
+    },
+    Rebased {
+        onto: ObjectId,
+        replayed: usize,
+        tip: ObjectId,
+        files: Vec<String>,
+        /// Files both sides changed, merged symbol by symbol.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        merged: Vec<String>,
+    },
     Conflict { overlaps: Vec<Overlap> },
 }
 
@@ -228,69 +246,79 @@ pub fn sync(repo: &Repo, name: &str) -> Result<SyncOut> {
     let onto_flat = flat_at(repo, Some(onto_tip))?;
     let tip_flat = flat_at(repo, Some(lane_tip))?;
     let ours = chain(repo, lane_tip, l.base)?;
-
-    // What the lane touched: its committed changes plus uncommitted edits.
-    let work = worktree::scan(&lr, false)?;
-    let mut lane_side = tip_flat.clone();
-    let mut lane_paths: std::collections::BTreeSet<String> = worktree::compare(&base_flat, &tip_flat).into_iter().map(|c| c.path).collect();
-    for c in worktree::compare(&tip_flat, &work) {
-        match work.get(&c.path) {
-            Some(e) => lane_side.insert(c.path.clone(), *e),
-            None => lane_side.remove(&c.path),
-        };
-        lane_paths.insert(c.path);
-    }
-    let theirs = worktree::compare(&base_flat, &onto_flat);
-    let clash: Vec<&String> = theirs.iter().map(|c| &c.path).filter(|p| lane_paths.contains(*p)).collect();
-    if !clash.is_empty() {
-        let mut overlaps = Vec::new();
-        for p in clash {
-            // Uncommitted edits are read through the working copy.
-            let lane_syms = {
-                let o = base_flat.get(p).map(|e| repo.get_kind(e.id, ObjectKind::Blob)).transpose()?;
-                let n = if work.contains_key(p) { Some(worktree::read_file(&lr, p)?) } else { None };
-                hx_symbols::diff(p, o.as_deref(), n.as_deref())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|s| format!("{} {}", s.status.sigil(), s.path))
-                    .collect::<Vec<_>>()
-            };
-            let onto_syms = changed_symbols(repo, p, &base_flat, &onto_flat)?;
-            let name = |s: &String| s.get(2..).unwrap_or("").to_string();
-            let same_symbol = lane_syms.iter().any(|a| onto_syms.iter().any(|b| crate::coord::overlaps(&name(a), &name(b))));
-            overlaps.push(Overlap { path: p.clone(), lane: lane_syms, onto: onto_syms, same_symbol });
+    let overlap = |p: &str, conflicts, uncommitted| -> Result<Overlap> {
+        Ok(Overlap {
+            path: p.to_string(),
+            lane: changed_symbols(repo, p, &base_flat, &tip_flat)?,
+            onto: changed_symbols(repo, p, &base_flat, &onto_flat)?,
+            conflicts,
+            uncommitted,
+        })
+    };
+    let work_conflicts = |e: anyhow::Error| -> Result<SyncOut> {
+        match e.downcast::<checkout::WorkConflicts>() {
+            Ok(wc) => Ok(SyncOut::Conflict { overlaps: wc.0.into_iter().map(|f| overlap(&f.path, f.conflicts, true)).collect::<Result<_>>()? }),
+            Err(e) => Err(e),
         }
-        return Ok(SyncOut::Conflict { overlaps });
-    }
+    };
 
     if ours.is_empty() {
-        let files = checkout::update(&lr, &tip_flat, &onto_flat)?;
+        let up = match checkout::update_merging(&lr, &tip_flat, &onto_flat) {
+            Ok(u) => u,
+            Err(e) => return work_conflicts(e),
+        };
         lr.write_branch(&l.branch, onto_tip)?;
         l.base = onto_tip;
         save(repo, &l)?;
-        return Ok(SyncOut::FastForward { to: onto_tip, files });
+        return Ok(SyncOut::FastForward { to: onto_tip, files: up.files, merged: up.merged });
     }
 
-    // Replay the lane's changes, oldest first, on top of `onto`.
+    // Replay the lane's changes, oldest first, on top of `onto`; files both
+    // sides changed are merged symbol by symbol.
+    let blob = |e: Option<&hx_core::FileEntry>| -> Result<Option<Vec<u8>>> { e.map(|e| repo.get_kind(e.id, ObjectKind::Blob)).transpose().map_err(Into::into) };
     let mut cur = onto_tip;
     let mut cur_flat = onto_flat.clone();
+    let mut merged = std::collections::BTreeSet::new();
+    let mut failed: std::collections::BTreeMap<String, Vec<crate::merge::Conflict>> = Default::default();
     for (_, c) in ours.iter().rev() {
         let parent = flat_at(repo, c.parents.first().copied())?;
         let mine = tree::read_flat(repo, c.tree)?;
         for d in worktree::compare(&parent, &mine) {
-            match mine.get(&d.path) {
-                Some(e) => cur_flat.insert(d.path, *e),
+            let (pe, me, ce) = (parent.get(&d.path), mine.get(&d.path), cur_flat.get(&d.path));
+            if ce == pe || ce == me {
+                match me {
+                    Some(e) => cur_flat.insert(d.path, *e),
+                    None => cur_flat.remove(&d.path),
+                };
+                continue;
+            }
+            let m = crate::merge::merge_file(&d.path, blob(pe)?.as_deref(), blob(ce)?.as_deref(), blob(me)?.as_deref());
+            if !m.conflicts.is_empty() {
+                failed.entry(d.path).or_default().extend(m.conflicts);
+                continue;
+            }
+            let exec = me.or(ce).is_some_and(|e| e.exec);
+            match m.content {
+                Some(b) => cur_flat.insert(d.path.clone(), hx_core::FileEntry { id: repo.put(ObjectKind::Blob, &b)?, exec }),
                 None => cur_flat.remove(&d.path),
             };
+            merged.insert(d.path);
         }
         let replayed = Change { parents: vec![cur], tree: tree::write_flat(repo, &cur_flat)?, ..c.clone() };
         cur = replayed.store(repo)?;
     }
-    let files = checkout::update(&lr, &tip_flat, &cur_flat)?;
+    if !failed.is_empty() {
+        return Ok(SyncOut::Conflict { overlaps: failed.into_iter().map(|(p, c)| overlap(&p, c, false)).collect::<Result<_>>()? });
+    }
+    let up = match checkout::update_merging(&lr, &tip_flat, &cur_flat) {
+        Ok(u) => u,
+        Err(e) => return work_conflicts(e),
+    };
+    merged.extend(up.merged);
     lr.write_branch(&l.branch, cur)?;
     l.base = onto_tip;
     save(repo, &l)?;
-    Ok(SyncOut::Rebased { onto: onto_tip, replayed: ours.len(), tip: cur, files })
+    Ok(SyncOut::Rebased { onto: onto_tip, replayed: ours.len(), tip: cur, files: up.files, merged: merged.into_iter().collect() })
 }
 
 #[derive(Debug, Serialize)]
@@ -321,8 +349,9 @@ pub fn land(repo: &Repo, name: &str) -> Result<LandOut> {
     let mut main_files = Vec::new();
     if let Ok(main) = Repo::discover(repo.main_root())
         && main.lane().is_none() && main.head()?.branch.as_deref() == Some(l.onto.as_str()) {
-            main_files = checkout::update(&main, &flat_at(repo, Some(onto_tip))?, &flat_at(repo, Some(lane_tip))?)
-                .context("updating the main working copy")?;
+            main_files = checkout::update_merging(&main, &flat_at(repo, Some(onto_tip))?, &flat_at(repo, Some(lane_tip))?)
+                .context("updating the main working copy")?
+                .files;
         }
     repo.write_branch(&l.onto, lane_tip)?;
     l.base = lane_tip;
@@ -415,31 +444,74 @@ mod tests {
         let tip = lr.read_branch("lane/ann").unwrap().unwrap();
         assert_eq!(Change::load(&main, tip).unwrap().parents, vec![main_tip]);
 
-        // Same file on both sides (different functions): reported, not rewritten.
-        write(&lr, "b.rs", "fn b() { 1; }\nfn c() { 3; }\n");
+        // Same file on both sides, different functions: merged symbol by symbol,
+        // and an uncommitted lane edit in a third function is carried along.
+        write(&lr, "b.rs", "fn b() { 1; }
+fn c() { 3; }
+");
         commit(&lr, "lane edits c");
-        write(&main, "b.rs", "fn b() {}\nfn c() {}\nfn d() {}\n");
+        write(&main, "b.rs", "fn b() {}
+fn c() {}
+fn d() {}
+");
         commit(&main, "main adds d");
+        write(&lr, "b.rs", "fn b() { 1; }
+fn c() { 3; }
+// local
+");
+        match sync(&main, "ann").unwrap() {
+            SyncOut::Rebased { replayed, merged, .. } => {
+                assert_eq!(replayed, 2);
+                assert_eq!(merged, vec!["b.rs".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(lr.root().join("b.rs")).unwrap(), "fn b() { 1; }
+fn c() { 3; }
+fn d() {}
+// local
+");
+        write(&lr, "b.rs", "fn b() { 1; }
+fn c() { 3; }
+fn d() {}
+");
+
+        // Both change the same function: reported with the symbol, nothing rewritten.
+        write(&lr, "b.rs", "fn b() { 5; }
+fn c() { 3; }
+fn d() {}
+");
+        commit(&lr, "lane sets b to 5");
+        write(&main, "b.rs", "fn b() { 6; }
+fn c() {}
+fn d() {}
+");
+        commit(&main, "main sets b to 6");
         let before = lr.read_branch("lane/ann").unwrap();
         match sync(&main, "ann").unwrap() {
             SyncOut::Conflict { overlaps } => {
                 assert_eq!(overlaps.len(), 1);
                 assert_eq!(overlaps[0].path, "b.rs");
-                assert!(overlaps[0].onto.contains(&"+ d".to_string()), "{:?}", overlaps[0]);
-                assert!(!overlaps[0].same_symbol);
+                assert_eq!(overlaps[0].conflicts[0].at, "b", "{:?}", overlaps[0]);
             }
             other => panic!("{other:?}"),
         }
         assert_eq!(lr.read_branch("lane/ann").unwrap(), before);
         assert!(remove(&main, "ann", false).is_err(), "unlanded changes are protected");
 
-        // Main backs out its b.rs change; the lane can now land.
-        write(&main, "b.rs", "fn b() {}\nfn c() {}\n");
-        commit(&main, "main reverts d");
+        // Main backs out its b() change; the lane can now land.
+        write(&main, "b.rs", "fn b() {}
+fn c() {}
+fn d() {}
+");
+        commit(&main, "main reverts b");
         let out = land(&main, "ann").unwrap();
-        assert_eq!(out.landed, 2, "{out:?}");
+        assert_eq!(out.landed, 3, "{out:?}");
         assert_eq!(main.read_branch("main").unwrap(), out.tip);
-        assert_eq!(fs::read_to_string(main.root().join("b.rs")).unwrap(), "fn b() { 1; }\nfn c() { 3; }\n");
+        assert_eq!(fs::read_to_string(main.root().join("b.rs")).unwrap(), "fn b() { 5; }
+fn c() { 3; }
+fn d() {}
+");
         let head = flat_at(&main, main.head().unwrap().id).unwrap();
         assert!(worktree::compare(&head, &worktree::scan(&main, false).unwrap()).is_empty(), "main working copy matches its HEAD");
 

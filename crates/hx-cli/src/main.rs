@@ -61,8 +61,9 @@ enum Cmd {
     },
     /// Record the working copy as a new change.
     Commit {
+        /// Required, except when finishing a merge (its message is used).
         #[arg(long, short)]
-        message: String,
+        message: Option<String>,
         /// Why this change exists (kept separate from the message).
         #[arg(long, short)]
         intent: Option<String>,
@@ -201,12 +202,59 @@ enum Cmd {
         #[command(subcommand)]
         cmd: LaneCmd,
     },
+    /// Merge another branch or change into this one (symbol-aware).
+    Merge {
+        /// Branch, change or rev to merge.
+        rev: Option<String>,
+        #[arg(long, short)]
+        message: Option<String>,
+        /// Leave a clean merge uncommitted.
+        #[arg(long)]
+        no_commit: bool,
+        /// Abandon an unfinished merge and restore the files it touched.
+        #[arg(long, conflicts_with = "rev")]
+        abort: bool,
+    },
+    /// Portable, symbol-anchored patches (hxpatch/1).
+    Patch {
+        #[command(subcommand)]
+        cmd: PatchCmd,
+    },
+    /// Apply one change from elsewhere onto the working copy and commit it.
+    Pick {
+        rev: String,
+        /// Apply only; don't commit.
+        #[arg(long)]
+        no_commit: bool,
+    },
     /// Serve the hx tools to an agent over MCP (stdio).
     Mcp,
     /// Store a file (or stdin with `-`) as a blob and print its id.
     Store { file: PathBuf },
     /// Print an object's content.
     Cat { id: String },
+}
+
+#[derive(Subcommand)]
+enum PatchCmd {
+    /// Write a change as an hxpatch (JSON).
+    Create {
+        #[arg(default_value = "@")]
+        rev: String,
+        /// Output file (default: stdout).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    /// Apply an hxpatch to the working copy.
+    Apply {
+        file: PathBuf,
+        /// Report what would happen; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Commit with the patch's message, intent and author when clean.
+        #[arg(long)]
+        commit: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -308,6 +356,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             let me = hx_engine::coord::agent(&repo);
             let contested = hx_engine::coord::lease_conflicts(&repo, &me, &hx_engine::coord::touched(&files))?;
+            let merge_state = hx_engine::integrate::state(&repo)?;
             if json {
                 println!(
                     "{}",
@@ -317,6 +366,7 @@ fn run(cli: Cli) -> Result<()> {
                         "change_id": summary.as_ref().map(|s| &s.1.change_id),
                         "clean": files.is_empty(),
                         "lane": repo.lane(),
+                        "merging": merge_state.as_ref().map(|st| json!({ "label": st.label, "other": st.other, "unresolved": hx_engine::integrate::unresolved(&repo, st) })),
                         "files": files,
                         "contested": contested.iter().map(|(t, l)| json!({ "target": t, "lease": l })).collect::<Vec<_>>(),
                     })
@@ -333,6 +383,14 @@ fn run(cli: Cli) -> Result<()> {
                 ops::print_reports(&files);
                 for (t, l) in &contested {
                     println!("! {t} is leased by {} ({} left)", l.holder, hx_engine::format_age(l.remaining()));
+                }
+                if let Some(st) = &merge_state {
+                    let left = hx_engine::integrate::unresolved(&repo, st);
+                    if left.is_empty() {
+                        println!("merging {}: resolved — `hx commit` to finish", st.label);
+                    } else {
+                        println!("merging {}: unresolved {} (or `hx merge --abort`)", st.label, left.join(", "));
+                    }
                 }
             }
         }
@@ -368,6 +426,13 @@ fn run(cli: Cli) -> Result<()> {
 
         Cmd::Commit { message, intent, author, amend } => {
             let mut repo = open()?;
+            let message = match message {
+                Some(m) => m,
+                None => match hx_engine::integrate::state(&repo)? {
+                    Some(st) => st.message,
+                    None => bail!("a message is required (-m)"),
+                },
+            };
             let out = hx_engine::commit(&mut repo, message, intent, author, amend)?;
             emit(json, serde_json::to_value(&out)?, || {
                 let mut s = format!(
@@ -562,6 +627,43 @@ fn run(cli: Cli) -> Result<()> {
                 LaneCmd::Rm { name, force } => agent::LaneOp::Rm { name, force },
             };
             agent::lane_cmd(&open()?, op, json)?;
+        }
+        Cmd::Merge { rev: spec, message, no_commit, abort } => {
+            let mut repo = open()?;
+            if abort {
+                let files = hx_engine::integrate::abort(&repo)?;
+                emit(json, json!({ "aborted": true, "restored": files }), || format!("merge aborted; {} file(s) restored", files.len()));
+            } else {
+                let spec = spec.context("name a branch or change to merge")?;
+                let id = rev::resolve(&repo, &spec)?;
+                let out = hx_engine::integrate::merge(&mut repo, id, &spec, message, !no_commit)?;
+                ops::merge_print(&spec, &out, json)?;
+            }
+        }
+        Cmd::Patch { cmd } => match cmd {
+            PatchCmd::Create { rev: spec, output } => {
+                let repo = open()?;
+                let p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
+                let text = serde_json::to_string_pretty(&p)?;
+                match output {
+                    Some(f) => {
+                        std::fs::write(&f, text + "\n").with_context(|| format!("writing {}", f.display()))?;
+                        emit(json, json!({ "written": f, "files": p.files.len() }), || format!("wrote {} ({} file(s))", f.display(), p.files.len()));
+                    }
+                    None => println!("{text}"),
+                }
+            }
+            PatchCmd::Apply { file, check, commit } => {
+                let mut repo = open()?;
+                let p: hx_engine::patch::Patch = serde_json::from_slice(&std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?)
+                    .context("not an hxpatch")?;
+                ops::apply_print(&mut repo, &p, check, commit, json)?;
+            }
+        },
+        Cmd::Pick { rev: spec, no_commit } => {
+            let mut repo = open()?;
+            let p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
+            ops::apply_print(&mut repo, &p, false, !no_commit, json)?;
         }
         Cmd::Mcp => mcp::serve()?,
 

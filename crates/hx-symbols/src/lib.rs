@@ -79,6 +79,14 @@ pub fn extract_lang(lang: Lang, src: &[u8]) -> Option<Vec<Symbol>> {
     analyze_lang(lang, "", src).map(|a| a.symbols)
 }
 
+/// Whether the file parses without syntax errors; None when unsupported.
+pub fn syntax_ok(path: &str, src: &[u8]) -> Option<bool> {
+    let spec = lang::spec(language_for_path(path)?)?;
+    let mut parser = Parser::new();
+    parser.set_language(&spec.language).ok()?;
+    Some(!parser.parse(src, None)?.root_node().has_error())
+}
+
 /// Symbols, call sites and imports of a file.
 pub fn analyze(path: &str, src: &[u8]) -> Option<Analysis> {
     analyze_lang(language_for_path(path)?, path, src)

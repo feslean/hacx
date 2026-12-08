@@ -326,3 +326,69 @@ pub fn daemon_cmd(repo: &Repo, action: &str, json: bool) -> Result<()> {
     }
     Ok(())
 }
+
+fn conflict_lines(c: &[hx_engine::merge::FileConflict]) -> String {
+    c.iter()
+        .map(|f| format!("  {}: {}", f.path, f.conflicts.iter().map(|c| format!("{} ({:?})", c.at, c.kind)).collect::<Vec<_>>().join(", ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn merge_print(label: &str, out: &hx_engine::integrate::MergeOut, json: bool) -> Result<()> {
+    use hx_engine::integrate::MergeOut;
+    if json {
+        println!("{}", serde_json::to_value(out)?);
+        return Ok(());
+    }
+    match out {
+        MergeOut::UpToDate => println!("already up to date with {label}"),
+        MergeOut::FastForward { to, files } => println!("fast-forwarded to {} ({} file(s))", to.short(), files.len()),
+        MergeOut::Merged { id, files, merged } => {
+            let how = if merged.is_empty() { String::new() } else { format!("; merged by symbol: {}", merged.join(", ")) };
+            match id {
+                Some(id) => println!("merged {label} as {} ({} file(s){how})", id.short(), files.len()),
+                None => println!("merged {label} into the working copy ({} file(s){how}); `hx commit` to record", files.len()),
+            }
+        }
+        MergeOut::Conflicts { conflicts, merged, .. } => {
+            println!("merge of {label} needs a decision in {} file(s):\n{}", conflicts.len(), conflict_lines(conflicts));
+            if !merged.is_empty() {
+                println!("merged cleanly: {}", merged.join(", "));
+            }
+            println!("edit the marked regions, then `hx commit` (or `hx merge --abort`)");
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_print(repo: &mut Repo, p: &hx_engine::patch::Patch, check: bool, commit: bool, json: bool) -> Result<()> {
+    use hx_engine::patch::Outcome;
+    let r = hx_engine::patch::apply(repo, p, check)?;
+    let committed = if commit && !check && r.clean() && r.files.iter().any(|f| f.outcome != Outcome::AlreadyApplied) {
+        let msg = format!("{}\nPicked-From: {}\n", p.message.trim_end(), p.change_id);
+        Some(hx_engine::commit(repo, msg, p.intent.clone(), Some(p.author.clone()), false)?)
+    } else {
+        None
+    };
+    if json {
+        println!("{}", json!({ "apply": r, "committed": committed }));
+        return Ok(());
+    }
+    for f in &r.files {
+        let what = match f.outcome {
+            Outcome::Applied => "applied",
+            Outcome::Merged => "merged",
+            Outcome::AlreadyApplied => "already applied",
+            Outcome::Conflict => "CONFLICT",
+        };
+        let at = if f.conflicts.is_empty() { String::new() } else { format!(": {}", f.conflicts.iter().map(|c| c.at.as_str()).collect::<Vec<_>>().join(", ")) };
+        println!("{what:>15} {}{at}", f.path);
+    }
+    match (&committed, check, r.clean()) {
+        (Some(c), _, _) => println!("committed {} ({})", c.id.short(), &c.change_id[..12]),
+        (None, true, true) => println!("applies cleanly"),
+        (None, _, false) if !check => println!("resolve the marked regions, then commit"),
+        _ => {}
+    }
+    Ok(())
+}

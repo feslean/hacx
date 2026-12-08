@@ -126,17 +126,28 @@ pub fn switch(repo: &Repo, branch: &str, create: bool, json: bool) -> Result<()>
 fn sync_text(name: &str, s: &SyncOut) -> String {
     match s {
         SyncOut::UpToDate => format!("lane {name} is up to date"),
-        SyncOut::FastForward { to, files } => format!("lane {name} fast-forwarded to {} ({} file(s))", to.short(), files.len()),
-        SyncOut::Rebased { onto, replayed, tip, files } => {
-            format!("lane {name}: replayed {replayed} change(s) onto {}, now at {} ({} file(s) updated)", onto.short(), tip.short(), files.len())
-        }
+        SyncOut::FastForward { to, files, merged } => format!(
+            "lane {name} fast-forwarded to {} ({} file(s){})",
+            to.short(),
+            files.len(),
+            if merged.is_empty() { String::new() } else { format!("; local edits merged in {}", merged.join(", ")) }
+        ),
+        SyncOut::Rebased { onto, replayed, tip, files, merged } => format!(
+            "lane {name}: replayed {replayed} change(s) onto {}, now at {} ({} file(s) updated{})",
+            onto.short(),
+            tip.short(),
+            files.len(),
+            if merged.is_empty() { String::new() } else { format!("; merged by symbol: {}", merged.join(", ")) }
+        ),
         SyncOut::Conflict { overlaps } => {
-            let mut t = format!("lane {name} not synced: both sides changed {} file(s)", overlaps.len());
+            let mut t = format!("lane {name} not synced: {} file(s) need a decision", overlaps.len());
             for o in overlaps {
+                let at: Vec<String> = o.conflicts.iter().map(|c| format!("{} ({:?})", c.at, c.kind)).collect();
                 t.push_str(&format!(
-                    "\n  {}{}\n    lane: {}\n    onto: {}",
+                    "\n  {}{}: {}\n    lane: {}\n    onto: {}",
                     o.path,
-                    if o.same_symbol { "  (same symbol!)" } else { "  (different symbols)" },
+                    if o.uncommitted { " [uncommitted]" } else { "" },
+                    at.join(", "),
                     if o.lane.is_empty() { "-".into() } else { o.lane.join(", ") },
                     if o.onto.is_empty() { "-".into() } else { o.onto.join(", ") },
                 ));

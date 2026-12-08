@@ -5,7 +5,10 @@ pub mod checkout;
 pub mod coord;
 pub mod graph;
 pub mod history;
+pub mod integrate;
 pub mod lane;
+pub mod merge;
+pub mod patch;
 
 use std::path::{Component, PathBuf};
 
@@ -101,7 +104,7 @@ pub fn symbol_patch(path: &str, old: &[u8], new: &[u8], q: &str, context: usize)
     worktree::unified_diff(&format!("{path}::{name}"), &o, &n, context)
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct CommitOut {
     pub id: ObjectId,
     pub change_id: String,
@@ -115,6 +118,16 @@ pub struct CommitOut {
 
 pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: Option<String>, amend: bool) -> Result<CommitOut> {
     let head = repo.head()?;
+    let merging = integrate::state(repo)?;
+    if let Some(st) = &merging {
+        if amend {
+            bail!("cannot amend during a merge; commit the merge first");
+        }
+        let left = integrate::unresolved(repo, st);
+        if !left.is_empty() {
+            bail!("unresolved conflict markers in {}", left.join(", "));
+        }
+    }
     let prev = match head.id {
         Some(id) => Some(Change::load(repo, id)?),
         None => None,
@@ -124,12 +137,14 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
         let base = flat_at(repo, p.parents.first().copied())?;
         (p.parents.clone(), p.change_id.clone(), base)
     } else {
-        (head.id.into_iter().collect(), change::new_change_id(), flat_at(repo, head.id)?)
+        let mut parents: Vec<ObjectId> = head.id.into_iter().collect();
+        parents.extend(merging.as_ref().map(|m| m.other));
+        (parents, change::new_change_id(), flat_at(repo, head.id)?)
     };
 
     let work = worktree::scan(repo, true)?;
     let tree_id = tree::write_flat(repo, &work)?;
-    if !amend && prev.as_ref().is_some_and(|p| p.tree == tree_id) {
+    if !amend && merging.is_none() && prev.as_ref().is_some_and(|p| p.tree == tree_id) {
         bail!("nothing to commit (working copy matches {})", head.id.unwrap().short());
     }
     let files = report(repo, &Side::Tree(&base), &Side::Tree(&work), true)?;
@@ -158,6 +173,9 @@ pub fn commit(repo: &mut Repo, message: String, intent: Option<String>, author: 
     };
     let id = c.store(repo)?;
     repo.update_head(id)?;
+    if merging.is_some() {
+        integrate::clear_state(repo)?;
+    }
     Ok(CommitOut { id, change_id: c.change_id, parents, files: files.len(), symbols, lease_warnings: contested })
 }
 
