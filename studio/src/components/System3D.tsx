@@ -4,6 +4,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { CSS2DObject, CSS2DRenderer } from "three/examples/jsm/renderers/CSS2DRenderer.js";
 import { dirColor, type Graph } from "../api";
 import type { Side } from "../mapModel";
+import type { Impact } from "../lineage";
 import { buildSystem, SUN, WHOLE, type Body, type Moon, type SysLink } from "../systemModel";
 import { num, on, settings, slice, str, useSettings } from "../settings";
 
@@ -14,6 +15,12 @@ interface Props {
   onOpen: (path: string) => void;
   /** Make another part of the code the sun. */
   onFocus: (side: Side) => void;
+  /** The commit lineage is showing, if any: what it changed and what that reaches. */
+  impact?: Impact | null;
+  /** Logos of the agents behind that commit. */
+  logos?: string[];
+  lineage?: boolean;
+  onLineage?: () => void;
 }
 
 /** `hsl(190 85% 62%)` (CSS4) to a THREE color. */
@@ -54,6 +61,7 @@ const GLASS_FRAG = `
 uniform vec3 uColor; uniform float uGlow; uniform float uTime;
 uniform float uFill; uniform float uRimPow; uniform float uRim; uniform float uTint; uniform float uSpec;
 uniform float uLatOn; uniform float uLatN; uniform float uSweepOn; uniform float uSweepSpeed; uniform float uAlpha;
+uniform vec3 uFlash; uniform float uFlashAmt; uniform float uDim;
 varying vec3 vN; varying vec3 vV; varying vec3 vP;
 void main() {
   vec3 n = normalize(vN); vec3 v = normalize(vV);
@@ -63,7 +71,8 @@ void main() {
   vec3 L = normalize(vec3(-0.45, 0.8, 0.4));
   float spec = pow(max(dot(reflect(-L, n), v), 0.0), 40.0) * uSpec;
   vec3 col = uColor * (uTint + rim * 1.8 * uGlow) + vec3(spec + rim * 0.16);
-  float a = clamp((uFill + rim * uRim * uGlow + (lat + sweep) * (1.0 - rim) + spec) * uAlpha, 0.0, 1.0);
+  col = mix(col, uFlash * 1.4, clamp(uFlashAmt * (0.25 + rim * 1.2), 0.0, 1.0));
+  float a = clamp((uFill + rim * uRim * uGlow + (lat + sweep) * (1.0 - rim) + spec + uFlashAmt * rim * 0.9) * uAlpha * uDim, 0.0, 1.0);
   gl_FragColor = vec4(col, a);
 }`;
 
@@ -79,7 +88,16 @@ interface Hover {
  * APIs inside as moons; the code it talks to orbits as planets; relations run
  * moon to moon, with pulses travelling in the direction of use.
  */
-export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props) {
+export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact = null, logos = [], lineage = false, onLineage }: Props) {
+  const impactRef = useRef<Impact | null>(null);
+  const logosRef = useRef<string[]>([]);
+  const impactSeq = useRef(0);
+  const lastSeq = useRef(-1);
+  if (impactRef.current !== impact || logosRef.current.join() !== logos.join()) {
+    impactRef.current = impact;
+    logosRef.current = logos;
+    impactSeq.current++;
+  }
   const box = useRef<HTMLDivElement>(null);
   const S = useSettings();
   const settingsRef = useRef(S);
@@ -172,6 +190,9 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           uSweepOn: { value: on(C, "sys.sweep") ? 1 : 0 },
           uSweepSpeed: { value: num(C, "sys.sweepSpeed") },
           uAlpha: { value: num(C, "sys.alpha") },
+          uFlash: { value: new THREE.Color(0xffffff) },
+          uFlashAmt: { value: 0 },
+          uDim: { value: 1 },
         },
         vertexShader: GLASS_VERT,
         fragmentShader: GLASS_FRAG,
@@ -216,6 +237,9 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
 
     // Everything clickable, by kind.
     const moonMeshes: THREE.Mesh[] = [];
+    const moonLook = new Map<THREE.Mesh, { color: THREE.Color; opacity: number; size: number; path: string }>();
+    const bodyLabel = new Map<string, HTMLElement>(); // body id -> label element
+    const bodyPaths = new Map<string, Set<string>>([[SUN, new Set(sys.sun.paths)], ...sys.planets.map((p): [string, Set<string>] => [p.id, new Set(p.paths)])]);
     const bodyMeshes: THREE.Mesh[] = [];
     const anchor = new Map<string, THREE.Object3D>(); // moon or body id -> object
     const info = new Map<THREE.Object3D, { body?: Body; moon?: Moon }>();
@@ -251,6 +275,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           parent.add(g);
         }
         moonMeshes.push(mesh);
+        moonLook.set(mesh, { color: mat.color.clone(), opacity: mat.opacity, size, path: m.path });
         anchor.set(m.id, mesh);
         info.set(mesh, { moon: m });
       });
@@ -286,6 +311,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       "sun",
     );
     sunLabel.position.set(0, R + 3, 0);
+    bodyLabel.set(SUN, sunLabel.element);
     sunGroup.add(sunLabel);
 
     // Planets on tilted orbits, strongest closest.
@@ -318,6 +344,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
       info.set(mesh, { body: p });
       const l = label(p.label, `uses ${p.uses} · used ${p.usedBy}×`, "planet");
       l.position.set(0, rp + 1.6, 0);
+      bodyLabel.set(p.id, l.element);
       body.add(l);
       body.position.set(Math.cos(i * 1.7) * r, 0, Math.sin(i * 1.7) * r);
       orbits.push({ pivot, body, inner, r, angle: i * 1.7, speed: num(C, "sys.orbitSpeed") * 0.05 * Math.pow((R * 2.3 * sp) / r, 1.5) });
@@ -393,6 +420,71 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
     } else fit();
     resetRef.current = fit;
 
+    lastSeq.current = -1;
+    const CHANGED = new THREE.Color(str(C, "lin.changed"));
+    const RIPPLE = new THREE.Color(str(C, "lin.ripple"));
+    const linkPath = (id: string) => (id.includes("::") ? id.split("::")[0] : null);
+    let rippleOf = new Set<SysLink>();
+    const rippleLink = (l: SysLink) => rippleOf.has(l);
+    const bodyKind = new Map<string, "changed" | "hit" | "none">();
+    const restyleLineage = () => {
+      const lin = impactRef.current;
+      // A link carries the change if a rippling file pair runs through it; a cut moon stands for its whole body.
+      rippleOf = new Set();
+      if (lin && lin.ripple.length) {
+        const keys = new Set(lin.ripple.map((r) => `${r.from}>${r.to}`));
+        for (const l of sys.links) {
+          const a = linkPath(l.from);
+          const b = linkPath(l.to);
+          const hit =
+            a && b
+              ? keys.has(`${a}>${b}`)
+              : lin.ripple.some((r) => (a ? r.from === a : !!bodyPaths.get(l.fromBody)?.has(r.from)) && (b ? r.to === b : !!bodyPaths.get(l.toBody)?.has(r.to)));
+          if (hit) rippleOf.add(l);
+        }
+      }
+      for (const [id, paths] of bodyPaths) {
+        const kind = !lin ? "none" : [...paths].some((p) => lin.changed.has(p)) ? "changed" : [...paths].some((p) => lin.hits.has(p)) ? "hit" : "none";
+        bodyKind.set(id, kind);
+        const m = shells.get(id);
+        if (m) {
+          m.uniforms.uFlash.value.copy(kind === "hit" ? RIPPLE : CHANGED);
+          m.uniforms.uFlashAmt.value = 0;
+          m.uniforms.uDim.value = lin && kind === "none" ? Math.max(0.15, num(C, "lin.dim")) : 1;
+        }
+        const el = bodyLabel.get(id);
+        if (el) {
+          el.classList.toggle("lin-changed", kind === "changed");
+          el.classList.toggle("lin-hit", kind === "hit");
+          el.classList.toggle("lin-dim", !!lin && kind === "none");
+          el.querySelector(".sys-logos")?.remove();
+          if (kind === "changed" && logosRef.current.length) {
+            const row = document.createElement("div");
+            row.className = "sys-logos";
+            for (const src of logosRef.current) {
+              const img = document.createElement("img");
+              img.src = src;
+              row.appendChild(img);
+            }
+            el.appendChild(row);
+          }
+        }
+      }
+      for (const [mesh, look] of moonLook) {
+        const mat = mesh.material as THREE.MeshBasicMaterial;
+        mesh.scale.setScalar(look.size);
+        mat.color.copy(look.color);
+        mat.opacity = look.opacity;
+        if (!lin) continue;
+        if (lin.changed.has(look.path)) mat.opacity = 1;
+        else if (lin.hits.has(look.path)) {
+          mat.color.copy(RIPPLE);
+          mat.opacity = 1;
+          mesh.scale.setScalar(look.size * 1.25);
+        } else mat.opacity = look.opacity * 0.18;
+      }
+    };
+
     // Fly the view to an object.
     let fly: { from: THREE.Vector3; to: THREE.Object3D; t: number } | null = null;
 
@@ -412,6 +504,24 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           o.inner.rotation.y += dt * 0.12 * num(C, "sys.spin");
         }
       }
+      // Lineage: what the commit changed blinks, what it reaches is marked.
+      const lin = impactRef.current;
+      const blink = on(C, "lin.blinkOn") ? 0.5 + 0.5 * Math.sin((time * Math.PI * 1000) / Math.max(150, num(C, "lin.blink"))) : 1;
+      if (impactSeq.current !== lastSeq.current) {
+        lastSeq.current = impactSeq.current;
+        restyleLineage();
+      }
+      if (lin) {
+        for (const [mesh, look] of moonLook) {
+          if (!lin.changed.has(look.path)) continue;
+          mesh.scale.setScalar(look.size * (1 + 0.55 * blink));
+          (mesh.material as THREE.MeshBasicMaterial).color.copy(look.color).lerp(CHANGED, 0.4 + 0.6 * blink);
+        }
+        for (const [id, m] of shells) {
+          const k = bodyKind.get(id);
+          m.uniforms.uFlashAmt.value = k === "changed" ? 0.25 + 0.75 * blink : k === "hit" ? 0.55 : 0;
+        }
+      }
       // Lines and pulses follow the bodies.
       for (const { l, line, base } of lineObjs) {
         endpoints(l);
@@ -422,12 +532,19 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
         }
         arr.needsUpdate = true;
         const m = line.material as THREE.LineBasicMaterial;
-        m.opacity = focus === null && !focusLink ? base : lit(l) ? 1 : num(C, "sys.dimOpacity");
+        if (lin) {
+          const r = rippleLink(l);
+          m.color.copy(r ? RIPPLE : l.kind === "import" ? IMPORT : CALL);
+          m.opacity = focusLink || focus !== null ? (lit(l) ? 1 : num(C, "sys.dimOpacity")) : r ? 0.35 + 0.65 * blink : base * 0.12;
+        } else {
+          m.color.copy(l.kind === "import" ? IMPORT : CALL);
+          m.opacity = focus === null && !focusLink ? base : lit(l) ? 1 : num(C, "sys.dimOpacity");
+        }
       }
       const pp = pulseGeo.getAttribute("position") as THREE.BufferAttribute;
       for (let i = 0; i < PULSES; i++) {
         const l = sys.links[pulseLink[i]];
-        if (!l || !lit(l)) {
+        if (!l || !lit(l) || (lin && !rippleLink(l))) {
           pp.setXYZ(i, 0, -1e5, 0);
           continue;
         }
@@ -632,6 +749,11 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus }: Props
           {sys.planets.length} planets · {sys.links.length} relations
           {sys.hidden.planets > 0 && ` · ${sys.hidden.planets} smaller planets left out`}
         </em>
+        {onLineage && (
+          <button className={`sys-btn${lineage ? " here" : ""}`} onClick={onLineage} title="step through commits: what each changed blinks, what it reaches turns red">
+            ⟲ lineage
+          </button>
+        )}
         <button className={`sys-btn${still ? " here" : ""}`} onClick={toggleStill} title="stop or start the orbits and spinning; pulses keep flowing">
           {still ? "⟳ start rotation" : "⏸ stop rotation"}
         </button>

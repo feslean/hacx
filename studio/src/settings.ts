@@ -2,6 +2,7 @@
 // settings panel is drawn from this list, values persist in localStorage, and
 // the theme part is applied as CSS variables.
 import { useSyncExternalStore } from "react";
+import { inTauri } from "./connect";
 
 type Base = { key: string; section: Section; label: string; hint?: string };
 export type Def =
@@ -40,7 +41,7 @@ export const DEFS: Def[] = [
   n("Transparency", "map.nodeOpacity", "Map cards", 0.96, 0, 1, 0.01),
   n("Transparency", "map.labelAlpha", "Map labels", 1, 0, 1, 0.01),
   n("Transparency", "map.edgeOpacity", "Map links", 0.35, 0.02, 1, 0.01),
-  n("Transparency", "sys.bgAlpha", "3D background", 1, 0, 1, 0.01),
+  n("Transparency", "sys.bgAlpha", "3D background", 1, 0, 1, 0.01, { hint: "below 1 the desktop shows through behind the 3D view" }),
   n("Transparency", "sys.alpha", "3D spheres", 1, 0, 2, 0.02, { unit: "×" }),
   n("Transparency", "sys.moonAlpha", "3D moons", 1, 0, 1, 0.01),
   n("Transparency", "sys.linkOpacity", "3D arcs", 1, 0, 3, 0.05, { unit: "×" }),
@@ -230,6 +231,8 @@ function applyCss(v: Values) {
   root.style.setProperty("--sys-label", `${v["sys.labelSize"]}px`);
 }
 applyCss(values);
+// In the desktop app the window itself is transparent; in a browser there is nothing behind the page.
+if (inTauri()) document.documentElement.classList.add("tauri");
 
 function commit(next: Values) {
   values = next;

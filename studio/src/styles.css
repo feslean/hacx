@@ -564,3 +564,15 @@ input { font: inherit; }
 .set-io div { display: flex; gap: 8px; align-items: center; }
 .set-err { color: var(--c-removed); font-size: 11px; }
 .chip.settings-btn { cursor: pointer; }
+
+/* The 3D view stands alone: the 2D map under it is hidden, and its see-through background reaches the window (the desktop in the app). */
+.pane-center:has(.sys) :is(.map, .map-crumbs, .map-zoom, .map-hint, .map-info, .map-pair, .legend, .heat-legend):not(.sys *) { visibility: hidden; }
+.pane-center:has(.sys) .lineage { z-index: 7; }
+.sys-label .sys-logos { display: flex; gap: 3px; justify-content: center; margin-top: 2px; }
+.sys-label .sys-logos img { width: 16px; height: 16px; object-fit: contain; filter: drop-shadow(0 0 3px #000); }
+.sys-label.lin-changed b { color: var(--lin-changed, #fbbf24); }
+.sys-label.lin-hit b { color: var(--lin-ripple, #f87171); }
+.sys-label.lin-dim { opacity: 0.35; }
+.pane-center:has(.sys) { background: transparent; }
+html.tauri, html.tauri body:has(.sys) { background: transparent; }
+html:not(.tauri) { background: #000; }

@@ -191,6 +191,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
   // Lineage: step through commits; what each changed blinks, and so do the
   // links that carry it to the code that uses it.
   const [lineage, setLineage] = useState(false);
+  const S = useSettings();
   const logosReady = useLogos();
   const [log, setLog] = useState<LogEntry[] | null>(null);
   const [at, setAt] = useState(0);
@@ -255,11 +256,15 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
   const entry = lineage && log && log.length ? (reports.get(log[idx].id) ?? null) : null;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const impact = useMemo(() => (entry ? impactOf(graph, entry) : null), [entry, graph.edges]);
+  const linLogos = useMemo(
+    () => (entry && S["lin.logos"] === true ? agentsOf(entry.change, entry.agents).map(logoData).filter((x): x is string => !!x) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [entry, logosReady, S["lin.logos"]],
+  );
   // A relation view: two ends and every link between them.
   const [pair, setPair] = useState<{ a: Side; b: Side } | null>(null);
   // The 3D planetary view, with this as its sun.
   const [system, setSystem] = useState<Side | null>(null);
-  const S = useSettings();
   const settingsRef = useRef(S);
   settingsRef.current = S;
   const mapKey = slice(S, "map.") + slice(S, "lin.");
@@ -790,7 +795,17 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       <div className="map-hint">{pv ? "click a file or line: its links · double-click empty space: zoom in (Shift: out) · + − 0" : "top: code that uses what is below · click a node: links · click a link: everything between its ends · double-click: expand in place · double-click empty space: zoom · + − 0"}</div>
       {system && (
         <Suspense fallback={<div className="sys sys-loading">Loading 3D…</div>}>
-          <System3D graph={graph} sun={system} onClose={() => setSystem(null)} onOpen={onOpen} onFocus={setSystem} />
+          <System3D
+            graph={graph}
+            sun={system}
+            onClose={() => setSystem(null)}
+            onOpen={onOpen}
+            onFocus={setSystem}
+            impact={impact}
+            logos={linLogos}
+            lineage={lineage}
+            onLineage={() => setLineage((v) => !v)}
+          />
         </Suspense>
       )}
     </>
