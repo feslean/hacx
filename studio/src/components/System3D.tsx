@@ -6,6 +6,7 @@ import { dirColor, type Graph } from "../api";
 import type { Side } from "../mapModel";
 import { agentColor, type Impact } from "../lineage";
 import { OrgContext } from "../org";
+import { useCoord } from "../coord";
 import { logoData, useLogos } from "../agentLogos";
 import { buildSystem, SUN, WHOLE, type Body, type Moon, type SysLink } from "../systemModel";
 import { num, on, settings, slice, str, useSettings } from "../settings";
@@ -29,6 +30,10 @@ interface Props {
 
 /** How long a live edit glows. */
 const LIVE_MS = 8000;
+/** An agent counts as working on its lease while it ran hx this recently (s). */
+const WORKING_S = 180;
+/** How long edits stay in the live feed. */
+const FEED_MS = 5 * 60 * 1000;
 
 /** An agent's logo, or a colored initial when its brand is unknown. */
 function agentBadge(agent: string): HTMLElement {
@@ -114,23 +119,31 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
   // Live work: which files are being edited right now, and by whom.
   const { local } = useContext(OrgContext);
   const logosReady = useLogos();
-  const liveRef = useRef<{ edits: Map<string, number>; who: Map<string, string> }>({ edits: new Map(), who: new Map() });
+  // Agents at work: a lease held by an agent that ran hx in the last few minutes.
+  const coord = useCoord();
+  const nowS = Math.floor(Date.now() / 1000);
+  const working = coord.leases
+    .map((l) => ({ l, seen: Math.max(0, ...(coord.presence ?? []).filter((p) => p.agent === l.holder).map((p) => p.seen)) }))
+    .filter(({ seen }) => nowS - seen <= WORKING_S)
+    .map(({ l, seen }) => ({ target: l.target, agent: l.holder, note: l.note ?? "", seen }));
+  const liveRef = useRef<{ edits: Map<string, number>; who: Map<string, string>; working: typeof working }>({ edits: new Map(), who: new Map(), working: [] });
   const liveSeq = useRef(0);
   {
     const who = new Map([...local].filter(([p]) => liveEdits?.has(p)).map(([p, e]) => [p, e.agent]));
-    const sig = [...(liveEdits ?? new Map())].map(([p, at]) => `${p}@${at}`).join() + [...who].join() + String(logosReady);
+    const sig =
+      [...(liveEdits ?? new Map())].map(([p, at]) => `${p}@${at}`).join() + [...who].join() + String(logosReady) + working.map((w) => `${w.agent}>${w.target}`).join();
     if ((liveRef.current as { sig?: string }).sig !== sig) {
-      liveRef.current = Object.assign({ edits: new Map(liveEdits ?? []), who }, { sig });
+      liveRef.current = Object.assign({ edits: new Map(liveEdits ?? []), who, working }, { sig });
       liveSeq.current++;
     }
   }
   const lastLive = useRef(-1);
   const feed = [...local]
-    .filter(([, e]) => Date.now() - e.at < 60000)
+    .filter(([, e]) => Date.now() - e.at < FEED_MS)
     .sort((a, b) => b[1].at - a[1].at)
     .slice(0, 8);
   const [, setTick] = useState(0);
-  const feeding = feed.length > 0;
+  const feeding = feed.length > 0 || working.length > 0;
   useEffect(() => {
     if (!feeding) return;
     const t = window.setInterval(() => setTick((x) => x + 1), 1000);
@@ -472,13 +485,15 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
     const LIVE = new THREE.Color(str(C, "map.liveColor"));
     const liveMoons = new Map<THREE.Mesh, number>();
     const liveBodies = new Map<string, number>();
+    const workBodies = new Set<string>();
     const bodyFor = (path: string): string | null => {
       for (const p of sys.planets) if (path === p.id || path.startsWith(`${p.id}/`)) return p.id;
       if (sun.id === WHOLE) return path.includes("/") ? null : SUN;
       return sys.sun.paths.includes(path) ? SUN : null;
     };
     const restyleLive = () => {
-      const { edits, who } = liveRef.current;
+      const { edits, who, working } = liveRef.current;
+      workBodies.clear();
       for (const [mesh] of liveMoons) {
         const look = moonLook.get(mesh)!;
         const mat = mesh.material as THREE.MeshBasicMaterial;
@@ -503,6 +518,16 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           agents.set(b, m);
         }
       }
+      const busy = new Map<string, Set<string>>(); // body -> agents editing it right now
+      for (const [b, m] of agents) busy.set(b, new Set(m.keys()));
+      for (const w of working) {
+        const b = bodyFor(w.target.split("::")[0]);
+        if (!b) continue;
+        workBodies.add(b);
+        const m = agents.get(b) ?? new Map<string, number>();
+        if (!m.has(w.agent)) m.set(w.agent, 0);
+        agents.set(b, m);
+      }
       for (const [id, el] of bodyLabel) {
         el.querySelector(".sys-live")?.remove();
         const as = agents.get(id);
@@ -512,6 +537,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
         row.className = "sys-live";
         for (const [a] of [...as].sort((x, y) => y[1] - x[1])) {
           const chip = document.createElement("span");
+          if (!busy.get(id)?.has(a)) chip.className = "idle";
           chip.appendChild(agentBadge(a));
           const name = document.createElement("em");
           name.textContent = a;
@@ -624,8 +650,15 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
         if (!m) continue;
         const k = Math.max(0, 1 - (nowMs - at) / LIVE_MS);
         m.uniforms.uFlash.value.copy(LIVE);
-        m.uniforms.uFlashAmt.value = k * (0.55 + 0.45 * fast);
+        m.uniforms.uFlashAmt.value = Math.max(k * (0.55 + 0.45 * fast), workBodies.has(id) ? 0.2 + 0.12 * Math.sin(time * 2.5) : 0);
         if (k === 0) liveBodies.delete(id);
+      }
+      for (const id of workBodies) {
+        if (liveBodies.has(id)) continue;
+        const m = shells.get(id);
+        if (!m) continue;
+        m.uniforms.uFlash.value.copy(LIVE);
+        m.uniforms.uFlashAmt.value = 0.2 + 0.12 * Math.sin(time * 2.5);
       }
 
       // Lineage: what the commit changed blinks, what it reaches is marked.
@@ -885,9 +918,22 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           ⤢ reset view
         </button>
       </nav>
-      {feed.length > 0 && (
+      {(feed.length > 0 || working.length > 0) && (
         <div className="sys-feed">
           <b>live</b>
+          {working.map((w) => (
+            <div key={`${w.agent}>${w.target}`} className="work">
+              <span className="sys-feed-who">
+                {logoData(w.agent) ? <img src={logoData(w.agent)!} alt="" /> : <i style={{ background: agentColor(w.agent) }}>{w.agent[0]?.toUpperCase()}</i>}
+                {w.agent}
+              </span>
+              <span>
+                working on <code>{w.target}</code>
+                {w.note && ` · ${w.note}`}
+              </span>
+              <time>{Math.max(0, nowS - w.seen)}s</time>
+            </div>
+          ))}
           {feed.map(([path, e]) => (
             <div key={path} className={Date.now() - e.at < LIVE_MS ? "now" : ""}>
               <span className="sys-feed-who">
