@@ -259,6 +259,26 @@ input { font: inherit; }
 .lineage .lin-agent { display: inline-flex; vertical-align: middle; margin-right: 8px; }
 .agent-logo { display: inline-block; object-fit: contain; vertical-align: middle; }
 .agent-logo.initial { display: inline-grid; place-items: center; border-radius: 50%; color: #0b0b10; font-weight: 700; }
+.sys { position: absolute; inset: 0; z-index: 5; background: radial-gradient(ellipse at 50% 40%, #141426 0%, #0a0a12 55%, #06060a 100%); }
+.sys-loading { display: grid; place-items: center; color: var(--muted); }
+.sys-canvas { position: absolute; inset: 0; }
+.sys-canvas canvas { display: block; cursor: grab; }
+.sys-labels { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.sys .map-crumbs, .sys-panel, .sys-tip, .sys-legend { z-index: 2; }
+.sys-panel { background: color-mix(in srgb, var(--panel) 96%, transparent) !important; }
+.sys-label { display: flex; flex-direction: column; align-items: center; font-family: var(--sans, "Segoe UI", system-ui, sans-serif); text-shadow: 0 1px 3px #000, 0 0 8px #000; pointer-events: none; }
+.sys-label b { color: #eef; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.sys-label span { color: #9a9ab0; font-size: 10.5px; white-space: nowrap; }
+.sys-label.sun b { font-size: 15px; }
+.sys .map-crumbs .sys-btn { margin-left: 6px; }
+.sys-tip { position: absolute; pointer-events: none; display: flex; flex-direction: column; gap: 2px; max-width: 380px; padding: 7px 10px; border-radius: 8px; background: color-mix(in srgb, #0b0b12 92%, transparent); border: 1px solid var(--line-2); font-size: 11.5px; color: var(--muted); font-family: var(--mono, "JetBrains Mono", Consolas, monospace); word-break: break-all; }
+.sys-tip b { color: var(--text, #e8e8ee); font-size: 12.5px; }
+.sys-panel { width: 360px; }
+.sys-panel .pair-rel a { cursor: pointer; text-decoration: underline dotted; }
+.sys-legend { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 14px; padding: 7px 12px; border-radius: 9px; background: color-mix(in srgb, var(--panel) 88%, transparent); border: 1px solid var(--line); font-size: 11.5px; color: var(--muted); }
+.sys-legend .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+.sys-legend .dot.api { background: #e8e8ff; box-shadow: 0 0 6px #b0b0ff; }
+.sys-legend .dot.caller { background: #55557a; }
 .map-crumbs button.chip { margin-left: 6px; border-style: dashed; color: var(--text, #e8e8ee); }
 
 /* ---- history ----------------------------------------------------------- */

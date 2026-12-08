@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type Client, type FileReport, type Graph, type LogEntry } from "../api";
 import { agentsOf, impactOf, shortId, when } from "../lineage";
 import { brandKey, logoData, useLogos } from "../agentLogos";
 import { cardArt, type ArtKind } from "../mapArt";
 import AgentLogo from "./AgentLogo";
+// three.js loads only when the 3D view opens.
+const System3D = lazy(() => import("./System3D"));
 import { heatColor, useLens } from "../lens";
 import {
   beyondByFolder,
@@ -159,6 +161,8 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
   const impact = useMemo(() => (entry ? impactOf(graph, entry) : null), [entry, graph.edges]);
   // A relation view: two ends and every link between them.
   const [pair, setPair] = useState<{ a: Side; b: Side } | null>(null);
+  // The 3D planetary view, with this as its sun.
+  const [system, setSystem] = useState<Side | null>(null);
   const showPair = (a: Side, b: Side) => {
     setPicked(null);
     setPair({ a, b });
@@ -566,6 +570,9 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
           <button className={`lin-toggle${lineage ? " here" : ""}`} onClick={() => setLineage((v) => !v)}>
             ⟲ lineage
           </button>
+          <button onClick={() => setSystem(pv.a)} title={`${pv.a.label} as the sun of a 3D system`}>
+            ◍ 3D
+          </button>
           <b className="pair-title">
             {pv.a.label} ⇄ {pv.b.label}
           </b>
@@ -725,6 +732,9 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
             ) : (
               <button onClick={() => onOpen(info.id)}>open code</button>
             )}
+            <button onClick={() => setSystem(sideOf(info))} title="this as the sun of a 3D system: its APIs inside, what it talks to in orbit">
+              ◍ 3D system
+            </button>
             {info.parent && (
               <button onClick={() => { setPicked(null); setOpen((o) => closeIn(o, info.parent!)); }}>collapse</button>
             )}
@@ -744,6 +754,11 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         )}
       </div>
       <div className="map-hint">{pv ? "click a file or line: its links · double-click empty space: zoom in (Shift: out) · + − 0" : "top: code that uses what is below · click a node: links · click a link: everything between its ends · double-click: expand in place · double-click empty space: zoom · + − 0"}</div>
+      {system && (
+        <Suspense fallback={<div className="sys sys-loading">Loading 3D…</div>}>
+          <System3D graph={graph} sun={system} onClose={() => setSystem(null)} onOpen={onOpen} onFocus={setSystem} />
+        </Suspense>
+      )}
     </>
   );
 }
