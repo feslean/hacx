@@ -49,8 +49,15 @@ fn walker(root: &Path) -> ignore::Walk {
         .parents(false)
         .add_custom_ignore_filename(IGNORE_FILE)
         .filter_entry(|e| {
+            if e.depth() == 0 || !e.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
             let n = e.file_name();
-            !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && (n == ".git" || n == ".hacx"))
+            // Another repository inside this one (a nested clone, a git
+            // worktree whose `.git` is a file, a submodule, a hacx repo) is
+            // not part of it: skipped like git does.
+            let p = e.path();
+            !(n == ".git" || n == ".hacx" || p.join(".git").exists() || p.join(".hacx").is_dir())
         })
         .build()
 }
@@ -316,6 +323,27 @@ pub fn line_stats(old: &[u8], new: &[u8]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_skips_nested_repositories_like_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo::init(tmp.path()).unwrap();
+        let d = tmp.path();
+        fs::write(d.join("a.txt"), "a").unwrap();
+        // A git worktree: `.git` is a file pointing elsewhere.
+        fs::create_dir_all(d.join(".claude/worktrees/w1/src")).unwrap();
+        fs::write(d.join(".claude/worktrees/w1/.git"), "gitdir: elsewhere").unwrap();
+        fs::write(d.join(".claude/worktrees/w1/src/b.txt"), "b").unwrap();
+        // A nested clone and a nested hacx repo.
+        fs::create_dir_all(d.join("vendor/clone/.git")).unwrap();
+        fs::write(d.join("vendor/clone/c.txt"), "c").unwrap();
+        Repo::init(d.join("sub")).unwrap();
+        fs::write(d.join("sub/s.txt"), "s").unwrap();
+        fs::write(d.join(".claude/settings.json"), "{}").unwrap();
+        let t = scan(&repo, false).unwrap();
+        let paths: Vec<&str> = t.keys().map(|k| k.as_str()).collect();
+        assert_eq!(paths, vec![".claude/settings.json", "a.txt"], "{paths:?}");
+    }
 
     #[test]
     fn scan_respects_ignores_and_normalizes() {
