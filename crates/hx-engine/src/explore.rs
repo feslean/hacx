@@ -253,7 +253,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
     let mut order: Vec<(usize, f64)> = by_file.iter().map(|(&f, (s, _))| (f, *s)).collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
     out.push_str("\nMAP (file: matching definitions, best first)\n");
-    let map_cap = budget / 5;
+    let map_cap = budget / 8;
     let map_start = out.len();
     let top = order.first().map(|o| o.1).unwrap_or(0.0);
     for (n, &(fi, fs)) in order.iter().enumerate() {
@@ -274,8 +274,63 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         out.push_str(&line);
     }
 
-    // 2. Code, best definitions first, until the budget (minus room for tests/docs) is used.
-    let code_cap = budget.saturating_sub(budget / 7);
+    // 2b. The recipe: the newest past change that extended one of the best
+    // definitions, trimmed to its related parts. Copying it is usually the
+    // shortest way to do the task the way the project does things.
+    let mut recipe = String::new();
+    if let Ok(head) = repo.head()
+        && let Some(tip) = head.id
+    {
+        let top: Vec<(&str, &str)> = defs
+            .iter()
+            .take(16)
+            .map(|d| (files[d.file].path.as_str(), files[d.file].syms[d.sym].path.as_str()))
+            .collect();
+        let mut seen_changes = HashSet::new();
+        let mut best: Option<((usize, i64), usize)> = None;
+        for (k, d) in defs.iter().enumerate().take(14) {
+            let f = &files[d.file];
+            let s = &f.syms[d.sym];
+            if !matches!(s.kind.as_str(), "function" | "method") || s.name.starts_with("_debug") {
+                continue;
+            }
+            let Ok(Some((id, c, wide))) = crate::precedent::find(repo, tip, &f.path, &s.path) else { continue };
+            if wide < 3 || !seen_changes.insert(id) {
+                continue;
+            }
+            let Ok(t) = crate::heat::touches(repo, id, &c) else { continue };
+            let covered = top
+                .iter()
+                .map(|(fp, sp)| {
+                    // Extending existing code is the closer analogy than creating it.
+                    let st = t.iter().filter(|tf| tf.path == *fp).flat_map(|tf| tf.symbols.iter()).find(|x| x.path == *sp).map(|x| x.status);
+                    match st {
+                        Some(hx_symbols::SymbolStatus::Modified) => 3,
+                        Some(_) => 1,
+                        None => 0,
+                    }
+                })
+                .sum::<usize>();
+            let key = (covered, c.timestamp);
+            if std::env::var_os("HX_DEBUG").is_some() {
+                eprintln!("recipe candidate {}::{} -> {} covered {covered}", f.path, s.path, id.short());
+            }
+            if best.is_none_or(|b| key > b.0) {
+                best = Some((key, k));
+            }
+        }
+        if let Some((_, k)) = best {
+            let d = &defs[k];
+            let (f, s) = (&files[d.file], &files[d.file].syms[d.sym]);
+            if let Ok(text) = crate::precedent::precedent(repo, tip, &f.path, &s.path, opts.budget * 2 / 5) {
+                recipe = format!("\nPRECEDENT (how the project last extended this code; follow the same steps)\n{text}");
+            }
+        }
+    }
+
+    // 2. Code, best definitions first, until the budget (minus the recipe and
+    // room for tests, docs and rules) is used.
+    let code_cap = budget.saturating_sub(6000).saturating_sub(recipe.len());
     out.push_str("\nCODE (best matches; longer ones show only matching lines)\n");
     let mut shown: Vec<&Def> = Vec::new();
     let mut skipped: Vec<&Def> = Vec::new();
@@ -333,60 +388,6 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
             names.join(", "),
             if skipped.len() > 15 { ", …" } else { "" }
         ));
-    }
-
-    // 2b. The recipe: the newest past change that extended one of the best
-    // definitions, trimmed to its related parts. Copying it is usually the
-    // shortest way to do the task the way the project does things.
-    let mut recipe = String::new();
-    if let Ok(head) = repo.head()
-        && let Some(tip) = head.id
-    {
-        let top: Vec<(&str, &str)> = shown
-            .iter()
-            .take(16)
-            .map(|d| (files[d.file].path.as_str(), files[d.file].syms[d.sym].path.as_str()))
-            .collect();
-        let mut seen_changes = HashSet::new();
-        let mut best: Option<((usize, i64), usize)> = None;
-        for (k, d) in shown.iter().enumerate().take(14) {
-            let f = &files[d.file];
-            let s = &f.syms[d.sym];
-            if !matches!(s.kind.as_str(), "function" | "method") || s.name.starts_with("_debug") {
-                continue;
-            }
-            let Ok(Some((id, c, wide))) = crate::precedent::find(repo, tip, &f.path, &s.path) else { continue };
-            if wide < 3 || !seen_changes.insert(id) {
-                continue;
-            }
-            let Ok(t) = crate::heat::touches(repo, id, &c) else { continue };
-            let covered = top
-                .iter()
-                .map(|(fp, sp)| {
-                    // Extending existing code is the closer analogy than creating it.
-                    let st = t.iter().filter(|tf| tf.path == *fp).flat_map(|tf| tf.symbols.iter()).find(|x| x.path == *sp).map(|x| x.status);
-                    match st {
-                        Some(hx_symbols::SymbolStatus::Modified) => 3,
-                        Some(_) => 1,
-                        None => 0,
-                    }
-                })
-                .sum::<usize>();
-            let key = (covered, c.timestamp);
-            if std::env::var_os("HX_DEBUG").is_some() {
-                eprintln!("recipe candidate {}::{} -> {} covered {covered}", f.path, s.path, id.short());
-            }
-            if best.is_none_or(|b| key > b.0) {
-                best = Some((key, k));
-            }
-        }
-        if let Some((_, k)) = best {
-            let d = shown[k];
-            let (f, s) = (&files[d.file], &files[d.file].syms[shown[k].sym]);
-            if let Ok(text) = crate::precedent::precedent(repo, tip, &f.path, &s.path, opts.budget * 2 / 5) {
-                recipe = format!("\nPRECEDENT (how the project last extended this code; follow the same steps)\n{text}");
-            }
-        }
     }
 
     // 3. Tests that name the files or definitions shown.
@@ -497,7 +498,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
     }
     out.push_str(&recipe);
 
-    out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes\n");
+    out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes and new files (no Read or editor calls needed; see hx --help)\n");
     Ok(reorder(&out))
 }
 

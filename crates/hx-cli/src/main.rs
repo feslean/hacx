@@ -30,8 +30,11 @@ fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
        Follow the precedent; it shows every file such a change has to touch.
   2. hx code <FILE::NAME> <FILE::NAME> ...   everything else you need, in ONE call
        (also FILE:LINE or a bare NAME). hx precedent FILE::NAME for another recipe.
-  3. hx edit <<'EOF' ... EOF   ALL edits and new files in ONE call (format below);
-       nothing is written unless every edit applies, so just fix and resend.
+  3. hx edit <<'EOF' ... EOF   ALL edits AND new files in ONE call (format below).
+       Use it instead of your editor/Write tools: 10 edits there are 10 calls (plus a
+       Read before each); here they are one, anchored by definition name, so no Read
+       is needed. Nothing is written unless every edit applies: fix the one named
+       in the error and resend the same script.
   4. the project's own steps from RULES (e.g. a string extractor), then
        hx diff --stat && hx commit -m \"msg\"
 ";
@@ -49,7 +52,8 @@ Changing code:
   @@ insert-after <file>::<name>     lines to add after that definition (also
   <new lines>                        insert-before, replace, delete, append <file>)
   @@ change <file>::<name>           blocks: old text (must occur once inside that
-  <<<                                definition; indentation may differ) → new text
+  <<<                                definition, or the file with `@@ change <file>`;
+                                     indentation may differ) → new text
   <old lines>
   ===
   <new lines>
@@ -220,7 +224,7 @@ enum Cmd {
         #[arg(long = "in", value_name = "PATH")]
         paths: Vec<String>,
         /// Output size in tokens.
-        #[arg(long, default_value_t = 9000)]
+        #[arg(long, default_value_t = 7000)]
         budget: usize,
     },
     /// The past change that last extended FILE::NAME, trimmed to the parts

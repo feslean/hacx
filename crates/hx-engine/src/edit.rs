@@ -65,6 +65,8 @@ pub fn parse(script: &str, rel: impl Fn(&str) -> Result<String>) -> Result<Vec<O
                     bail!("line {}: @@ {verb} needs a target (path or path::name)", i + 1);
                 }
                 let (file, symbol) = match target.split_once("::") {
+                    // `file::(top level)`, `file::` or `file::*`: the whole file.
+                    Some((f, s)) if matches!(s.trim(), "" | "*" | "(top level)" | "(top-level)" | "top level" | "(file)") => (f.to_string(), None),
                     Some((f, s)) => (f.to_string(), Some(s.trim().to_string())),
                     None => (target.clone(), None),
                 };
@@ -325,7 +327,10 @@ pub fn apply(repo: &Repo, ops: &[Op]) -> Result<Vec<FileOut>> {
         bail!("nothing was written; {} of {} operation(s) failed:\n  {}", errors.len(), ops.len(), errors.join("\n  "));
     }
     let mut out = Vec::new();
-    for (path, (orig, t, n)) in &texts {
+    for (path, (orig, t, n)) in &mut texts {
+        if orig.is_none() {
+            t.crlf = neighbours_crlf(repo, path);
+        }
         let new = t.bytes();
         let full = repo.root().join(path);
         if let Some(dir) = full.parent() {
@@ -345,6 +350,31 @@ pub fn apply(repo: &Repo, ops: &[Op]) -> Result<Vec<FileOut>> {
         });
     }
     Ok(out)
+}
+
+/// New files take the line endings most files beside them use.
+fn neighbours_crlf(repo: &Repo, path: &str) -> bool {
+    let dir = repo.root().join(path).parent().map(|d| d.to_path_buf()).unwrap_or_else(|| repo.root().to_path_buf());
+    let ext = std::path::Path::new(path).extension().map(|e| e.to_os_string());
+    let Ok(rd) = std::fs::read_dir(&dir) else { return false };
+    let mut files: Vec<std::path::PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+    // Same extension first.
+    files.sort_by_key(|p| p.extension().map(|e| e.to_os_string()) != ext);
+    let (mut crlf, mut lf) = (0, 0);
+    for f in files.iter().take(6) {
+        let Ok(b) = std::fs::read(f) else { continue };
+        let head = &b[..b.len().min(64 << 10)];
+        if head.contains(&0) {
+            continue;
+        }
+        let n = head.iter().filter(|&&c| c == b'\n').count();
+        let r = head.windows(2).filter(|w| w == b"\r\n").count();
+        if n == 0 {
+            continue;
+        }
+        if r * 2 > n { crlf += 1 } else { lf += 1 }
+    }
+    crlf > lf
 }
 
 pub fn text(files: &[FileOut]) -> String {
@@ -384,6 +414,8 @@ mod tests {
             "extends Node\r\n\r\nfunc _a(ev):\r\n\tif ev == \"tickle\":\r\n\t\tprint(ev)\r\n\t\t_note(ev)\r\n\r\nfunc _b():\r\n\tpass\r\n\r\nfunc _note(ev):\r\n\tpass\r\n"
         );
         assert_eq!(fs::read_to_string(d.join("notes/k.gd")).unwrap(), "extends RefCounted\n");
+        apply(&repo, &parse("@@ create b.gd\nextends Node\npass\n", rel).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(d.join("b.gd")).unwrap(), "extends Node\r\npass\r\n", "takes main.gd's CRLF");
         let t = text(&out);
         assert!(t.contains("M main.gd  +4 -0") && t.contains("+ function _note") && t.contains("~ function _a") && t.contains("A notes/k.gd"), "{t}");
 
@@ -393,5 +425,9 @@ mod tests {
         assert!(e.contains("2 of 3 operation(s) failed") && e.contains("no _zzz in main.gd") && e.contains("old text not found"), "{e}");
         assert_eq!(fs::read_to_string(d.join("main.gd")).unwrap(), main);
         assert!(parse("hello\n@@ replace main.gd\n", rel).is_err());
+        let whole = parse("@@ change main.gd::(top level)\n<<<\nextends Node\n===\nextends Node2D\n>>>\n", rel).unwrap();
+        assert!(whole[0].symbol.is_none());
+        apply(&repo, &whole).unwrap();
+        assert!(fs::read_to_string(d.join("main.gd")).unwrap().starts_with("extends Node2D\r\n"));
     }
 }
