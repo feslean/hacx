@@ -9,6 +9,7 @@
 //! pages and DNS-rebinding attacks from reading the repository.
 
 mod api;
+mod hub;
 mod watch;
 
 use std::net::SocketAddr;
@@ -53,6 +54,10 @@ pub struct AppState {
     pub log: std::sync::Mutex<EventLog>,
     /// Woken on every new event.
     pub logged: Notify,
+    /// The organization as last seen on the hub.
+    pub org: std::sync::Mutex<hub::Org>,
+    /// Live edits on their way to the hub (set when the link starts).
+    pub hub_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<hub::Edit>>>,
 }
 
 #[derive(Default)]
@@ -84,7 +89,7 @@ impl AppState {
     }
 }
 
-fn new_token() -> String {
+pub fn new_token() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&std::process::id().to_le_bytes());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
@@ -126,6 +131,8 @@ async fn main() -> Result<()> {
         analyses: Default::default(),
         log: Default::default(),
         logged: Notify::new(),
+        org: Default::default(),
+        hub_tx: Default::default(),
     });
 
     let info_path = repo.local_dir().join("daemon.json");
@@ -138,6 +145,7 @@ async fn main() -> Result<()> {
     std::fs::write(&info_path, serde_json::to_vec_pretty(&info)?)?;
 
     let _watcher = watch::start(state.clone())?;
+    hub::start(state.clone());
     println!("hxd: serving {} on http://127.0.0.1:{port}", root.display());
 
     let app = api::router(state.clone());
@@ -151,6 +159,10 @@ async fn main() -> Result<()> {
         })
         .await?;
 
+    {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || hub::leave(&st)).await;
+    }
     // Only remove the file if it is still ours.
     if let Ok(cur) = std::fs::read(&info_path).map(|b| serde_json::from_slice::<DaemonInfo>(&b))
         && cur.is_ok_and(|c| c.pid == std::process::id()) {

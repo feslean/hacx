@@ -13,6 +13,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 notify = "9.0.0"
 hx-engine.workspace = true
 hx-git.workspace = true
+hx-remote.workspace = true
 hx-symbols.workspace = true
 serde.workspace = true
 serde_json.workspace = true

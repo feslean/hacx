@@ -5,6 +5,8 @@ import type { Nav } from "../App";
 import Banner from "./Banner";
 import OriginPanel from "./OriginPanel";
 import { useLens, type Regions } from "../lens";
+import { editorsOf, useNow, useOrg, type Editor } from "../org";
+import { EditorBadge, LiveCopy, editorColor } from "./Presence";
 
 interface Props {
   client: Client;
@@ -61,6 +63,12 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
   const [binary, setBinary] = useState(false);
   // Bumps when a file's text is in the editor, so reveals run after loading.
   const [loaded, setLoaded] = useState(0);
+  const orgState = useOrg();
+  const now = useNow();
+  const editors = editorsOf(orgState, nav.path, now);
+  const hot = editors.find((e) => e.active);
+  const [liveCopy, setLiveCopy] = useState<Editor | null>(null);
+  useEffect(() => setLiveCopy(null), [nav.path]);
 
   // One editor for the component's lifetime.
   useEffect(() => {
@@ -347,6 +355,13 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
             ⚙ {regions.profile}: {regions.inactive.length} line(s) out · {regions.regions.filter((r) => r.active === null).length} unknown
           </span>
         )}
+        {editors.length > 0 && (
+          <span className="ed-badges">
+            {editors.map((e) => (
+              <EditorBadge key={e.key} e={e} onClick={!e.mine && e.hasText ? () => setLiveCopy(e) : undefined} />
+            ))}
+          </span>
+        )}
         <span style={{ marginLeft: "auto" }} className="faint">{editing ? "editing · Ctrl+S saves" : "click a line number to see the change that wrote it"}</span>
         {!binary && (
           <span className="edit-bar">
@@ -367,7 +382,20 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       {symbol && file && graph && <Banner client={client} file={file} symbol={symbol} graph={graph} onNavigate={onNavigate} onClose={onClearSymbol} />}
       {error && <div className="error" style={{ padding: 14 }}>{error}</div>}
       {binary && <div className="empty">Binary file</div>}
-      <div ref={box} className="editor" style={{ display: binary ? "none" : undefined }} />
+      <div
+        className={`editor-frame ${hot ? "being-edited" : editors.length ? "has-editors" : ""}`}
+        style={{ display: binary ? "none" : undefined, ...(editors.length ? ({ "--ed": editorColor(hot ?? editors[0]) } as React.CSSProperties) : {}) }}
+      >
+        {hot && (
+          <div className="frame-badge">
+            <EditorBadge e={hot} onClick={!hot.mine && hot.hasText ? () => setLiveCopy(hot) : undefined} />
+            {hot.symbols.length > 0 && <span className="faint">in {hot.symbols.slice(0, 3).join(", ")}</span>}
+            {!hot.mine && hot.hasText && <span className="faint">· click to view their live copy</span>}
+          </div>
+        )}
+        <div ref={box} className="editor" />
+      </div>
+      {liveCopy && <LiveCopy client={client} path={nav.path} editor={liveCopy} ours={editor.current?.getModel()?.getValue() ?? text.current} onClose={() => setLiveCopy(null)} />}
       {originLine !== null && (
         <OriginPanel client={client} path={nav.path} line={originLine} symbols={file?.symbols ?? []} onClose={() => setOriginLine(null)} onNavigate={onNavigate} />
       )}

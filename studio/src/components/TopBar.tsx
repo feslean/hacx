@@ -1,8 +1,9 @@
 import { shortId, type Info, type Status } from "../api";
 import { agentColor, leftOf, useCoord } from "../coord";
 import { useLens } from "../lens";
+import { useOrg } from "../org";
 
-export type View = "map" | "code" | "history";
+export type View = "map" | "code" | "history" | "org";
 
 interface Props {
   info: Info | null;
@@ -19,6 +20,9 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
   const dirty = status && !status.clean ? status.files.length : 0;
   const coord = useCoord();
   const lens = useLens();
+  const { org } = useOrg();
+  const people = new Set(org.sessions.map((s) => `${s.user}@${s.machine}`)).size;
+  const hereCount = org.sessions.filter((s) => s.repo === org.remote?.repo).length;
   const prof = lens.profiles.find((p) => p.name === lens.profile);
   const profTitle = prof
     ? [prof.description, ...Object.entries(prof.defines).map(([k, v]) => `-D${k}${v && v !== "1" ? `=${v}` : ""}`), ...prof.undefines.map((u) => `-U${u}`), ...prof.features.map((f) => `feature="${f}"`), ...prof.cfg.map((c) => `cfg ${c}`)]
@@ -72,12 +76,21 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
         </button>
       </div>
       <nav className="tabs">
-        {(["map", "code", "history"] as View[]).map((v) => (
+        {(["map", "code", "history", "org"] as View[]).map((v) => (
           <button key={v} className={`tab ${view === v ? "on" : ""}`} onClick={() => setView(v)}>
             {v[0].toUpperCase() + v.slice(1)}
           </button>
         ))}
       </nav>
+      {org.remote && (
+        <button
+          className={`chip hub ${org.connected ? "on" : "bad"}`}
+          onClick={() => setView("org")}
+          title={org.connected ? `${org.remote.url}\nsigned in as ${org.user}\n${org.sessions.length} session(s) across the organization, ${hereCount} on this repository` : `hub unreachable: ${org.error ?? "connecting…"}`}
+        >
+          ☁ {org.connected ? `${org.user} · ${people} online` : "hub offline"}
+        </button>
+      )}
       <div className="live" title={live ? "Receiving live edits from hxd" : "Not connected to live events"}>
         <span className={`dot ${live ? "on" : ""}`} /> {live ? "live" : "offline"}
       </div>

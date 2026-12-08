@@ -169,7 +169,7 @@ export type HxEvent =
   | { type: "hello" }
   | {
       type: "files_changed";
-      changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null; delta?: SymbolChange[] | null; by?: string }[];
+      changes: { path: string; edit: "added" | "modified" | "deleted"; vs_head: FileReport | null; delta?: SymbolChange[] | null; by?: string; agent?: string | null }[];
     }
   | LeaseViolation
   | { type: "head_changed"; branch: string | null; head: string | null }
@@ -181,6 +181,7 @@ export type HxEvent =
       presence?: import("./coord").Presence[];
     }
   | { type: "tags_changed" }
+  | (import("./org").Org & { type: "org"; events: import("./org").OrgEvent[] })
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };
 
@@ -232,6 +233,9 @@ export class Client {
   calls = (path: string, symbol: string, names = false) =>
     this.get<{ calls: Calls; note: string | null }>("/api/calls", { path, symbol, names: names ? 1 : undefined });
   merge = () => this.get<MergeInfo>("/api/merge");
+  org = () => this.get<import("./org").Org>("/api/org");
+  orgFile = (session: string, path: string) =>
+    this.get<{ session: string; user: string; machine: string; path: string; agent: string | null; last_edit: number | null; text: string | null }>("/api/org/file", { session, path });
 
   // ---- writes (act as the workspace's own identity) ----
   /** Save a file; `expect` is the hash it had when loaded (409 if changed since). */

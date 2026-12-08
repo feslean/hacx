@@ -211,6 +211,26 @@ impl Repo {
         object::decode(id, &raw)
     }
 
+    /// The object's encoded bytes (`<kind> <len>\0<payload>`), as hashed.
+    pub fn raw(&self, id: ObjectId) -> Result<Vec<u8>> {
+        let packed = fs::read(self.object_path(id)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::ObjectNotFound(id),
+            _ => e.into(),
+        })?;
+        zstd::decode_all(&packed[..]).map_err(|_| Error::Corrupt(id, "bad compression"))
+    }
+
+    /// Store encoded bytes received from elsewhere, after checking they hash
+    /// to `id` and parse as an object.
+    pub fn put_raw(&self, id: ObjectId, raw: &[u8]) -> Result<ObjectKind> {
+        let (kind, _) = object::decode(id, raw)?;
+        let path = self.object_path(id);
+        if !path.exists() {
+            write_atomic(&path, &zstd::encode_all(raw, ZSTD_LEVEL)?)?;
+        }
+        Ok(kind)
+    }
+
     /// Fetch an object and check its kind.
     pub fn get_kind(&self, id: ObjectId, want: ObjectKind) -> Result<Vec<u8>> {
         let (kind, data) = self.get(id)?;

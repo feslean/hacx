@@ -3,6 +3,8 @@ import { baseName, dirColor, dirOf, type FileReport, type Graph } from "../api";
 import { agentColor, leasesOn, leftOf, useCoord } from "../coord";
 import { heatColor, useLens } from "../lens";
 import { fmtDate } from "../api";
+import { editorsOf, useNow, useOrg } from "../org";
+import { EditorBadge, editorColor } from "./Presence";
 
 interface Props {
   graph: Graph | null;
@@ -16,6 +18,8 @@ export default function FileList({ graph, statusByPath, selected, liveEdits, onS
   const [q, setQ] = useState("");
   const coord = useCoord();
   const { heat } = useLens();
+  const orgState = useOrg();
+  const now = useNow();
   const groups = useMemo(() => {
     const paths = new Set<string>(graph?.files.map((f) => f.path) ?? []);
     // Changed files that aren't source (docs, config) still deserve a row.
@@ -53,9 +57,21 @@ export default function FileList({ graph, statusByPath, selected, liveEdits, onS
               const heatTitle = h
                 ? `\n${h.changes} change(s), +${h.added} −${h.removed}, last ${fmtDate(h.last)}${h.symbols.length ? `\nhot: ${h.symbols.slice(0, 4).map((s) => `${s.symbol}×${s.changes}`).join(" ")}` : ""}`
                 : "";
+              const eds = editorsOf(orgState, p, now);
+              const hot = eds.find((e) => e.active);
               return (
-                <div key={p} className={`file ${p === selected ? "sel" : ""} ${liveEdits.has(p) ? "live" : ""}`} onClick={() => onSelect(p)} title={(ls.length ? `${p}\n${lockTitle}` : p) + heatTitle}>
+                <div
+                  key={p}
+                  className={`file ${p === selected ? "sel" : ""} ${liveEdits.has(p) ? "live" : ""} ${hot ? "being-edited" : ""}`}
+                  style={hot ? ({ "--ed": editorColor(hot) } as React.CSSProperties) : undefined}
+                  onClick={() => onSelect(p)}
+                  title={(ls.length ? `${p}\n${lockTitle}` : p) + heatTitle}
+                >
                   <span className="name">{baseName(p)}</span>
+                  {eds.slice(0, 2).map((e) => (
+                    <EditorBadge key={e.key} e={e} compact />
+                  ))}
+                  {eds.length > 2 && <span className="faint">+{eds.length - 2}</span>}
                   {heat && <span className="heatbar" style={{ width: `${Math.max(2, (h?.heat ?? 0) * 34)}px`, background: h ? heatColor(h.heat) : "transparent" }} />}
                   {ls.length > 0 && <span className="lock" style={{ color: agentColor(ls[0].holder) }}>🔒</span>}
                   <span className={`st ${st?.status ?? ""}`}>{st ? st.status[0].toUpperCase() : ""}</span>

@@ -4,6 +4,7 @@ pub mod change;
 pub mod object;
 pub mod repo;
 pub mod rev;
+pub mod sync;
 pub mod tree;
 pub mod worktree;
 

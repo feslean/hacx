@@ -11,6 +11,8 @@ import HistoryView from "./components/HistoryView";
 import CommitBox from "./components/CommitBox";
 import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
 import { LensContext, type FileHeat, type Lens, type Profile } from "./lens";
+import { EMPTY_ORG, OrgContext, type LocalEdit, type Org, type OrgEvent } from "./org";
+import OrgView from "./components/OrgView";
 
 export interface Nav {
   path: string;
@@ -44,6 +46,10 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [tagsRev, setTagsRev] = useState(0);
   const [merge, setMerge] = useState<MergeInfo | null>(null);
   const [alerts, setAlerts] = useState<(LeaseViolation & { at: number })[]>([]);
+  const [org, setOrg] = useState<Org>(EMPTY_ORG);
+  const [skew, setSkew] = useState(0);
+  const [feed, setFeed] = useState<OrgEvent[]>([]);
+  const [localEdits, setLocalEdits] = useState<Map<string, LocalEdit>>(new Map());
 
   const loadProfiles = useCallback(() => {
     client
@@ -90,6 +96,13 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   useEffect(() => {
     refresh();
     client.coord().then(setCoord).catch(() => {});
+    client
+      .org()
+      .then((o) => {
+        setOrg(o);
+        if (o.now) setSkew(o.now - Date.now());
+      })
+      .catch(() => {});
   }, [refresh, client]);
 
   // Live events: debounce refreshes, remember which files were just edited.
@@ -103,10 +116,34 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
             for (const c of e.changes) n.set(c.path, Date.now());
             return n;
           });
+          if (e.changes.some((c) => c.agent)) {
+            setLocalEdits((m) => {
+              const n = new Map(m);
+              for (const c of e.changes) if (c.agent) n.set(c.path, { agent: c.agent, at: Date.now(), symbols: (c.delta ?? []).map((s) => s.path) });
+              return n;
+            });
+          }
           if (e.changes.some((c) => c.path === "hacx.builds.toml")) loadProfiles();
           setRevision((r) => r + 1);
         }
         if (e.type === "tags_changed") setTagsRev((r) => r + 1);
+        if (e.type === "org") {
+          const { events, ...o } = e;
+          setOrg(o);
+          if (o.now) setSkew(o.now - Date.now());
+          if (events.length) {
+            setFeed((f) => [...f, ...events.filter((x) => x.type !== "session")].slice(-80));
+            // Someone else's edit in this repository pulses the file like a local one.
+            const theirs = events.filter((x) => x.type === "edit" && x.session !== o.session && x.repo === o.remote?.repo && x.path);
+            if (theirs.length) {
+              setLiveEdits((m) => {
+                const n = new Map(m);
+                for (const x of theirs) n.set(x.path!, Date.now());
+                return n;
+              });
+            }
+          }
+        }
         if (e.type === "coord_changed") setCoord({ leases: e.leases, lanes: e.lanes, marks: e.marks, presence: e.presence });
         if (e.type === "lease_violation") setAlerts((a) => [...a.slice(-4), { ...e, at: Date.now() }]);
         if (e.type === "lagged") client.coord().then(setCoord).catch(() => {});
@@ -165,8 +202,9 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   }
 
   const lens: Lens = { profiles, profile, setProfile, heatOn, setHeatOn, heat: heatOn ? heat : null };
-  const showRight = view !== "history";
+  const showRight = view !== "history" && view !== "org";
   return (
+    <OrgContext.Provider value={{ org, skew, feed, local: localEdits, me: info?.agent ?? "" }}>
     <CoordContext.Provider value={{ ...coord, me: info?.agent }}>
     <LensContext.Provider value={lens}>
     <div className="app">
@@ -186,6 +224,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
             ) : (
               <div className="empty">Pick a file on the left or on the map.</div>
             ))}
+          {view === "org" && <OrgView onOpen={(p) => navigate({ path: p })} />}
           {view === "history" && <HistoryView client={client} revision={info?.head ?? ""} tagsRev={tagsRev} onOpen={(p) => navigate({ path: p })} />}
         </section>
         {showRight && (
@@ -206,6 +245,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     </div>
     </LensContext.Provider>
     </CoordContext.Provider>
+    </OrgContext.Provider>
   );
 }
 

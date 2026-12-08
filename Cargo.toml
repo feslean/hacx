@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine", "studio/src-tauri"]
+members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine", "crates/hx-remote", "crates/hx-hub", "studio/src-tauri"]
 # The desktop shell is heavy; build it explicitly (`cargo build -p hacx-studio`).
-default-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine"]
+default-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine", "crates/hx-remote", "crates/hx-hub"]
 
 [workspace.package]
 version = "0.0.1"
@@ -25,3 +25,4 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 hx-symbols = { path = "crates/hx-symbols" }
 hx-git = { path = "crates/hx-git" }
 hx-engine = { path = "crates/hx-engine" }
+hx-remote = { path = "crates/hx-remote" }

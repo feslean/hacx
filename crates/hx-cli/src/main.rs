@@ -6,6 +6,7 @@
 mod agent;
 mod human;
 mod mcp;
+mod online;
 mod ops;
 
 use std::io::{Read, Write};
@@ -140,6 +141,37 @@ enum Cmd {
     Git {
         #[command(subcommand)]
         cmd: GitCmd,
+    },
+    /// Hubs this repository syncs with (`hx remote add origin https://hub:7420/org/repo --token …`).
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+    /// Send a branch to the hub (fast-forward only unless --force).
+    Push {
+        remote: Option<String>,
+        /// Branch to push (default: current).
+        #[arg(long, short)]
+        branch: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Get the hub's branches as `<remote>/<branch>`.
+    Fetch { remote: Option<String> },
+    /// Fetch, then merge `<remote>/<branch>` into the working copy.
+    Pull {
+        remote: Option<String>,
+        /// Branch to pull (default: current).
+        #[arg(long, short)]
+        branch: Option<String>,
+    },
+    /// Copy a hub repository: `hx clone https://hub:7420/org/repo [dir] --token …`.
+    Clone {
+        url: String,
+        dir: Option<PathBuf>,
+        /// Hub token (else HX_HUB_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Switch the working copy to another branch (keeps unrelated edits).
     Switch {
@@ -405,6 +437,20 @@ enum LaneCmd {
 }
 
 #[derive(Subcommand)]
+enum RemoteCmd {
+    /// Add (or update) a hub remote. The token is kept in .hacx/remotes.json.
+    Add {
+        name: String,
+        url: String,
+        /// Hub token (else HX_HUB_TOKEN; keeps the stored one when omitted).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    List,
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
 enum GitCmd {
     /// Import history from a git repository (incremental).
     Import {
@@ -432,6 +478,15 @@ enum GitCmd {
 }
 
 fn main() {
+    // `run` is one big match; unoptimized builds give it a frame larger than
+    // Windows' 1 MiB main-thread stack, so run on a thread with room to spare.
+    let t = std::thread::Builder::new().name("hx".into()).stack_size(16 << 20).spawn(real_main).expect("spawning main thread");
+    if t.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     let cli = Cli::parse();
     let json = cli.json;
     if let Some(a) = &cli.agent {
@@ -769,6 +824,17 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
 
+        Cmd::Remote { cmd } => match cmd {
+            RemoteCmd::Add { name, url, token } => online::remote_add(&open()?, &name, &url, token, json)?,
+            RemoteCmd::List => online::remote_list(&open()?, json)?,
+            RemoteCmd::Rm { name } => online::remote_rm(&open()?, &name, json)?,
+        },
+        Cmd::Push { remote, branch, force } => online::push(&open()?, remote.as_deref(), branch, force, json)?,
+        Cmd::Fetch { remote } => {
+            online::fetch(&open()?, remote.as_deref(), json)?;
+        }
+        Cmd::Pull { remote, branch } => online::pull(&mut open()?, remote.as_deref(), branch, json)?,
+        Cmd::Clone { url, dir, token } => online::clone(&url, dir.as_deref(), token, json)?,
         Cmd::Switch { branch, create } => agent::switch(&open()?, &branch, create, json)?,
         Cmd::Claim { target, ttl, note, force } => agent::claim(&open()?, &target, &ttl, note, force, json)?,
         Cmd::Release { target, all, force } => agent::release(&open()?, target.as_deref(), all, force, json)?,

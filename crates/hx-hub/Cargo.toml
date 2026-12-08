@@ -1,0 +1,27 @@
+[package]
+name = "hx-hub"
+description = "hacx hub: shared repositories and live presence for an organization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hxhub"
+path = "src/main.rs"
+
+[dependencies]
+hx-core.workspace = true
+hx-remote.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+blake3.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }
+axum = "0.8.9"
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

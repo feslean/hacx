@@ -10,7 +10,8 @@
 //!   `delta` the symbols this edit itself changed (vs the previous scan), and
 //!   `by` who most likely made the edit: an agent present in this
 //!   workspace holding a lease on it, the one agent active here, else the
-//!   workspace's own identity (usually the human).
+//!   workspace's own identity (usually the human); `agent` is set only when
+//!   an agent was identified. Each edit is also forwarded to the hub.
 //! - `lease_violation`: `{ path, target, holder, by }` when a live edit
 //!   touches code leased by someone other than its editor.
 //! - `head_changed`: `{ branch, head }` after a commit, amend or branch switch.
@@ -172,11 +173,21 @@ fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree, seen: &mut HashMap
                 Some(d) if !d.is_empty() => d.iter().map(|s| format!("{}::{}", e.path, s.path)).collect(),
                 _ => vec![e.path.clone()],
             };
-            let by = hx_engine::coord::attribute(repo, &targets).unwrap_or_else(|| me.clone());
+            let agent = hx_engine::coord::attribute(repo, &targets);
+            let by = agent.clone().unwrap_or_else(|| me.clone());
+            crate::hub::send(
+                state,
+                crate::hub::Edit {
+                    path: e.path.clone(),
+                    agent: agent.clone(),
+                    symbols: delta.as_deref().unwrap_or_default().iter().map(|s| s.path.clone()).collect(),
+                    text: crate::hub::text_for(new.as_deref()),
+                },
+            );
             for (target, l) in hx_engine::coord::lease_conflicts(repo, &by, &targets).unwrap_or_default() {
                 violations.push(json!({ "type": "lease_violation", "path": e.path, "target": target, "lease": l.target, "holder": l.holder, "by": by }));
             }
-            json!({ "path": e.path, "edit": e.status, "vs_head": vs_head, "delta": delta, "by": by })
+            json!({ "path": e.path, "edit": e.status, "vs_head": vs_head, "delta": delta, "by": by, "agent": agent })
         })
         .collect();
     state.emit(json!({ "type": "files_changed", "changes": changes }));

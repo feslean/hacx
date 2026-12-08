@@ -2,7 +2,7 @@
 
 > A version-control layer built for agents first, with a visual cockpit for humans.
 
-Status: **phase 7 done** (2026-12-08). See §8 for what is implemented.
+Status: **phase 8 done** (2026-12-08). See §8 for what is implemented.
 
 ---
 
@@ -120,6 +120,20 @@ Select any line → jump to the commit that last changed it, with intent and mar
 - Studio shows, per build, which `#if` branches are live (dimming dead code) and which patches differ between two tags.
 - Source of truth for macros: `compile_commands.json` / CMake presets / a `.hacx/builds.toml`.
 
+### 4.7 Online: hub, presence and the organization view
+hacx goes online through a **self-hosted hub** (`hxhub`), not a SaaS. Each machine keeps its own working tree; history meets through push/fetch/merge, and *presence* is live.
+
+- **Hub** (`hxhub serve --data <dir> --listen <addr> [--tls-cert --tls-key]`): users with bearer tokens (`hxhub user add <name>` prints the token once; only its BLAKE3 hash is stored), repositories named `org/repo` (created on first push, every hub user can read and push them — the hub *is* the organization). Stores are ordinary hacx object stores.
+- **History sync**: `hx remote add origin https://hub:7420/acme/app --token …` (token kept in `.hacx/remotes.json`, never versioned or exported), `hx push`, `hx fetch` (branches land as `origin/<branch>`), `hx pull` (fetch + the structured merge), `hx clone <url> [dir]`. Transfer is a zstd pack of raw objects; every object is re-hashed on arrival. Branch updates are compare-and-swap and fast-forward only unless `--force`.
+- **Presence**: an `hxd` whose repo has a remote opens a *session* on the hub (user from the token, machine name, branch, head, agents present, leases) and posts each live edit as it happens: path, symbols touched, who made it (agent id or the human) and the file's current text (≤ 256 KiB). It long-polls the hub for everyone else's sessions and edits, and relays them to Studio as `org` events. HTTP long-polling keeps it proxy-friendly and needs no WebSocket client.
+- **Studio**:
+  - An **Org** view lists every repo on the hub → each branch ("tree") → the machines on it, with their users, agents and the files they have open edits in.
+  - Wherever a file is being edited, by anyone in the organization, its file row and editor box show a badge and a blinking glow outline while edits keep arriving (static once idle):
+    - an AI mark plus `[user]:agent-id` for an agent;
+    - just `[user]` for a person.
+  - *View live copy* opens their current text against yours, read-only.
+- **Real time is presence + live view, not co-editing**: nobody types into anybody else's buffer, and edits meet through commits and merges as before.
+
 ## 5. Language support
 
 Target: **every major language** (decided). Two tiers so this stays achievable:
@@ -140,6 +154,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 5 ✅ | Semantic (AST) merge + hx patch format |
 | 6 ✅ | History heatmap, build profiles & macro visualization, tag patch stacks |
 | 7 ✅ | Close the known gaps: renames everywhere, LSP call hierarchy, writable Studio, attributed live edits and `hx watch`, marks in changes, exec bit on Windows, wider build-condition coverage, git tag import, CI |
+| 8 ✅ | Online: `hxhub`, push/fetch/pull/clone, live presence across machines, Studio organization view and live editor badges |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -148,8 +163,9 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 2 | Core language | **Rust** — compile-time memory/thread safety for a multi-agent daemon; native fit with Tauri and tree-sitter |
 | 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
 | 4 | Studio shell | **Tauri desktop app** |
+| 5 | Online | **Self-hosted hub**; real time = **presence + live read-only view** (no shared-buffer co-editing) |
 
-## 8. Implemented (phases 0–7)
+## 8. Implemented (phases 0–8)
 
 | Crate | Contents |
 |---|---|
@@ -193,7 +209,22 @@ Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git 
 | Tags | `hx git import` brings over git tags on imported commits (annotated messages kept; existing hacx tags win), oldest first so stacks chain. A tag's stack refreshes itself when its base tag moves, or falls back to the nearest remaining tag when the base is deleted |
 | CI | `.github/workflows/ci.yml`: `cargo test` + `clippy -D warnings` on Linux and Windows, Studio `npm ci`, `tsc -b`, `vite build` |
 
+**Phase 8** (online):
+
+| Area | Contents |
+|---|---|
+| `hx-core::sync` | Packs: zstd stream of `id | len | encoded object`, every object re-hashed on arrival (`Repo::put_raw`). `pack_ids` sends the changes the other side lacks plus their trees/blobs minus what the boundary snapshots already hold; `check_connected` verifies a tip is complete down to a known set |
+| `hxhub` (`crates/hx-hub`) | Self-hosted hub (axum; HTTPS with `--tls-cert/--tls-key` via rustls, or behind a TLS proxy; warns on plain HTTP off loopback). Users and tokens (`hxhub user add/list/rm`; BLAKE3 hashes only, re-read per request). Repos `org/name` under `repos/`, created on first push. `/api/refs`, `/api/changes`, `/api/objects` (pack upload), `/api/pack` (download), `/api/ref` (compare-and-swap, fast-forward only unless forced, connectivity checked). Live: `/api/live/state` (session presence + edits with text ≤ 256 KiB), `/api/live` (organization snapshot + events, long-poll ≤ 55 s), `/api/live/file`, `/api/live/leave`; sessions expire after 45 s of silence; events `joined`/`edit`/`session`/`left`/`ref` |
+| `hx-remote` | Remotes in `.hacx/remotes.json` (`HX_HUB_TOKEN` overrides), blocking HTTP(S) client (ureq + rustls), `push`/`fetch`. CLI: `hx remote add/list/rm`, `hx push [--force]`, `hx fetch` (→ `origin/<branch>`), `hx pull` (fetch + structured merge), `hx clone <url> [dir]` |
+| `hxd` hub link | With a remote, a publisher thread posts the session (machine, branch, head, agents present, leases, dirty files with symbols) on every live edit (batched 300 ms) and every 10 s; edits carry the agent the watcher attributed (none = the person) and the file text. A poller long-polls the hub and emits `org` events; `/api/org`, `/api/org/file`. The session leaves on shutdown |
+| Studio | **Org** tab: repos → branches → session cards (user, machine, you, head, agents with the AI mark, leases, files with status, symbols and editor badges) and an activity feed (edits collapsed per editor and file, joins, leaves, pushes). Top bar `☁ user · N online`. Files being edited anywhere in the organization get a blinking glow outline and badges in the file list; the editor box gets the glowing frame and a strip with `✦ [user]:agent-id` (agents) or `[user]` (people) and the symbols being edited; clicking a badge opens their live copy as a read-only diff that follows their edits. Own agents' edits show too; own typing does not. Without a hub, local agent edits still get badges |
+
+Verified on one machine with a hub and three workspaces (alice; bob with agent `claude-7`; bob as a person): push/clone/pull with a symbol merge, a refused non-fast-forward push, live badges and outlines, live copy, org view and feed.
+
 **Known gaps** (next phases):
+- Hub access is all-or-nothing per user (no per-repo permissions, no orgs within a hub); tags, marks and leases are not synced through the hub (leases are shown, not enforced, across machines).
+- Live presence is hub-relayed long-polling (≈ 1 s latency), in-memory only (a hub restart drops sessions until they post again), and carries whole-file text per edit (≤ 256 KiB) rather than deltas.
+- No hub web UI or hosted service; TLS needs a certificate you provide.
 - LSP is per request (a server is started for each `hx calls`), and only call hierarchy is used; the Studio map still draws name-matched edges. No language server was installed on the dev machine, so it is tested against a scripted mock server only.
 - Studio's editor saves whole files; there is no in-app diff/merge-conflict resolver beyond marker highlighting.
 - Live-edit attribution is a heuristic (lease holder, else the single present agent); edits made while several agents are present without leases are unattributed.

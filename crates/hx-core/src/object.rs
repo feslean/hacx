@@ -19,6 +19,14 @@ impl ObjectId {
         blake3::Hash::from_bytes(self.0).to_hex().to_string()
     }
 
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn from_bytes(b: [u8; 32]) -> ObjectId {
+        ObjectId(b)
+    }
+
     /// Short form used in human/agent output (12 hex chars).
     pub fn short(&self) -> String {
         self.to_hex()[..12].to_string()

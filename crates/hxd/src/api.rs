@@ -27,6 +27,8 @@
 //! | POST /api/release {target?,force?}      | release one lease, or all of yours        |
 //! | POST /api/tag {name,at?,message?,profile?,force?} | tag with its patch stack       |
 //! | POST /api/merge/abort                   | abandon an unfinished merge               |
+//! | GET  /api/org                           | hub link, our session, everyone's sessions|
+//! | GET  /api/org/file?session=&path=       | another session's live text of a file     |
 //! | POST /api/shutdown                      | stops the daemon                          |
 //!
 //! Writes act as the workspace's own identity (`hx` config / git user), i.e.
@@ -117,6 +119,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/release", post(release))
         .route("/api/tag", post(tag_new))
         .route("/api/merge/abort", post(merge_abort))
+        .route("/api/org", get(org))
+        .route("/api/org/file", get(org_file))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         // Outermost: answers CORS preflights (which carry no token) for the
@@ -632,4 +636,19 @@ async fn merge_abort(State(s): State<Arc<AppState>>) -> ApiResult {
 async fn shutdown(State(s): State<Arc<AppState>>) -> Json<Value> {
     s.shutdown.notify_one();
     Json(json!({ "ok": true }))
+}
+
+async fn org(State(state): State<Arc<AppState>>) -> ApiResult {
+    let v = state.org.lock().unwrap_or_else(|e| e.into_inner()).to_json();
+    Ok(Json(v))
+}
+
+async fn org_file(State(state): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    let session = param(&q, "session")?.to_string();
+    let path = param(&q, "path")?.to_string();
+    blocking(state, move |repo| {
+        let r = hx_remote::default(repo)?.ok_or_else(|| anyhow::anyhow!("no hub remote configured"))?;
+        Ok(hx_remote::Hub::new(r)?.live_file(&session, &path)?)
+    })
+    .await
 }
