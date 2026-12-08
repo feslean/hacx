@@ -104,9 +104,8 @@ fn file_id(repo: &Repo, c: Option<&Change>, path: &str) -> Option<ObjectId> {
     tree::lookup(repo, c.tree, path).ok().flatten().map(|e| e.id)
 }
 
-/// The recipe text for `file::name`, within about `budget` tokens.
-pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usize) -> Result<String> {
-    // 1. Find the change.
+/// The change `precedent` would show for `file::name`: (id, change, files touched).
+pub fn find(repo: &Repo, tip: ObjectId, file: &str, name: &str) -> Result<Option<(ObjectId, Change, usize)>> {
     let mut pick: Option<(ObjectId, Change, usize)> = None;
     for (n, (id, c)) in change::walk(repo, &[tip])?.into_iter().enumerate() {
         if n >= SCAN {
@@ -136,7 +135,13 @@ pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usi
             break;
         }
     }
-    let Some((id, c, _)) = pick else { bail!("no change in the last {SCAN} added or modified {name} in {file}") };
+    Ok(pick)
+}
+
+/// The recipe text for `file::name`, within about `budget` tokens.
+pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usize) -> Result<String> {
+    // 1. Find the change.
+    let Some((id, c, _)) = find(repo, tip, file, name)? else { bail!("no change in the last {SCAN} added or modified {name} in {file}") };
 
     // 2. The target's own diff and what it introduced.
     let old_flat = match c.parents.first() {
@@ -196,6 +201,11 @@ pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usi
             let short = s.path.rsplit(['.', ':']).next().unwrap_or(&s.path);
             if short.len() > 3 && target.contains(short) {
                 score += 2; // the target calls it
+            }
+            if short.starts_with("_debug") || short.starts_with("debug_") {
+                score = 0; // throwaway debug hooks are not part of the recipe
+            } else if score > 0 && crate::explore::is_test(&f.path) {
+                score += 2; // the test is the part agents most often get wrong
             }
             if score > 0 {
                 parts.push(Part { score, label: format!("{}::{} {}", f.path, s.path, status_word(s.status)), patch: clip_patch(p) });

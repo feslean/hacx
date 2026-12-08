@@ -256,6 +256,14 @@ Verified on a large real repository (800+ commits): a fresh `git clone` with onl
 | Catalogs | `.po`/`.pot` `#:` reference lines are left out of `hx status`/`diff`/`show` counts and patches (`FileReport.refs` counts them): a catalog regeneration reads `+308 -2 (845 #: reference lines moved, not shown)` |
 | CLI | `hx grep` accepts `-n -r -R -E -H` as no-ops (always on); the `hx --help` guide leads with explore / precedent / one `hx edit` call / several `hx code` targets at once. The touch cache moved to `touch3` (GDScript symbols are new in it) |
 
+**Phase 8.3b** (agents use it): a benchmark (3 cold runs per side, same task on a large real project) showed the 8.3 commands were barely used: agents ran `hx --help`, then explored with `sed`/`cat`/`head` as before, and cost was even with git. The tool output itself was small (~30–36 k tokens a run); the cost is the number of requests, each re-reading a ~150 k context. So:
+
+| Area | Contents |
+|---|---|
+| `hx --help` | Opens with a four-step workflow for agents (explore → one `hx code` → one `hx edit` → the project's own steps and commit) and why: every call re-reads the context |
+| `hx explore` | Adds RULES (bulleted, firm lines from `CLAUDE.md`/`AGENTS.md`/`CONTRIBUTING.md` about the task's words or tests, translation, formatting, commits; whole bullets, deduplicated) and PRECEDENT: among the best definitions, the past change that touched the most of them, counting modifications ×3 (extending code is the closer analogy than creating it), shown as `hx precedent` would show it. Sections come most useful first (rules, precedent, code, tests, docs, map) with a note not to cut the output with `head`; budget 9000 tokens |
+| `hx precedent` | Debug hooks are left out; tests that share the new names rank higher |
+
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.
 - Hub access is all-or-nothing per user (no per-repo permissions, no orgs within a hub); tags, marks and leases are not synced through the hub (leases are shown, not enforced, across machines).

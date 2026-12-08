@@ -53,7 +53,7 @@ fn is_doc(path: &str) -> bool {
     p.ends_with(".md") || p.ends_with(".txt") || p.ends_with(".rst")
 }
 
-fn is_test(path: &str) -> bool {
+pub(crate) fn is_test(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.split('/').any(|s| s == "test" || s == "tests" || s.starts_with("test_") || s.ends_with("_test") || s.contains(".test.") || s.contains("_test."))
         || p.contains("/test")
@@ -76,6 +76,11 @@ fn clip(s: &str, n: usize) -> String {
     let t = s.trim();
     if t.chars().count() > n { t.chars().take(n).collect::<String>() + "…" } else { t.to_string() }
 }
+
+/// Instruction files for agents, read for RULES.
+const RULE_FILES: &[&str] = &["CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md"];
+/// Topics an agent always needs to get right, whatever the task.
+const RULE_WORDS: &[&str] = &["test", "translat", "i18n", "l10n", "lint", "format", "commit", "changelog", "string"];
 
 /// Run the exploration; the result is text for the agent.
 pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
@@ -330,6 +335,60 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         ));
     }
 
+    // 2b. The recipe: the newest past change that extended one of the best
+    // definitions, trimmed to its related parts. Copying it is usually the
+    // shortest way to do the task the way the project does things.
+    let mut recipe = String::new();
+    if let Ok(head) = repo.head()
+        && let Some(tip) = head.id
+    {
+        let top: Vec<(&str, &str)> = shown
+            .iter()
+            .take(16)
+            .map(|d| (files[d.file].path.as_str(), files[d.file].syms[d.sym].path.as_str()))
+            .collect();
+        let mut seen_changes = HashSet::new();
+        let mut best: Option<((usize, i64), usize)> = None;
+        for (k, d) in shown.iter().enumerate().take(14) {
+            let f = &files[d.file];
+            let s = &f.syms[d.sym];
+            if !matches!(s.kind.as_str(), "function" | "method") || s.name.starts_with("_debug") {
+                continue;
+            }
+            let Ok(Some((id, c, wide))) = crate::precedent::find(repo, tip, &f.path, &s.path) else { continue };
+            if wide < 3 || !seen_changes.insert(id) {
+                continue;
+            }
+            let Ok(t) = crate::heat::touches(repo, id, &c) else { continue };
+            let covered = top
+                .iter()
+                .map(|(fp, sp)| {
+                    // Extending existing code is the closer analogy than creating it.
+                    let st = t.iter().filter(|tf| tf.path == *fp).flat_map(|tf| tf.symbols.iter()).find(|x| x.path == *sp).map(|x| x.status);
+                    match st {
+                        Some(hx_symbols::SymbolStatus::Modified) => 3,
+                        Some(_) => 1,
+                        None => 0,
+                    }
+                })
+                .sum::<usize>();
+            let key = (covered, c.timestamp);
+            if std::env::var_os("HX_DEBUG").is_some() {
+                eprintln!("recipe candidate {}::{} -> {} covered {covered}", f.path, s.path, id.short());
+            }
+            if best.is_none_or(|b| key > b.0) {
+                best = Some((key, k));
+            }
+        }
+        if let Some((_, k)) = best {
+            let d = shown[k];
+            let (f, s) = (&files[d.file], &files[d.file].syms[shown[k].sym]);
+            if let Ok(text) = crate::precedent::precedent(repo, tip, &f.path, &s.path, opts.budget * 2 / 5) {
+                recipe = format!("\nPRECEDENT (how the project last extended this code; follow the same steps)\n{text}");
+            }
+        }
+    }
+
     // 3. Tests that name the files or definitions shown.
     let mut keys: Vec<String> = Vec::new();
     for d in &shown {
@@ -389,8 +448,73 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
             out.push('\n');
         }
     }
-    out.push_str("\nnext: hx code FILE::NAME for any definition above; hx precedent FILE::NAME to see how a past change extended it\n");
-    Ok(out)
+    // 5. The project's own rules for agents: lines about the task's words
+    // or about tests, translation, formatting and commits.
+    let mut seen_rules: HashSet<String> = HashSet::new();
+    let rules: Vec<String> = RULE_FILES
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(repo.root().join(p)).ok().map(|t| (p, t)))
+        .flat_map(|(p, t)| {
+            let lines: Vec<&str> = t.lines().collect();
+            let mut scored: Vec<(usize, usize)> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let low = l.to_lowercase();
+                    let task = terms.iter().filter(|w| low.contains(w.as_str())).count();
+                    let generic = RULE_WORDS.iter().filter(|w| low.contains(*w)).count();
+                    let firm = ["must", "never", "always", "every ", "run `", "don't", "do not", "keep "].iter().any(|w| low.contains(w));
+                    let bullet = { let x = l.trim_start(); x.starts_with("- ") || x.starts_with("* ") || x.starts_with("> ") };
+                    (i, if firm && bullet && l.len() < 900 { task * 2 + generic * 2 } else { 0 })
+                })
+                .filter(|&(_, sc)| sc >= 2)
+                .collect();
+            scored.sort_by_key(|&(i, sc)| (std::cmp::Reverse(sc), i));
+            let mut keep: Vec<usize> = scored.iter().take(8).map(|&(i, _)| i).collect();
+            keep.sort_unstable();
+            keep.into_iter()
+                .filter_map(|i| {
+                    // The whole bullet: its continuation lines are indented.
+                    let mut l = lines[i].trim().to_string();
+                    for next in lines[i + 1..].iter().take(6) {
+                        if !next.starts_with("  ") || next.trim().is_empty() || next.trim_start().starts_with("- ") {
+                            break;
+                        }
+                        l.push(' ');
+                        l.push_str(next.trim());
+                    }
+                    seen_rules.insert(l.clone()).then(|| format!("{p}:{} {}", i + 1, clip(&l, 500)))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !rules.is_empty() {
+        out.push_str("\nRULES (the project's instructions for agents, lines that bear on this)\n");
+        for r in &rules {
+            out.push_str(r);
+            out.push('\n');
+        }
+    }
+    out.push_str(&recipe);
+
+    out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes\n");
+    Ok(reorder(&out))
+}
+
+
+/// Most useful sections first, for agents that read only the top of the
+/// output: rules, the recipe, code, tests, docs, then the map.
+fn reorder(out: &str) -> String {
+    const ORDER: &[&str] = &["\nRULES", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
+    let mut starts: Vec<(usize, usize)> = ORDER.iter().enumerate().filter_map(|(k, h)| out.find(h).map(|i| (i, k))).collect();
+    starts.sort_unstable();
+    let Some(&(first, _)) = starts.first() else { return out.to_string() };
+    let mut parts: Vec<(usize, &str)> =
+        starts.iter().enumerate().map(|(n, &(i, k))| (k, &out[i..starts.get(n + 1).map_or(out.len(), |s| s.0)])).collect();
+    parts.sort_by_key(|p| p.0);
+    let body: String = parts.iter().map(|p| p.1).collect();
+    let lines = out.lines().count();
+    format!("{}({lines} lines, sized to be read whole: don't cut it with head)\n{body}", &out[..first])
 }
 
 #[cfg(test)]

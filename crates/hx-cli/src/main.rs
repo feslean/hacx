@@ -20,24 +20,36 @@ use serde_json::json;
 
 use hx_engine::Side;
 
+const AGENT_WORKFLOW: &str = "\
+AGENTS: do a coding task in 4 calls. Each tool call re-reads your whole context, so
+fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
+  1. hx explore <6-10 words from the task>
+       ONE answer: the best-matching code with source and callers, the tests that cover
+       it, the docs, the project's RULES for agents (how to add strings, tests...) and a
+       PRECEDENT: the past change that did the same kind of thing, trimmed to its parts.
+       Follow the precedent; it shows every file such a change has to touch.
+  2. hx code <FILE::NAME> <FILE::NAME> ...   everything else you need, in ONE call
+       (also FILE:LINE or a bare NAME). hx precedent FILE::NAME for another recipe.
+  3. hx edit <<'EOF' ... EOF   ALL edits and new files in ONE call (format below);
+       nothing is written unless every edit applies, so just fix and resend.
+  4. the project's own steps from RULES (e.g. a string extractor), then
+       hx diff --stat && hx commit -m \"msg\"
+";
+
 const AGENT_GUIDE: &str = "\
-Start here (each replaces many grep/cat calls):
-  hx explore <words...>       a map of the code for a task: best-matching definitions with
-                              their source, callers, related tests and docs, in one answer
-  hx precedent <file>::<name> the past change that last extended that code, trimmed to the
-                              parts related to it: copy how the project did it last time
-Reading code (fewer tokens than grep/cat):
-  hx code <t1> <t2> ...       definitions' source: <file>::<name>, <file>:<line> or <name>;
-                              pass several targets at once
-  hx grep <regex> [path...]   hits grouped by the function/class they are in (-w word, -i, -F literal)
+Reading code:
+  hx explore <words...>       code map + tests + docs + rules + precedent for a task
+  hx precedent <file>::<name> the past change that last extended that code, trimmed
+  hx code <t1> <t2> ...       definitions' source: <file>::<name>, <file>:<line> or <name>
+  hx grep <regex> [path...]   hits grouped by the function/class they are in (-w, -i, -F)
   hx symbols <file> [-g text] outline: every definition with its line range
-  Big files: never read them whole; explore, grep or symbols first, then hx code.
 Changing code:
-  hx edit <<'EOF'             make ALL edits in one call, anchored to definitions; all or
-  @@ insert-after <file>::<name>     nothing, keeps line endings. Ops: create <file>,
-  <new lines>                        append <file>, replace|insert-after|insert-before|
-  @@ change <file>::<name>           delete <file>::<name>, change <file>[::<name>] with
-  <<<                                <<< old === new >>> blocks (old must occur once)
+  hx edit <<'EOF'             every edit in one call, anchored to definitions; ops:
+  @@ create <file>                   the whole new file follows
+  @@ insert-after <file>::<name>     lines to add after that definition (also
+  <new lines>                        insert-before, replace, delete, append <file>)
+  @@ change <file>::<name>           blocks: old text (must occur once inside that
+  <<<                                definition; indentation may differ) → new text
   <old lines>
   ===
   <new lines>
@@ -50,7 +62,7 @@ Changing code:
 In a git repository hx follows git by itself: no import step.";
 
 #[derive(Parser)]
-#[command(name = "hx", version, about = "hacx: version control for humans and agents", after_help = AGENT_GUIDE)]
+#[command(name = "hx", version, about = "hacx: version control for humans and agents", before_help = AGENT_WORKFLOW, after_help = AGENT_GUIDE)]
 struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -208,7 +220,7 @@ enum Cmd {
         #[arg(long = "in", value_name = "PATH")]
         paths: Vec<String>,
         /// Output size in tokens.
-        #[arg(long, default_value_t = 8000)]
+        #[arg(long, default_value_t = 9000)]
         budget: usize,
     },
     /// The past change that last extended FILE::NAME, trimmed to the parts
