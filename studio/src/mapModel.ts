@@ -449,3 +449,204 @@ function layout(nodes: MapNode[], edges: MapEdge[]) {
     }
   }
 }
+
+/** One end of a relation view: a node of the map, or a folder. */
+export interface Side {
+  id: string;
+  label: string;
+  paths: string[];
+}
+
+/** One link between the two ends, as the graph has it. */
+export interface Relation {
+  from: string;
+  to: string;
+  kind: "import" | "call";
+  fromSymbol?: string;
+  toSymbol?: string;
+  count: number;
+  line?: number;
+  guess: boolean;
+}
+
+export interface PairView {
+  a: Side;
+  b: Side;
+  /** Path prefix each column's labels drop. */
+  rootA: string;
+  rootB: string;
+  nodes: MapNode[];
+  edges: MapEdge[];
+  relations: Relation[];
+  /** Column heads. */
+  heads: { id: string; label: string; x: number; y: number }[];
+}
+
+const PAIR_DX = 620;
+const PAIR_DY = 44;
+/** Past this many files a column folds into subfolders and name groups. */
+const MAX_PAIR_COLUMN = 40;
+
+/** The full name of a map node: path, folder or group. */
+export function fullLabel(id: string): string {
+  if (id.startsWith("dir:")) return `${id.slice(4)}/`;
+  if (id.startsWith("grp:")) {
+    const { dir, prefix } = parseScope(id);
+    return `${dir ? `${dir}/` : ""}${prefix === "~" ? "other" : `${prefix}_*`}`;
+  }
+  return id === ROOT ? "/" : id;
+}
+
+export function sideOf(n: MapNode): Side {
+  return { id: n.id, label: fullLabel(n.id), paths: n.paths };
+}
+
+/** Every file under `folder`, less `exclude`. */
+export function folderSide(graph: Graph, folder: string, exclude: readonly string[]): Side {
+  const ex = new Set(exclude);
+  const paths = graph.files.map((f) => f.path).filter((p) => under(folder, p) !== null && !ex.has(p));
+  return { id: folder === "" ? ROOT : dirId(folder), label: folder ? `${folder}/` : "/", paths };
+}
+
+const dirOfPath = (p: string) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+
+function rootOf(paths: string[]): string {
+  if (paths.length === 0) return "";
+  let segs = dirOfPath(paths[0]).split("/").filter(Boolean);
+  for (const p of paths) {
+    const d = dirOfPath(p).split("/").filter(Boolean);
+    let i = 0;
+    while (i < segs.length && i < d.length && segs[i] === d[i]) i++;
+    segs = segs.slice(0, i);
+  }
+  return segs.join("/");
+}
+
+/**
+ * Everything that links two ends: only the files that take part, one column
+ * each, ordered to keep lines from crossing, and every link listed.
+ */
+export function buildPair(graph: Graph, a: Side, b: Side): PairView {
+  const inA = new Set(a.paths);
+  const inB = new Set(b.paths);
+  const relations: Relation[] = [];
+  for (const e of graph.edges) {
+    if (e.from === e.to) continue;
+    if (!((inA.has(e.from) && inB.has(e.to)) || (inB.has(e.from) && inA.has(e.to)))) continue;
+    relations.push({
+      from: e.from,
+      to: e.to,
+      kind: e.kind,
+      fromSymbol: e.from_symbol,
+      toSymbol: e.to_symbol,
+      count: e.count,
+      line: e.line,
+      guess: e.confidence === "name",
+    });
+  }
+  relations.sort((x, y) => x.from.localeCompare(y.from) || x.to.localeCompare(y.to) || y.count - x.count);
+
+  // Each column: the files that take part, folded into subfolders and
+  // name groups when there are too many to read.
+  const rootA = rootOf(a.paths);
+  const rootB = rootOf(b.paths);
+  const symbolsOf = new Map(graph.files.map((f) => [f.path, f.symbols.length]));
+  const involvedA = [...new Set(relations.flatMap((r) => [r.from, r.to]).filter((p) => inA.has(p)))];
+  const involvedB = [...new Set(relations.flatMap((r) => [r.from, r.to]).filter((p) => inB.has(p)))];
+  const owner = new Map<string, string>();
+  const unitInfo = new Map<string, { kind: NodeKind; label: string; paths: string[] }>();
+  const fold = (files: string[], root: string) => {
+    let units: Spec[] = files.map((p) => ({ id: p, kind: "file" as NodeKind, label: root ? p.slice(root.length + 1) : p, paths: [p] }));
+    if (files.length > MAX_PAIR_COLUMN) {
+      let scope = root === "" ? ROOT : dirId(root);
+      let lead = "";
+      for (let d = 0; d < 12; d++) {
+        const c = childrenOf(files, scope);
+        if (c.length === 1 && c[0].kind === "dir") {
+          lead += c[0].label;
+          scope = c[0].id;
+          continue;
+        }
+        units = c.map((u) => ({ ...u, label: u.kind === "file" ? (root ? u.id.slice(root.length + 1) : u.id) : lead + u.label }));
+        break;
+      }
+    }
+    for (const u of units) {
+      unitInfo.set(u.id, { kind: u.kind, label: u.kind === "file" ? u.label : `${u.label} (${u.paths.length})`, paths: u.paths });
+      for (const p of u.paths) owner.set(p, u.id);
+    }
+    return units.map((u) => u.id);
+  };
+  const unitsA = fold(involvedA, rootA);
+  const unitsB = fold(involvedB, rootB);
+
+  const agg = new Map<string, MapEdge>();
+  const weight = new Map<string, number>();
+  const nbr = new Map<string, Set<string>>();
+  for (const r of relations) {
+    const f = owner.get(r.from)!;
+    const t = owner.get(r.to)!;
+    const k = `${f}>${t}`;
+    const x = agg.get(k) ?? { id: k, from: f, to: t, count: 0, imports: 0, calls: 0, guess: true, major: true };
+    x.count += r.count;
+    if (r.kind === "import") x.imports += r.count;
+    else x.calls += r.count;
+    x.guess = x.guess && r.guess;
+    agg.set(k, x);
+    weight.set(f, (weight.get(f) ?? 0) + r.count);
+    weight.set(t, (weight.get(t) ?? 0) + r.count);
+    for (const [u, v] of [[f, t], [t, f]]) {
+      const l = nbr.get(u) ?? new Set();
+      l.add(v);
+      nbr.set(u, l);
+    }
+  }
+
+  const byWeight = (p: string, q: string) => (weight.get(q) ?? 0) - (weight.get(p) ?? 0) || p.localeCompare(q);
+  let colA = [...unitsA].sort(byWeight);
+  let colB = [...unitsB].sort(byWeight);
+  const reorder = (col: string[], other: string[]) => {
+    const at = new Map(other.map((p, i) => [p, i]));
+    return col
+      .map((p, i) => {
+        const ks = [...(nbr.get(p) ?? [])].map((q) => at.get(q)).filter((k): k is number => k !== undefined);
+        return { p, i, k: ks.length ? ks.reduce((s, k) => s + k, 0) / ks.length : i };
+      })
+      .sort((x, y) => x.k - y.k || x.i - y.i)
+      .map((x) => x.p);
+  };
+  for (let s = 0; s < 4; s++) {
+    colB = reorder(colB, colA);
+    colA = reorder(colA, colB);
+  }
+
+  const nodes: MapNode[] = [];
+  const place = (col: string[], x: number) =>
+    col.forEach((id, i) => {
+      const u = unitInfo.get(id)!;
+      nodes.push({
+        id,
+        kind: u.kind,
+        label: u.label,
+        parent: null,
+        files: u.paths.length,
+        symbols: u.paths.reduce((n, p) => n + (symbolsOf.get(p) ?? 0), 0),
+        paths: u.paths,
+        outside: { into: 0, out: 0 },
+        beyond: new Map(),
+        x,
+        y: (i - (col.length - 1) / 2) * PAIR_DY,
+      });
+    });
+  // Columns far enough apart that lines stay readable when the view fits.
+  const dx = Math.max(PAIR_DX, 0.7 * Math.max(colA.length, colB.length) * PAIR_DY);
+  place(colA, 0);
+  place(colB, dx);
+  const top = -((Math.max(colA.length, colB.length, 1) - 1) / 2) * PAIR_DY - 56;
+  const heads = [
+    { id: "head:a", label: a.label, x: 0, y: top },
+    { id: "head:b", label: b.label, x: dx, y: top },
+  ];
+  const edges = [...agg.values()].sort((p, q) => q.count - p.count || p.id.localeCompare(q.id));
+  return { a, b, rootA, rootB, nodes, edges, relations, heads };
+}

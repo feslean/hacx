@@ -417,8 +417,10 @@ pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<
         }
     }
     let mut calls: BTreeMap<CallKey, (Confidence, usize, usize)> = BTreeMap::new();
+    let lang_of: HashMap<&str, Lang> = analyses.iter().map(|(p, a)| (p.as_str(), a.language)).collect();
     for (path, a) in &analyses {
         let vis = visible(path);
+        let family = lang_family(a.language);
         for c in &a.calls {
             let cands = defs.get(c.name.as_str()).or_else(|| protos.get(c.name.as_str()));
             let Some(cands) = cands else { continue };
@@ -440,8 +442,13 @@ pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<
                 (same, Confidence::Resolved)
             } else if !imported.is_empty() {
                 (imported.into_iter().take(3).collect(), Confidence::Resolved)
-            } else if cands.len() == 1 && c.style != CallStyle::Method {
-                // Method names are too generic to link by name alone.
+            } else if cands.len() == 1
+                && c.style != CallStyle::Method
+                && lang_of.get(cands[0].0).is_some_and(|l| lang_family(*l) == family)
+            {
+                // Method names are too generic to link by name alone, and a
+                // name alone never crosses languages (a TS `expect` is not a
+                // GDScript `expect`).
                 (cands.iter().collect(), Confidence::Name)
             } else {
                 continue;
@@ -473,6 +480,16 @@ pub fn build(repo: &Repo, work: &FlatTree, cache: &mut AnalysisCache) -> Result<
         })
         .collect();
     Ok(Graph { files, edges })
+}
+
+/// Languages that call each other directly.
+fn lang_family(l: Lang) -> u8 {
+    match l {
+        Lang::C | Lang::Cpp => 0,
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => 1,
+        Lang::Java | Lang::Kotlin | Lang::Scala => 2,
+        other => 10 + other as u8,
+    }
 }
 
 #[cfg(test)]
@@ -508,6 +525,21 @@ mod tests {
         assert_eq!(vis["net_open"], Visibility::Public, "declared in net.h");
         assert_eq!(vis["helper"], Visibility::Private);
         assert!(g.edges.iter().any(|e| e.from == "src/net.c" && e.to == "src/net.c" && e.to_symbol.as_deref() == Some("helper")));
+    }
+
+    #[test]
+    fn name_matches_stay_within_a_language() {
+        let g = graph(&[
+            ("game/hint.gd", "func expect(x):
+	return x
+"),
+            ("web/a.test.ts", "export function t() { expect(1); helper(); }
+"),
+            ("web/util.js", "export function helper() { return 1; }
+"),
+        ]);
+        assert!(!g.edges.iter().any(|e| e.to == "game/hint.gd"), "a TS call never reaches GDScript by name");
+        assert!(g.edges.iter().any(|e| e.from == "web/a.test.ts" && e.to == "web/util.js" && e.confidence == Confidence::Name), "TS and JS do");
     }
 
     #[test]

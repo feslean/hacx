@@ -2,7 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type FileReport, type Graph } from "../api";
 import { heatColor, useLens } from "../lens";
-import { beyondByFolder, buildLevel, dirId, expandTowards, parseScope, ROOT, scopeFor, type MapNode } from "../mapModel";
+import {
+  beyondByFolder,
+  buildLevel,
+  buildPair,
+  dirId,
+  expandTowards,
+  folderSide,
+  fullLabel,
+  parseScope,
+  ROOT,
+  scopeFor,
+  sideOf,
+  type MapNode,
+  type PairView,
+  type Relation,
+  type Side,
+} from "../mapModel";
 
 interface Props {
   graph: Graph;
@@ -66,23 +82,55 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
   const [scope, setScope] = useState<string>(ROOT);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [picked, setPicked] = useState<string | null>(null);
+  // A relation view: two ends and every link between them.
+  const [pair, setPair] = useState<{ a: Side; b: Side } | null>(null);
+  const showPair = (a: Side, b: Side) => {
+    setPicked(null);
+    setPair({ a, b });
+  };
   const go = (s: string, o: ReadonlySet<string> = new Set()) => {
     setScope(s);
     setOpen(o);
   };
   const toggle = (id: string) => setOpen((o) => (o.has(id) ? closeIn(o, id) : new Set(o).add(id)));
-  const handlers = useRef({ onSelect, onOpen, toggle, setPicked });
-  handlers.current = { onSelect, onOpen, toggle, setPicked };
+  const handlers = useRef({ onSelect, onOpen, toggle, setPicked, edgeTap: (() => {}) as (id: string) => void, narrow: ((): boolean => false) as (id: string) => boolean });
+  handlers.current = {
+    onSelect,
+    onOpen,
+    toggle,
+    setPicked,
+    // A link on the map opens everything between its two ends; in a
+    // relation view it picks that file pair.
+    // In a relation view, a folded folder or group becomes that end.
+    narrow: (id: string) => {
+      if (!pair || !pv) return false;
+      const n = pv.nodes.find((x) => x.id === id);
+      if (!n) return true;
+      const side: Side = { id, label: fullLabel(id), paths: n.paths };
+      showPair(pv.a.paths.includes(n.paths[0]) ? side : pair.a, pv.a.paths.includes(n.paths[0]) ? pair.b : side);
+      return true;
+    },
+    edgeTap: (id: string) => {
+      if (pair) return setPicked(id);
+      const e = level.edges.find((x) => x.id === id);
+      const a = e && level.nodes.find((n) => n.id === e.from);
+      const b = e && level.nodes.find((n) => n.id === e.to);
+      if (a && b) showPair(sideOf(a), sideOf(b));
+    },
+  };
 
   // Structure only changes when files/edges change, not on every status tick.
   const shape = useMemo(() => `${graph.files.length}:${graph.edges.length}:${graph.files.map((f) => f.path).join("|")}`, [graph]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const level = useMemo(() => buildLevel(graph, scope, open), [shape, scope, open]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pv = useMemo(() => (pair ? buildPair(graph, pair.a, pair.b) : null), [shape, pair]);
+  const view = pv ?? level;
 
   // A file chosen elsewhere (file list, code view) brings its folder into view:
   // opened in place when it is under this scope, else as the scope.
   useEffect(() => {
-    if (!selected) return;
+    if (!selected || pair) return;
     if (level.nodes.some((n) => n.paths.includes(selected) && n.kind === "file")) return;
     if (level.nodes.some((n) => n.paths.includes(selected)) && open.size > 0) setOpen(expandTowards(graph, scope, open, selected));
     else go(scopeFor(graph, selected));
@@ -91,6 +139,28 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
 
   const elements = useMemo<ElementDefinition[]>(() => {
     const els: ElementDefinition[] = [];
+    if (pv) {
+      for (const h of pv.heads) {
+        const side = h.id === "head:a" ? pv.a : pv.b;
+        const color = side.id.startsWith("dir:") || side.id.startsWith("grp:") ? cyColor(dirColor(parseScope(side.id).dir)) : cyColor(dirColor(dirOf(side.id)));
+        els.push({ data: { id: h.id, label: h.label, color, w: 1, h: 1 }, position: { x: h.x, y: h.y }, classes: "head", selectable: false });
+      }
+      for (const n of pv.nodes) {
+        els.push({
+          data: { id: n.id, label: n.label, color: nodeColor(n), w: n.kind === "file" ? 18 : 26, h: n.kind === "file" ? 18 : 22 },
+          position: { x: n.x, y: n.y },
+          classes: `${n.kind} ${n.x === 0 ? "left" : "right"}`,
+        });
+      }
+      const maxC = Math.max(1, ...pv.edges.map((e) => e.count));
+      for (const e of pv.edges) {
+        els.push({
+          data: { id: e.id, source: e.from, target: e.to, w: 1.2 + 4 * Math.sqrt(e.count / maxC), count: e.count, bend: 0 },
+          classes: `${e.imports >= e.calls ? "import" : "call"}${e.guess ? " guess" : ""}`,
+        });
+      }
+      return els;
+    }
     const maxSym = Math.max(1, ...level.nodes.map((n) => n.symbols));
     for (const n of level.nodes) {
       const scale = Math.sqrt(n.symbols / maxSym);
@@ -114,7 +184,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
       });
     }
     return els;
-  }, [level]);
+  }, [level, pv]);
 
   useEffect(() => {
     if (!box.current) return;
@@ -154,6 +224,9 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         { selector: "node.cold", style: { "background-color": "#14141a", "background-opacity": 1, "border-color": "#2a2a33" } },
         { selector: "node.live", style: { "background-color": "#fb923c", "border-color": "#fb923c", "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 } },
         { selector: "node.inner", style: { "border-opacity": 0.75 } },
+        { selector: "node.left", style: { "text-valign": "center", "text-halign": "left", "text-margin-x": -8, "text-margin-y": 0, "font-size": 12 } },
+        { selector: "node.right", style: { "text-valign": "center", "text-halign": "right", "text-margin-x": 8, "text-margin-y": 0, "font-size": 12 } },
+        { selector: "node.head", style: { "background-opacity": 0, "border-width": 0, color: "data(color)", "font-size": 16, "font-weight": "bold", "text-valign": "center", "text-halign": "center", events: "no" } },
         { selector: "node.focus", style: { "border-width": 4, "border-color": "#ffffff" } },
         {
           selector: "edge",
@@ -163,6 +236,8 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
             "target-arrow-shape": "triangle",
             "arrow-scale": 0.8,
             opacity: 0.35,
+            // Easier to hit than the line itself.
+            "overlay-padding": 7,
           },
         },
         { selector: "edge.import", style: { "line-color": "#3b82f6", "target-arrow-color": "#3b82f6" } },
@@ -184,12 +259,14 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
     c.on("dbltap", "node", (e) => {
       const id: string = e.target.id();
       if (e.target.hasClass("file")) handlers.current.onOpen(id);
+      else if (handlers.current.narrow(id)) return;
       else {
         // Folders and groups open in place, next to everything else.
         handlers.current.setPicked(null);
         handlers.current.toggle(id);
       }
     });
+    c.on("tap", "edge", (e) => handlers.current.edgeTap(e.target.id()));
     c.on("tap", (e) => {
       if (e.target === c) handlers.current.setPicked(null);
     });
@@ -205,7 +282,7 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
     const c = cy.current;
     if (!c) return;
     c.batch(() => {
-      for (const n of level.nodes) {
+      for (const n of view.nodes) {
         const el = c.getElementById(n.id);
         if (el.empty()) continue;
         el.toggleClass("changed", n.paths.some((p) => statusByPath.has(p)));
@@ -216,10 +293,10 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
         el.toggleClass("cold", !!heat && h < 0);
       }
     });
-  }, [statusByPath, liveEdits, heat, level, elements]);
+  }, [statusByPath, liveEdits, heat, view, elements]);
 
   // Focus: the picked node (or the selected file) and its links.
-  const focus = picked ?? (selected && level.nodes.some((n) => n.id === selected) ? selected : null);
+  const focus = picked ?? (selected && view.nodes.some((n) => n.id === selected) ? selected : null);
   useEffect(() => {
     const c = cy.current;
     if (!c) return;
@@ -227,15 +304,33 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
     if (!focus) return;
     const n = c.getElementById(focus);
     if (n.empty()) return;
-    c.elements().not(n.closedNeighborhood()).addClass("faded");
+    if (n.is("edge")) {
+      c.elements().not(n.union(n.connectedNodes())).not(".head").addClass("faded");
+      n.addClass("hl");
+      return;
+    }
+    c.elements().not(n.closedNeighborhood()).not(".head").addClass("faded");
     n.connectedEdges().addClass("hl");
     n.addClass("focus");
   }, [focus, elements]);
 
-  const info = focus ? level.nodes.find((n) => n.id === focus) : null;
+  const info = !pv && focus ? level.nodes.find((n) => n.id === focus) : null;
   const out = info ? level.edges.filter((e) => e.from === info.id).length : 0;
   const inn = info ? level.edges.filter((e) => e.to === info.id).length : 0;
   const beyond = info ? beyondByFolder(info) : [];
+  // Its partners on this map, strongest first.
+  const partners = (() => {
+    if (!info) return [];
+    const by = new Map<string, number>();
+    for (const e of level.edges) {
+      if (e.from === info.id) by.set(e.to, (by.get(e.to) ?? 0) + e.count);
+      if (e.to === info.id) by.set(e.from, (by.get(e.from) ?? 0) + e.count);
+    }
+    return [...by.entries()]
+      .sort((x, y) => y[1] - x[1])
+      .slice(0, 8)
+      .map(([id, count]) => ({ node: level.nodes.find((n) => n.id === id)!, count }));
+  })();
 
   // Show a node and the file it talks to beyond the view on one map: the
   // scope widens to the folder holding both, and both ends are opened.
@@ -258,8 +353,20 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
 
   return (
     <>
-      <div ref={box} className="map" />
-      <nav className="map-crumbs">
+      <div ref={box} className="map" style={pv ? { right: 424 } : undefined} />
+      {pv && (
+        <nav className="map-crumbs">
+          <button onClick={() => { setPicked(null); setPair(null); }}>‹ back to map</button>
+          <b className="pair-title">
+            {pv.a.label} ⇄ {pv.b.label}
+          </b>
+          <em>
+            {pv.nodes.length} files · {pv.edges.length} file links · {pv.relations.length} links
+          </em>
+        </nav>
+      )}
+      {pv && <PairPanel pv={pv} focus={focus} onPick={setPicked} onOpen={onOpen} />}
+      <nav className="map-crumbs" style={pv ? { display: "none" } : undefined}>
         {level.crumbs.map((c, i) => (
           <span key={c.id}>
             {i > 0 && <i>›</i>}
@@ -289,13 +396,28 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
             uses {out} · used by {inn} here
             {(info.outside.out > 0 || info.outside.into > 0) && ` · ${info.outside.out} out / ${info.outside.into} in beyond this folder`}
           </span>
+          {partners.length > 0 && (
+            <div className="beyond">
+              <span>linked on this map (click for every link between them):</span>
+              {partners.map((p) => (
+                <button key={p.node.id} onClick={() => showPair(sideOf(info), sideOf(p.node))}>
+                  {fullLabel(p.node.id)} <em>{p.count}</em>
+                </button>
+              ))}
+            </div>
+          )}
           {beyond.length > 0 && (
             <div className="beyond">
-              <span>linked beyond this view (click to show both):</span>
+              <span>linked beyond this view:</span>
               {beyond.map((b) => (
-                <button key={b.folder} title={b.top} onClick={() => reach(info, b.top)}>
-                  {b.folder || "/"}/ <em>{b.count}</em>
-                </button>
+                <div key={b.folder} className="row">
+                  <button title="every link between them" onClick={() => showPair(sideOf(info), folderSide(graph, b.folder, info.paths))}>
+                    {b.folder || "/"}/ <em>{b.count}</em>
+                  </button>
+                  <button className="small" title="show both on the map" onClick={() => reach(info, b.top)}>
+                    map
+                  </button>
+                </div>
               ))}
             </div>
           )}
@@ -326,7 +448,67 @@ export default function MapView({ graph, statusByPath, selected, liveEdits, onSe
           </span>
         )}
       </div>
-      <div className="map-hint">top: code that uses what is below · click: links · double-click: expand in place · scroll: zoom</div>
+      <div className="map-hint">{pv ? "click a file or line: its links · scroll: zoom" : "top: code that uses what is below · click a node: links · click a link: everything between its ends · double-click: expand in place"}</div>
     </>
+  );
+}
+
+/** Every link of a relation view, by file pair; click one to light it up. */
+function PairPanel({ pv, focus, onPick, onOpen }: { pv: PairView; focus: string | null; onPick: (id: string | null) => void; onOpen: (path: string) => void }) {
+  const groups = useMemo(() => {
+    const by = new Map<string, Relation[]>();
+    for (const r of pv.relations) {
+      const k = `${r.from}>${r.to}`;
+      const l = by.get(k) ?? [];
+      l.push(r);
+      by.set(k, l);
+    }
+    return [...by.entries()].map(([id, rs]) => ({ id, rs, count: rs.reduce((n, r) => n + r.count, 0) })).sort((x, y) => y.count - x.count);
+  }, [pv]);
+  const short = (p: string) => {
+    const root = pv.a.paths.includes(p) ? pv.rootA : pv.rootB;
+    return root ? p.slice(root.length + 1) : p;
+  };
+  const shown = (() => {
+    if (!focus) return groups;
+    const edge = pv.edges.find((e) => e.id === focus);
+    const paths = (id: string) => new Set(pv.nodes.find((n) => n.id === id)?.paths ?? []);
+    if (edge) {
+      const f = paths(edge.from);
+      const t = paths(edge.to);
+      return groups.filter((g) => f.has(g.rs[0].from) && t.has(g.rs[0].to));
+    }
+    const mine = paths(focus);
+    return groups.filter((g) => mine.has(g.rs[0].from) || mine.has(g.rs[0].to));
+  })();
+  return (
+    <div className="map-pair">
+      <div className="pair-head">
+        {shown.length} of {groups.length} file pairs
+        {focus && (
+          <button className="small" onClick={() => onPick(null)}>
+            show all
+          </button>
+        )}
+      </div>
+      {shown.slice(0, 200).map((g) => (
+        <div key={g.id} className="pair-group">
+          <div className="pair-files">
+            <a onClick={(e) => { e.stopPropagation(); onOpen(g.rs[0].from); }}>{short(g.rs[0].from)}</a>
+            <i>→</i>
+            <a onClick={(e) => { e.stopPropagation(); onOpen(g.rs[0].to); }}>{short(g.rs[0].to)}</a>
+            <em>{g.count}</em>
+          </div>
+          {g.rs.slice(0, 12).map((r, i) => (
+            <div key={i} className={`pair-rel ${r.kind}${r.guess ? " guess" : ""}`}>
+              {r.kind === "import" ? "imports" : `${r.fromSymbol ?? "(top level)"} → ${r.toSymbol ?? "?"}`}
+              {r.count > 1 && <em> ×{r.count}</em>}
+              {r.line !== undefined && <span> L{r.line}</span>}
+            </div>
+          ))}
+          {g.rs.length > 12 && <div className="pair-rel more">+{g.rs.length - 12} more</div>}
+        </div>
+      ))}
+    </div>
   );
 }
