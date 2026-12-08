@@ -1,4 +1,6 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import ContextMenu, { relationItems, type Menu, type MenuItem, type Rel } from "./ContextMenu";
+import type { Nav } from "../App";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type Client, type FileReport, type Graph, type LogEntry } from "../api";
 import { agentsOf, impactOf, shortId, when } from "../lineage";
@@ -40,6 +42,8 @@ interface Props {
   liveEdits: Map<string, number>;
   onSelect: (path: string) => void;
   onOpen: (path: string) => void;
+  /** Open with a symbol, a lock or a second file beside it. */
+  onNav?: (n: Nav) => void;
 }
 
 const MONO = "JetBrains Mono, Consolas, monospace";
@@ -181,7 +185,10 @@ function mapStyle(S: Values): cytoscape.StylesheetJsonBlock[] {
   ] as cytoscape.StylesheetJsonBlock[];
 }
 
-export default function MapView({ client, revision, repo, graph, statusByPath, selected, liveEdits, onSelect, onOpen }: Props) {
+export default function MapView({ client, revision, repo, graph, statusByPath, selected, liveEdits, onSelect, onOpen, onNav }: Props) {
+  const nav = onNav ?? ((n: Nav) => onOpen(n.path));
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   const box = useRef<HTMLDivElement>(null);
   const cy = useRef<Core | null>(null);
   const { heat } = useLens();
@@ -279,7 +286,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
     setOpen(o);
   };
   const toggle = (id: string) => setOpen((o) => (o.has(id) ? closeIn(o, id) : new Set(o).add(id)));
-  const handlers = useRef({ onSelect, onOpen, toggle, setPicked, edgeTap: (() => {}) as (id: string) => void, narrow: ((): boolean => false) as (id: string) => boolean });
+  const handlers = useRef({ onSelect, onOpen, toggle, setPicked, edgeTap: (() => {}) as (id: string) => void, edgeMenu: (() => {}) as (id: string, x: number, y: number) => void, nodeMenu: (() => {}) as (id: string, x: number, y: number) => void, narrow: ((): boolean => false) as (id: string) => boolean });
   handlers.current = {
     onSelect,
     onOpen,
@@ -302,6 +309,24 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       const a = e && level.nodes.find((n) => n.id === e.from);
       const b = e && level.nodes.find((n) => n.id === e.to);
       if (a && b) showPair(sideOf(a), sideOf(b));
+    },
+    edgeMenu: (id: string, x: number, y: number) => {
+      const e = level.edges.find((q) => q.id === id);
+      if (!e) return;
+      const isFile = (p: string) => graph.files.some((f) => f.path === p);
+      const items: MenuItem[] = [];
+      if (isFile(e.from) && isFile(e.to)) {
+        const ge = graph.edges.filter((q) => q.from === e.from && q.to === e.to).sort((p, q) => (q.kind === "call" ? 1 : 0) - (p.kind === "call" ? 1 : 0))[0];
+        items.push(...relationItems(graph, { kind: ge?.kind ?? "import", from: e.from, to: e.to, fromSymbol: ge?.from_symbol, toSymbol: ge?.to_symbol, line: ge?.line }, nav));
+      }
+      items.push({ label: "List every relation between them", run: () => handlers.current.edgeTap(id) });
+      setMenu({ x, y, title: `${e.from.split("/").pop()} → ${e.to.split("/").pop()}`, items });
+    },
+    nodeMenu: (id: string, x: number, y: number) => {
+      const f = graph.files.find((q) => q.path === id);
+      if (!f) return;
+      const apis = f.symbols.filter((q) => q.visibility === "public").slice(0, 8);
+      setMenu({ x, y, title: f.path, items: [{ label: `Open ${f.path.split("/").pop()}`, run: () => nav({ path: f.path }) }, ...apis.map((q) => ({ label: `Open locked in ${q.name}`, hint: q.kind, run: () => nav({ path: f.path, symbol: q.path, lock: true }) }))] });
     },
   };
 
@@ -411,6 +436,14 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
       }
     });
     c.on("tap", "edge", (e) => handlers.current.edgeTap(e.target.id()));
+    c.on("cxttap", "edge", (e) => {
+      const oe = e.originalEvent as MouseEvent | undefined;
+      if (oe) handlers.current.edgeMenu(e.target.id(), oe.clientX, oe.clientY);
+    });
+    c.on("cxttap", "node", (e) => {
+      const oe = e.originalEvent as MouseEvent | undefined;
+      if (oe) handlers.current.nodeMenu(e.target.id(), oe.clientX, oe.clientY);
+    });
     c.on("tap", (e) => {
       if (e.target === c) handlers.current.setPicked(null);
     });
@@ -613,7 +646,8 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
           </em>
         </nav>
       )}
-      {pv && <PairPanel pv={pv} focus={focus} onPick={setPicked} onOpen={onOpen} />}
+      {pv && <PairPanel pv={pv} focus={focus} onPick={setPicked} onOpen={onOpen} onMenu={(r, x, y) => setMenu({ x, y, items: relationItems(graph, r, nav) })} />}
+      {menu && <ContextMenu menu={menu} onClose={closeMenu} />}
       <nav className="map-crumbs" style={pv ? { display: "none" } : undefined}>
         {level.crumbs.map((c, i) => (
           <span key={c.id}>
@@ -800,6 +834,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
             sun={system}
             onClose={() => setSystem(null)}
             onOpen={onOpen}
+            onNav={nav}
             onFocus={setSystem}
             impact={impact}
             logos={linLogos}
@@ -814,7 +849,7 @@ export default function MapView({ client, revision, repo, graph, statusByPath, s
 }
 
 /** Every link of a relation view, by file pair; click one to light it up. */
-function PairPanel({ pv, focus, onPick, onOpen }: { pv: PairView; focus: string | null; onPick: (id: string | null) => void; onOpen: (path: string) => void }) {
+function PairPanel({ pv, focus, onPick, onOpen, onMenu }: { pv: PairView; focus: string | null; onPick: (id: string | null) => void; onOpen: (path: string) => void; onMenu: (r: Rel, x: number, y: number) => void }) {
   const groups = useMemo(() => {
     const by = new Map<string, Relation[]>();
     for (const r of pv.relations) {
@@ -860,7 +895,15 @@ function PairPanel({ pv, focus, onPick, onOpen }: { pv: PairView; focus: string 
             <em>{g.count}</em>
           </div>
           {g.rs.slice(0, 12).map((r, i) => (
-            <div key={i} className={`pair-rel ${r.kind}${r.guess ? " guess" : ""}`}>
+            <div
+              key={i}
+              className={`pair-rel ${r.kind}${r.guess ? " guess" : ""}`}
+              title="right-click: open caller and callee side by side"
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onMenu({ kind: r.kind, from: r.from, to: r.to, fromSymbol: r.fromSymbol, toSymbol: r.toSymbol, line: r.line }, e.clientX, e.clientY);
+              }}
+            >
               {r.kind === "import" ? "imports" : `${r.fromSymbol ?? "(top level)"} → ${r.toSymbol ?? "?"}`}
               {r.count > 1 && <em> ×{r.count}</em>}
               {r.line !== undefined && <span> L{r.line}</span>}

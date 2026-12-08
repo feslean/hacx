@@ -1,4 +1,6 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import ContextMenu, { relationItems, symbolItems, type Menu } from "./ContextMenu";
+import type { Nav } from "../App";
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { CSS2DObject, CSS2DRenderer } from "three/examples/jsm/renderers/CSS2DRenderer.js";
@@ -16,6 +18,8 @@ interface Props {
   sun: Side;
   onClose: () => void;
   onOpen: (path: string) => void;
+  /** Open with a symbol, a lock or a second file beside it. */
+  onNav?: (n: Nav) => void;
   /** Make another part of the code the sun. */
   onFocus: (side: Side) => void;
   /** The commit lineage is showing, if any: what it changed and what that reaches. */
@@ -115,7 +119,23 @@ interface Hover {
  * APIs inside as moons; the code it talks to orbits as planets; relations run
  * moon to moon, with pulses travelling in the direction of use.
  */
-export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact = null, logos = [], lineage = false, onLineage, liveEdits }: Props) {
+export default function System3D({ graph, sun, onClose, onOpen, onNav, onFocus, impact = null, logos = [], lineage = false, onLineage, liveEdits }: Props) {
+  const nav = onNav ?? ((n: Nav) => onOpen(n.path));
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  // A link end is a moon (`path::symbol`) or, when the moon was cut, a whole body.
+  const endOf = (id: string) => {
+    const i = id.indexOf("::");
+    return i < 0 ? { path: id, symbol: null } : { path: id.slice(0, i), symbol: id.slice(i + 2) || null };
+  };
+  const linkMenu = (l: SysLink, x: number, y: number) => {
+    const a = endOf(l.from);
+    const b = endOf(l.to);
+    const isFile = (p: string) => graph.files.some((f) => f.path === p);
+    if (!isFile(a.path) || !isFile(b.path)) return setMenu({ x, y, title: `${l.fromBody} → ${l.toBody}`, items: [{ label: "Show this relation", run: () => setPickedLink(l) }] });
+    setMenu({ x, y, title: `${a.symbol ?? a.path} → ${b.symbol ?? b.path}`, items: [...relationItems(graph, { kind: l.kind, from: a.path, to: b.path, fromSymbol: a.symbol, toSymbol: b.symbol }, nav), { label: "Show this relation", run: () => setPickedLink(l) }] });
+  };
+  const moonMenu = (m: Moon, x: number, y: number) => setMenu({ x, y, title: m.symbol ?? m.path, items: symbolItems(m.path, m.symbol, nav) });
   // Live work: which files are being edited right now, and by whom.
   const { local } = useContext(OrgContext);
   const logosReady = useLogos();
@@ -191,8 +211,8 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
   const stillRef = useRef(still);
   stillRef.current = still;
   const resetRef = useRef<() => void>(() => {});
-  const handlers = useRef({ onOpen, onFocus, setPicked, setPickedLink });
-  handlers.current = { onOpen, onFocus, setPicked, setPickedLink };
+  const handlers = useRef({ onOpen, onFocus, setPicked, setPickedLink, linkMenu, moonMenu });
+  handlers.current = { onOpen, onFocus, setPicked, setPickedLink, linkMenu, moonMenu };
 
   useEffect(() => {
     const host = box.current;
@@ -858,6 +878,14 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
     el.addEventListener("pointerdown", onDown);
     el.addEventListener("click", onClick);
     el.addEventListener("dblclick", onDbl);
+    const onCtx = (ev: MouseEvent) => {
+      ev.preventDefault();
+      const hit = pick(ev);
+      if (hit?.link) return handlers.current.linkMenu(hit.link, ev.clientX, ev.clientY);
+      const it = hit?.o ? info.get(hit.o) : undefined;
+      if (it?.moon) handlers.current.moonMenu(it.moon, ev.clientX, ev.clientY);
+    };
+    el.addEventListener("contextmenu", onCtx);
 
     const ro = new ResizeObserver(() => {
       camera.aspect = W() / H();
@@ -876,6 +904,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
       el.removeEventListener("pointerdown", onDown);
       el.removeEventListener("click", onClick);
       el.removeEventListener("dblclick", onDbl);
+      el.removeEventListener("contextmenu", onCtx);
       controls.dispose();
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
@@ -978,6 +1007,7 @@ export default function System3D({ graph, sun, onClose, onOpen, onFocus, impact 
           ))}
         </div>
       )}
+      {menu && <ContextMenu menu={menu} onClose={closeMenu} />}
       {hover && (
         <div className="sys-tip" style={{ left: hover.x + 14, top: hover.y + 12 }}>
           <b>{hover.title}</b>

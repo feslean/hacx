@@ -19,6 +19,10 @@ export interface Nav {
   path: string;
   symbol?: string;
   line?: number;
+  /** Show only the symbol's lines (the file "locked" in that method). */
+  lock?: boolean;
+  /** A second file beside this one: the other end of a relation. */
+  pair?: Nav;
 }
 
 export default function App() {
@@ -246,11 +250,31 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         <section className="pane pane-center">
           {view === "map" && !graph && <div className="empty">Building the code map…</div>}
           {view === "map" && graph && (
-            <MapView client={client} revision={revision} repo={session.root.split(/[\\/]/).filter(Boolean).pop()} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} />
+            <MapView client={client} revision={revision} repo={session.root.split(/[\\/]/).filter(Boolean).pop()} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} onNav={navigate} />
           )}
           {view === "code" &&
             (nav ? (
-              <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} />
+              nav.pair ? (
+                <div className="code-split">
+                  {[nav, nav.pair].map((n, i) => (
+                    <CodeView
+                      key={i}
+                      client={client}
+                      nav={n}
+                      file={graph?.files.find((f) => f.path === n.path) ?? null}
+                      graph={graph}
+                      revision={revision}
+                      liveAt={liveEdits.get(n.path)}
+                      onNavigate={navigate}
+                      onClearSymbol={() => setNav(i === 0 ? { path: nav.path, line: nav.line, pair: nav.pair } : { ...nav, pair: { path: nav.pair!.path } })}
+                      onClose={() => setNav(i === 0 ? nav.pair! : { ...nav, pair: undefined })}
+                      side={i === 0 ? "caller" : "callee"}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} />
+              )
             ) : (
               <div className="empty">Pick a file on the left or on the map.</div>
             ))}

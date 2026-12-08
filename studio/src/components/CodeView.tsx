@@ -18,6 +18,9 @@ interface Props {
   liveAt?: number;
   onNavigate: (n: Nav) => void;
   onClearSymbol: () => void;
+  /** In a side-by-side pair: close this pane. */
+  onClose?: () => void;
+  side?: "caller" | "callee";
 }
 
 /** Lines of `next` that differ from `prev` (cheap positional compare + tail anchoring). */
@@ -37,7 +40,7 @@ function changedLines(prev: string, next: string): number[] {
   return out;
 }
 
-export default function CodeView({ client, nav, file, graph, revision, liveAt, onNavigate, onClearSymbol }: Props) {
+export default function CodeView({ client, nav, file, graph, revision, liveAt, onNavigate, onClearSymbol, onClose, side }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const text = useRef<string>("");
@@ -343,12 +346,39 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       selDecor.current?.clear();
       if (nav.line) ed.revealLineInCenter(nav.line);
     }
+    // The call site inside the caller.
+    if (symbol && nav.line) {
+      selDecor.current?.append([{ range: new monaco.Range(nav.line, 1, nav.line, 1), options: { isWholeLine: true, className: "call-site-line" } }]);
+    }
   }, [symbol, nav.line, loaded]);
+
+  // Locked in a method: every line outside the symbol is folded away.
+  const [locked, setLocked] = useState(!!nav.lock);
+  useEffect(() => setLocked(!!nav.lock), [nav.path, nav.symbol, nav.lock]);
+  useEffect(() => {
+    const ed = editor.current;
+    const n = ed?.getModel()?.getLineCount() ?? 0;
+    if (!ed || !n) return;
+    const hide: monaco.IRange[] = [];
+    if (locked && symbol) {
+      if (symbol.start_line > 1) hide.push(new monaco.Range(1, 1, symbol.start_line - 1, 1));
+      if (symbol.end_line < n) hide.push(new monaco.Range(symbol.end_line + 1, 1, n, 1));
+    }
+    (ed as unknown as { setHiddenAreas(r: monaco.IRange[]): void }).setHiddenAreas(hide);
+    if (symbol) ed.revealLineNearTop(locked ? symbol.start_line : symbol.start_line);
+    if (symbol && nav.line) ed.revealLineInCenterIfOutsideViewport(nav.line);
+  }, [locked, symbol, nav.line, loaded]);
 
   return (
     <div className="code-wrap">
       <div className="code-title">
+        {side && <span className={`pane-side ${side}`}>{side}</span>}
         <span className="p">{nav.path}</span>
+        {symbol && (
+          <button className={`btn small ${locked ? "on" : ""}`} onClick={() => setLocked((v) => !v)} title={locked ? "Show the whole file" : "Show only this method"}>
+            {locked ? `🔒 ${symbol.name} · show file` : `🔒 lock to ${symbol.name}`}
+          </button>
+        )}
         {file && <span>{file.language}</span>}
         {regions && regions.regions.length > 0 && (
           <span className="cond-sum" title={regions.macros.map((m) => `${m.name}: ${m.state}${m.value ? ` = ${m.value}` : ""}`).join("\n")}>
@@ -377,6 +407,11 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
               {editing ? "Done" : "✎ Edit"}
             </button>
           </span>
+        )}
+        {onClose && (
+          <button className="btn small" onClick={onClose} title="Close this pane">
+            ✕
+          </button>
         )}
       </div>
       {symbol && file && graph && <Banner client={client} file={file} symbol={symbol} graph={graph} onNavigate={onNavigate} onClose={onClearSymbol} />}

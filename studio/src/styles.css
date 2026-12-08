@@ -602,3 +602,21 @@ html:not(.tauri) { background: #000; }
 .sys-feed a { color: var(--c-live, #fb923c); text-decoration: none; }
 .sys-feed a:hover { text-decoration: underline; }
 .sys-feed a.sys-go { display: block; font-size: 11px; }
+
+/* Right-click menus */
+.ctx-menu { position: fixed; z-index: 50; min-width: 240px; max-width: 360px; display: flex; flex-direction: column; padding: 4px; border-radius: 9px; background: color-mix(in srgb, var(--panel) calc(var(--pop-alpha, 0.95) * 100%), transparent); border: 1px solid var(--line-2); box-shadow: 0 12px 34px #000a; backdrop-filter: blur(10px); }
+.ctx-menu .ctx-title { padding: 4px 9px 6px; font-family: var(--mono); font-size: 10.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-bottom: 1px solid var(--line); margin-bottom: 3px; }
+.ctx-menu button { all: unset; display: flex; flex-direction: column; gap: 1px; padding: 6px 9px; border-radius: 6px; cursor: pointer; color: var(--text); font-size: 12.5px; }
+.ctx-menu button:hover { background: color-mix(in srgb, var(--accent, #7c9cff) 22%, transparent); }
+.ctx-menu button em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pair-rel { cursor: context-menu; }
+/* Two files side by side: caller and callee */
+.code-split { display: grid; grid-template-columns: 1fr 1fr; height: 100%; min-height: 0; }
+.code-split > .code-wrap { min-width: 0; border-left: 1px solid var(--line); }
+.code-split > .code-wrap:first-child { border-left: 0; }
+.pane-side { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--accent, #7c9cff) 25%, transparent); }
+.pane-side.callee { background: color-mix(in srgb, #4ade80 25%, transparent); }
+.call-site-line { background: color-mix(in srgb, #facc15 22%, transparent); }
+.code-split .code-title > .faint { display: none; }
+.code-title .btn { white-space: nowrap; }
+.code-split .code-title { flex-wrap: wrap; row-gap: 4px; }
