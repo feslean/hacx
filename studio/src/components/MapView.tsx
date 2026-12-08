@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import cytoscape, { type Core, type ElementDefinition } from "cytoscape";
 import { dirColor, dirOf, type Client, type FileReport, type Graph, type LogEntry } from "../api";
-import { agentColor, agentsOf, agentTag, impactOf, shortId, when } from "../lineage";
+import { agentsOf, impactOf, shortId, when } from "../lineage";
+import { brandKey, logoData, useLogos } from "../agentLogos";
+import { cardArt, type ArtKind } from "../mapArt";
+import AgentLogo from "./AgentLogo";
 import { heatColor, useLens } from "../lens";
 import {
   beyondByFolder,
@@ -34,6 +37,7 @@ interface Props {
 }
 
 const MONO = "JetBrains Mono, Consolas, monospace";
+const SANS = "Segoe UI Variable Display, Segoe UI, Inter, system-ui, sans-serif";
 
 /** Cytoscape reads only the comma form: `hsl(190 85% 62%)` -> `hsl(190, 85%, 62%)`. */
 const cyColor = (c: string) => c.replace(/^hsl\((\S+) (\S+) (\S+)\)$/, "hsl($1, $2, $3)");
@@ -89,6 +93,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
   // Lineage: step through commits; what each changed blinks, and so do the
   // links that carry it to the code that uses it.
   const [lineage, setLineage] = useState(false);
+  const logosReady = useLogos();
   const [log, setLog] = useState<LogEntry[] | null>(null);
   const [at, setAt] = useState(0);
   // Full reports (files, symbols) fetched per commit as you step.
@@ -111,20 +116,27 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
   // Step through one agent's commits ("" = all, "-" = none).
   const [who, setWho] = useState("");
   const agentsAt = useMemo(() => (log ?? []).map((l) => agentsOf(l.change)), [log]);
+  // Brands with how many commits each, and every model name seen per brand.
   const allAgents = useMemo(() => {
-    const n = new Map<string, number>();
-    for (const l of agentsAt) for (const a of l) n.set(a, (n.get(a) ?? 0) + 1);
-    return [...n.entries()].sort((x, y) => y[1] - x[1]);
+    const n = new Map<string, { count: number; names: Set<string> }>();
+    for (const l of agentsAt)
+      for (const k of new Set(l.map(brandKey))) {
+        const x = n.get(k) ?? { count: 0, names: new Set() };
+        x.count++;
+        n.set(k, x);
+      }
+    for (const l of agentsAt) for (const a of l) n.get(brandKey(a))?.names.add(a);
+    return [...n.entries()].sort((x, y) => y[1].count - x[1].count);
   }, [agentsAt]);
   const shownIdx = useMemo(
-    () => (log ?? []).map((_, i) => i).filter((i) => who === "" || (who === "-" ? agentsAt[i].length === 0 : agentsAt[i].includes(who))),
+    () => (log ?? []).map((_, i) => i).filter((i) => who === "" || (who === "-" ? agentsAt[i].length === 0 : agentsAt[i].some((a) => brandKey(a) === who))),
     [log, agentsAt, who],
   );
   const older = () => setAt((i) => shownIdx.find((j) => j > i) ?? i);
   const newer = () => setAt((i) => [...shownIdx].reverse().find((j) => j < i) ?? i);
   const pickWho = (w: string) => {
     setWho(w);
-    const keep = (log ?? []).map((_, i) => i).filter((i) => w === "" || (w === "-" ? agentsAt[i].length === 0 : agentsAt[i].includes(w)));
+    const keep = (log ?? []).map((_, i) => i).filter((i) => w === "" || (w === "-" ? agentsAt[i].length === 0 : agentsAt[i].some((a) => brandKey(a) === w)));
     if (keep.length && !keep.includes(idx)) setAt(keep.find((j) => j >= idx) ?? keep[keep.length - 1]);
   };
   useEffect(() => {
@@ -210,7 +222,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
       }
       for (const n of pv.nodes) {
         els.push({
-          data: { id: n.id, label: n.label, color: nodeColor(n), w: n.kind === "file" ? 18 : 26, h: n.kind === "file" ? 18 : 22 },
+          data: { id: n.id, label: n.label, color: nodeColor(n), kind: n.kind, w: n.kind === "file" ? 20 : 30, h: n.kind === "file" ? 20 : 24, img: cardArt(n.kind, nodeColor(n), n.kind === "file" ? 20 : 30, n.kind === "file" ? 20 : 24) },
           position: { x: n.x, y: n.y },
           classes: `${n.kind} ${n.x === 0 ? "left" : "right"}`,
         });
@@ -227,9 +239,10 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     const maxSym = Math.max(1, ...level.nodes.map((n) => n.symbols));
     for (const n of level.nodes) {
       const scale = Math.sqrt(n.symbols / maxSym);
-      const w = n.kind === "file" ? 26 + 30 * scale : 70 + 70 * scale;
+      const w = n.kind === "file" ? 28 + 30 * scale : 84 + 70 * scale;
+      const h = n.kind === "file" ? w : 46 + 26 * scale;
       els.push({
-        data: { id: n.id, label: nodeLabel(n), color: nodeColor(n), w, h: n.kind === "file" ? w : 40 + 26 * scale },
+        data: { id: n.id, label: nodeLabel(n), color: nodeColor(n), kind: n.kind, w, h, img: cardArt(n.kind, nodeColor(n), w, h) },
         position: { x: n.x, y: n.y },
         classes: `${n.kind}${n.parent ? " inner" : ""}`,
       });
@@ -265,13 +278,21 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
           style: {
             width: "data(w)",
             height: "data(h)",
-            "background-color": "data(color)",
-            "background-opacity": 0.14,
-            "border-width": 2.5,
+            "background-color": "#121219",
+            "background-opacity": 0.96,
+            "background-fit": "contain",
+            "background-clip": "node",
+            "border-width": 1.5,
             "border-color": "data(color)",
+            "border-opacity": 0.8,
+            // A soft shadow under each card.
+            "underlay-color": "#000000",
+            "underlay-opacity": 0.45,
+            "underlay-padding": 4,
+            "underlay-shape": "round-rectangle",
             label: "data(label)",
-            color: "#d8d8e0",
-            "font-family": MONO,
+            color: "#e4e4ec",
+            "font-family": SANS,
             "font-size": 11,
             "text-wrap": "wrap",
             "text-max-width": "180px",
@@ -279,18 +300,19 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
             "text-outline-width": 2,
           },
         },
-        { selector: "node.dir", style: { shape: "round-rectangle", "text-valign": "center", "text-halign": "center", color: "data(color)", "font-size": 12 } },
-        { selector: "node.group", style: { shape: "round-tag", "border-style": "dashed", "text-valign": "center", "text-halign": "center", color: "data(color)" } },
-        { selector: "node.file", style: { shape: "ellipse", "text-valign": "bottom", "text-margin-y": 5, "font-size": 10 } },
+        { selector: "node[img]", style: { "background-image": "data(img)" } },
+        { selector: "node.dir, node.group", style: { shape: "round-rectangle", "corner-radius": "12px", "text-valign": "center", "text-halign": "center", "text-margin-y": 4, "font-weight": 600, "font-size": 12 } },
+        { selector: "node.group", style: { "corner-radius": "18px", "border-opacity": 0.6 } },
+        { selector: "node.file", style: { shape: "round-rectangle", "corner-radius": "9px", "text-valign": "bottom", "text-margin-y": 6, "font-family": MONO, "font-size": 10 } },
         { selector: "node.changed", style: { "background-color": "#fbbf24", "background-opacity": 0.22, "border-color": "#fbbf24" } },
         { selector: "node.hot", style: { "background-color": "data(heat)", "background-opacity": 0.8, "border-color": "data(heat)" } },
         { selector: "node.cold", style: { "background-color": "#14141a", "background-opacity": 1, "border-color": "#2a2a33" } },
-        { selector: "node.live", style: { "background-color": "#fb923c", "border-color": "#fb923c", "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 } },
+        { selector: "node.live", style: { "border-color": "#fb923c", "border-width": 2.5, "underlay-color": "#fb923c", "underlay-opacity": 0.35, "underlay-padding": 8 } },
         { selector: "node.inner", style: { "border-opacity": 0.75 } },
         { selector: "node.left", style: { "text-valign": "center", "text-halign": "left", "text-margin-x": -8, "text-margin-y": 0, "font-size": 12 } },
         { selector: "node.right", style: { "text-valign": "center", "text-halign": "right", "text-margin-x": 8, "text-margin-y": 0, "font-size": 12 } },
         { selector: "node.head", style: { "background-opacity": 0, "border-width": 0, color: "data(color)", "font-size": 16, "font-weight": "bold", "text-valign": "center", "text-halign": "center", events: "no" } },
-        { selector: "node.focus", style: { "border-width": 4, "border-color": "#ffffff" } },
+        { selector: "node.focus", style: { "border-width": 2, "border-color": "#ffffff", "border-opacity": 1, "outline-width": 2, "outline-color": "#ffffff", "outline-opacity": 0.25, "outline-offset": 3 } },
         {
           selector: "edge",
           style: {
@@ -311,21 +333,23 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         { selector: "edge.minor.hl", style: { display: "element" } },
         { selector: "node.lin-dim", style: { opacity: 0.22 } },
         { selector: "edge.lin-dim", style: { opacity: 0.04 } },
-        { selector: "node.lin-hit", style: { "border-color": "#f87171", "border-style": "double", "border-width": 4, "underlay-color": "#f87171", "underlay-opacity": 0.18, "underlay-padding": 6 } },
+        { selector: "node.lin-hit", style: { "outline-color": "#f87171", "outline-width": 2, "outline-offset": 4, "outline-style": "dashed", "outline-opacity": 0.9 } },
         {
+          // What the commit changed: only its outline lights up and blinks.
           selector: "node.lin-changed",
           style: {
             "border-color": "#fbbf24",
-            "background-color": "#fbbf24",
-            "background-opacity": 0.25,
-            "underlay-color": "#fbbf24",
-            "underlay-padding": 9,
-            "underlay-opacity": 0.12,
-            "transition-property": "underlay-opacity, background-opacity",
+            "border-opacity": 1,
+            "border-width": 2,
+            "outline-color": "#fbbf24",
+            "outline-width": 3,
+            "outline-offset": 4,
+            "outline-opacity": 0.15,
+            "transition-property": "outline-opacity",
             "transition-duration": 0.5,
           },
         },
-        { selector: "node.lin-changed.blink-on", style: { "underlay-opacity": 0.55, "background-opacity": 0.5 } },
+        { selector: "node.lin-changed.blink-on", style: { "outline-opacity": 1 } },
         {
           selector: "edge.lin-ripple",
           style: { display: "element", "line-color": "#f87171", "target-arrow-color": "#f87171", opacity: 0.95, "z-index": 9, "transition-property": "opacity", "transition-duration": 0.5 },
@@ -376,7 +400,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
     const c = cy.current;
     if (!c) return;
     c.batch(() => {
-      const agentLine = entry ? agentsOf(entry.change, entry.agents).map(agentTag).join(", ") : "";
+      const logos = entry ? agentsOf(entry.change, entry.agents).map(logoData).filter((x): x is string => !!x) : [];
       const owner = new Map<string, string>();
       for (const n of view.nodes) for (const p of n.paths) owner.set(p, n.id);
       const rippled = new Set<string>();
@@ -395,10 +419,9 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
         const ch = !!impact && n.paths.some((p) => impact.changed.has(p));
         const hit = !!impact && !ch && n.paths.some((p) => impact.hits.has(p));
         el.toggleClass("lin-changed", ch);
-        // Who made the change, under the node's name.
-        if (el.data("base") === undefined) el.data("base", el.data("label"));
-        el.data("label", ch && agentLine ? `${el.data("base")}
-⚙ ${agentLine}` : el.data("base"));
+        // Who made the change: their logos on the card.
+        if (el.data("base") === undefined) el.data("base", el.data("img"));
+        el.data("img", ch && logos.length ? cardArt(el.data("kind") as ArtKind, el.data("color"), el.data("w"), el.data("h"), logos) : el.data("base"));
         el.toggleClass("lin-hit", hit);
         el.toggleClass("lin-dim", !!impact && !ch && !hit);
         if (impact) {
@@ -414,7 +437,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
       }
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusByPath, liveEdits, heat, view, elements, impact]);
+  }, [statusByPath, liveEdits, heat, view, elements, impact, logosReady]);
 
   // The blink.
   useEffect(() => {
@@ -582,15 +605,23 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
             <>
               <div className="lin-row">
                 {allAgents.length > 0 && (
-                  <select className="lin-who" value={who} onChange={(e) => pickWho(e.target.value)} title="step through one agent's commits">
-                    <option value="">every commit</option>
-                    {allAgents.map(([a, n]) => (
-                      <option key={a} value={a}>
-                        {agentTag(a)} ({n})
-                      </option>
-                    ))}
-                    <option value="-">no agent</option>
-                  </select>
+                  <div className="lin-who" title="step through one agent's commits">
+                    <button className={who === "" ? "on" : ""} onClick={() => pickWho("")}>
+                      all
+                    </button>
+                    {allAgents.map(([k, x]) => {
+                      const any = [...x.names][0];
+                      return (
+                        <button key={k} className={who === k ? "on" : ""} onClick={() => pickWho(k)} title={`${[...x.names].join(", ")}: ${x.count} commits`}>
+                          <AgentLogo agent={any} size={16} label={[...x.names].join(", ")} />
+                          <em>{x.count}</em>
+                        </button>
+                      );
+                    })}
+                    <button className={who === "-" ? "on" : ""} onClick={() => pickWho("-")} title="commits with no agent">
+                      ∅
+                    </button>
+                  </div>
                 )}
                 <button onClick={older} disabled={!shownIdx.some((j) => j > idx)} title="older (←)">
                   ‹
@@ -598,8 +629,7 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
                 <select value={idx} onChange={(e) => setAt(Number(e.target.value))}>
                   {(shownIdx.includes(idx) ? shownIdx : [idx, ...shownIdx].sort((x, y) => x - y)).map((i) => (
                     <option key={log[i].id} value={i}>
-                      {shortId(log[i].id)}
-                      {agentsAt[i].length ? ` [${agentsAt[i].map(agentTag).join(", ")}]` : ""} · {log[i].change.message.split("\n")[0].slice(0, 64)}
+                      {shortId(log[i].id)} · {log[i].change.message.split("\n")[0].slice(0, 70)}
                     </option>
                   ))}
                 </select>
@@ -619,9 +649,9 @@ export default function MapView({ client, revision, graph, statusByPath, selecte
                 <>
               <div className="lin-meta">
                 {agentsOf(entry.change, entry.agents).map((a) => (
-                  <b key={a} className="lin-agent" style={{ color: agentColor(a), borderColor: agentColor(a) }} title={`${a} worked on this change`}>
-                    ⚙ {a}
-                  </b>
+                  <span key={a} className="lin-agent">
+                    <AgentLogo agent={a} size={18} label={`${a} worked on this change`} />
+                  </span>
                 ))}
                 {entry.change.author} · {when(entry.change.timestamp)}
                 {entry.change.intent && <i> — {entry.change.intent}</i>}
