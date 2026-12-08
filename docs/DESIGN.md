@@ -266,6 +266,8 @@ Verified on a large real repository (800+ commits): a fresh `git clone` with onl
 
 **Phase 8.3c** (fewer calls): traces of the 8.3b runs showed two leftovers. `hx explore` output (~50 KB) was over what Claude Code's tool shows inline, so it was saved to a file and read back in an extra call; and two of three agents made their edits with the built-in editor, one call (plus a Read) per edit. Now `hx explore` stays under ~28 KB (budget 7000 tokens; the precedent is chosen first and the code fills what is left), `hx --help` says why one `hx edit` beats the editor tool, `@@ change FILE::(top level)` (or `FILE::`) means the whole file, and `@@ create` gives a new file the line endings of the files beside it.
 
+**Phase 8.3d** (answer the follow-ups): after `hx explore`, every run made the same lookups: every place the task's rare word occurs, the storage module the precedent created (to copy its shape), and the test that changed with it. `hx explore` now adds WHERE "<rarest word>" IS USED (code lines, comments and debug helpers left out, grouped by definition, 40 lines max, outside tooling/docs folders), and the precedent gets half the budget and shows an outline (top-level signatures) of up to two source files the change created that are part of the recipe, as templates.
+
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.
 - Hub access is all-or-nothing per user (no per-repo permissions, no orgs within a hub); tags, marks and leases are not synced through the hub (leases are shown, not enforced, across machines).

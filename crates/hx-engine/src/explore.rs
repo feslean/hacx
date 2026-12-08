@@ -274,6 +274,61 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         out.push_str(&line);
     }
 
+    // 1b. Every use of the rarest word in the relevant files: where the
+    // task's event or concept flows through the code (agents grep for it next).
+    {
+        let rare = terms
+            .iter()
+            .filter(|t| df.get(t.as_str()).copied().unwrap_or(0) > 0)
+            .min_by_key(|t| df.get(t.as_str()).copied().unwrap_or(usize::MAX));
+        if let Some(rare) = rare {
+            let mut lines_out: Vec<String> = Vec::new();
+            let mut total = 0usize;
+            for &(fi, _) in order.iter() {
+                let f = &files[fi];
+                if f.path.split('/').any(|c| c.starts_with('.') || matches!(c, "qa" | "tools" | "ops" | "scripts_dev" | "bench" | "benches" | "examples" | "vendor" | "third_party" | "docs")) {
+                    continue;
+                }
+                let mut last_def = String::new();
+                for (i, l) in f.lines.iter().enumerate() {
+                    let low = l.to_lowercase();
+                    if !low.contains(rare.as_str()) {
+                        continue;
+                    }
+                    let t = l.trim_start();
+                    if t.starts_with('#') || t.starts_with("//") || t.starts_with("--") {
+                        continue;
+                    }
+                    total += 1;
+                    if lines_out.len() >= 40 {
+                        continue;
+                    }
+                    let n = i + 1;
+                    let inner = f.syms.iter().filter(|s| s.start_line <= n && n <= s.end_line).min_by_key(|s| s.end_line - s.start_line);
+                    if inner.is_some_and(|s| s.name.starts_with("_debug") || s.name.starts_with("debug_")) {
+                        continue;
+                    }
+                    let def = inner
+                        .map(|s| format!("{} {}-{}", s.path, s.start_line, s.end_line))
+                        .unwrap_or_else(|| "(top level)".into());
+                    let here = format!("{}::{def}", f.path);
+                    if here != last_def {
+                        lines_out.push(format!("  {here}"));
+                        last_def = here;
+                    }
+                    lines_out.push(format!("    {n}: {}", clip(t, 150)));
+                }
+            }
+            if !lines_out.is_empty() {
+                out.push_str(&format!("\nWHERE \"{rare}\" IS USED (code, comments left out; {total} line(s){})\n", if total > 40 { ", first 40" } else { "" }));
+                for l in &lines_out {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
     // 2b. The recipe: the newest past change that extended one of the best
     // definitions, trimmed to its related parts. Copying it is usually the
     // shortest way to do the task the way the project does things.
@@ -322,7 +377,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         if let Some((_, k)) = best {
             let d = &defs[k];
             let (f, s) = (&files[d.file], &files[d.file].syms[d.sym]);
-            if let Ok(text) = crate::precedent::precedent(repo, tip, &f.path, &s.path, opts.budget * 2 / 5) {
+            if let Ok(text) = crate::precedent::precedent(repo, tip, &f.path, &s.path, opts.budget / 2) {
                 recipe = format!("\nPRECEDENT (how the project last extended this code; follow the same steps)\n{text}");
             }
         }
@@ -330,7 +385,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
 
     // 2. Code, best definitions first, until the budget (minus the recipe and
     // room for tests, docs and rules) is used.
-    let code_cap = budget.saturating_sub(6000).saturating_sub(recipe.len());
+    let code_cap = budget.saturating_sub(6000).saturating_sub(recipe.len()).saturating_sub(out.len() / 3);
     out.push_str("\nCODE (best matches; longer ones show only matching lines)\n");
     let mut shown: Vec<&Def> = Vec::new();
     let mut skipped: Vec<&Def> = Vec::new();
@@ -506,7 +561,7 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
 /// Most useful sections first, for agents that read only the top of the
 /// output: rules, the recipe, code, tests, docs, then the map.
 fn reorder(out: &str) -> String {
-    const ORDER: &[&str] = &["\nRULES", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
+    const ORDER: &[&str] = &["\nRULES", "\nWHERE", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
     let mut starts: Vec<(usize, usize)> = ORDER.iter().enumerate().filter_map(|(k, h)| out.find(h).map(|i| (i, k))).collect();
     starts.sort_unstable();
     let Some(&(first, _)) = starts.first() else { return out.to_string() };

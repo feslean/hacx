@@ -82,6 +82,16 @@ fn clip_patch(p: String) -> String {
 
 const PATCH_LINES: usize = 60;
 
+/// Paths in `paths` that did not exist before the change.
+fn t_files_new(paths: &[String], old: &FlatTree) -> Vec<String> {
+    paths.iter().filter(|p| old.get(p.as_str()).is_none() && !is_catalog(p)).cloned().collect()
+}
+
+fn clip_line(s: &str, n: usize) -> String {
+    let l = s.lines().next().unwrap_or("");
+    if l.chars().count() <= n { l.to_string() } else { format!("{}…", l.chars().take(n).collect::<String>()) }
+}
+
 fn status_word(s: SymbolStatus) -> &'static str {
     match s {
         SymbolStatus::Added => "added",
@@ -157,6 +167,7 @@ pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usi
 
     // 3. Related symbols elsewhere in the change.
     let t = touches(repo, id, &c)?;
+    let tt: Vec<String> = t.iter().map(|f| f.path.clone()).collect();
     let nsyms: usize = t.iter().map(|f| f.symbols.len()).sum();
     struct Part {
         score: usize,
@@ -235,6 +246,36 @@ pub fn precedent(repo: &Repo, tip: ObjectId, file: &str, name: &str, budget: usi
     );
     out.push_str("\n== target\n");
     out.push_str(if target.is_empty() { "(no textual diff)\n" } else { &target });
+    // Files the change created: their outline is the template for a new one.
+    let mut created = t_files_new(&tt, &old_flat);
+    created.retain(|f| {
+        let base = f.rsplit('/').next().unwrap_or(f);
+        !f.split('/').any(|c| c.starts_with('.') || matches!(c, "qa" | "tools" | "docs"))
+            && !base.starts_with("qa_")
+            && !base.starts_with("debug")
+            // only files the recipe is about: some part of them shares the new names
+            && parts.iter().any(|p| p.label.starts_with(&format!("{f}::")))
+    });
+    created.sort_by_key(|f| crate::explore::is_test(f)); // source first, then tests
+    for f in created.into_iter().take(2) {
+        let src = blob(repo, &new_flat, &f);
+        let Some(syms) = hx_symbols::extract(&f, &src) else { continue };
+        let lines = src.split(|&c| c == b'\n').count();
+        let mut o = format!("\n== new file {f} ({lines} lines): outline, a template for a new one\n");
+        let funcs: Vec<(usize, usize)> =
+            syms.iter().filter(|s| matches!(s.kind.as_str(), "function" | "method")).map(|s| (s.start_line, s.end_line)).collect();
+        let top = syms.iter().filter(|s| {
+            !s.path.contains('.')
+                && !s.path.contains("::")
+                && !funcs.iter().any(|&(a, b)| a < s.start_line && s.end_line <= b)
+        });
+        for s in top.take(22) {
+            o.push_str(&format!("{:>5} {}\n", s.start_line, clip_line(&s.signature, 110)));
+        }
+        if out.len() + o.len() < cap {
+            out.push_str(&o);
+        }
+    }
     let mut left = Vec::new();
     for p in &parts {
         let block = format!("\n== {}\n{}", p.label, p.patch);
