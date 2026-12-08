@@ -85,12 +85,15 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
 
   const refresh = useCallback(async () => {
     try {
-      const [i, g, s, m] = await Promise.all([client.info(), client.graph(), client.status(), client.merge().catch(() => null)]);
+      // The graph is the slow part on a big repository: the rest of the
+      // window doesn't wait for it.
+      const g = client.graph().then(setGraph);
+      const [i, s, m] = await Promise.all([client.info(), client.status(), client.merge().catch(() => null)]);
       setInfo(i);
       setImporting(i.importing ?? null);
-      setGraph(g);
       setStatus(s);
       setMerge(m);
+      await g;
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -227,6 +230,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           <FileList graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, view !== "map")} />
         </aside>
         <section className="pane pane-center">
+          {view === "map" && !graph && <div className="empty">Building the code map…</div>}
           {view === "map" && graph && (
             <MapView graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} />
           )}
