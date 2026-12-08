@@ -315,12 +315,20 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 None => hx_core::worktree::read_file(&repo, &file).with_context(|| format!("reading {file}"))?,
             };
-            let syms = hx_symbols::extract(&file, &data).with_context(|| format!("no symbol support for {file}"))?;
+            let a = hx_symbols::analyze(&file, &data).with_context(|| format!("no symbol support for {file}"))?;
             if json {
-                println!("{}", json!({ "file": file, "language": hx_symbols::language_for_path(&file), "symbols": syms }));
+                println!("{}", json!({ "file": file, "analysis": a }));
             } else {
-                for s in syms {
-                    println!("{:>5}-{:<5} {:<10} {}", s.start_line, s.end_line, s.kind, s.path);
+                for s in &a.symbols {
+                    let vis = match s.visibility {
+                        hx_symbols::Visibility::Public => "pub",
+                        hx_symbols::Visibility::Module => "mod",
+                        hx_symbols::Visibility::Private => "priv",
+                    };
+                    println!("{:>5}-{:<5} {:<4} {:<10} {}", s.start_line, s.end_line, vis, s.kind, s.path);
+                }
+                if !a.imports.is_empty() {
+                    println!("imports: {}", a.imports.join(", "));
                 }
             }
         }

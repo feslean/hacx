@@ -89,3 +89,84 @@ fn container_not_modified_when_only_method_changes() {
     let d: Vec<_> = diff("x.py", Some(old.as_bytes()), Some(new.as_bytes())).unwrap().into_iter().map(|c| c.path).collect();
     assert_eq!(d, vec!["A.m"]);
 }
+
+fn analysis(file: &str, src: &str) -> Analysis {
+    analyze(file, src.as_bytes()).unwrap()
+}
+
+fn vis(a: &Analysis, name: &str) -> Visibility {
+    a.symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no {name}: {:?}", a.symbols)).visibility
+}
+
+#[test]
+fn visibility_classes() {
+    let a = analysis("a.rs", "pub fn api() {}\npub(crate) fn module() {}\nfn helper() {}\n");
+    assert_eq!((vis(&a, "api"), vis(&a, "module"), vis(&a, "helper")), (Visibility::Public, Visibility::Module, Visibility::Private));
+
+    let a = analysis("a.c", "static int helper(void) { return 0; }\nint open_it(void) { return helper(); }\n");
+    assert_eq!((vis(&a, "helper"), vis(&a, "open_it")), (Visibility::Private, Visibility::Module));
+    let a = analysis("a.h", "int open_it(void);\n#define MAX 3\n");
+    assert_eq!(vis(&a, "open_it"), Visibility::Public);
+
+    let a = analysis("a.py", "def run():\n    pass\ndef _help():\n    pass\n");
+    assert_eq!((vis(&a, "run"), vis(&a, "_help")), (Visibility::Public, Visibility::Private));
+
+    let a = analysis("a.ts", "export function api() {}\nfunction helper() {}\n");
+    assert_eq!((vis(&a, "api"), vis(&a, "helper")), (Visibility::Public, Visibility::Module));
+
+    let a = analysis("A.java", "class A { public void a() {} private void b() {} }\n");
+    assert_eq!((vis(&a, "a"), vis(&a, "b")), (Visibility::Public, Visibility::Private));
+
+    let a = analysis("a.go", "package x\nfunc Open() {}\nfunc helper() {}\n");
+    assert_eq!((vis(&a, "Open"), vis(&a, "helper")), (Visibility::Public, Visibility::Private));
+}
+
+#[test]
+fn docs_and_signatures() {
+    let a = analysis("a.rs", "/// Opens a socket.\n/// Returns the fd.\n#[inline]\npub fn open(port: u16) -> i32 {\n    0\n}\n");
+    let s = &a.symbols[0];
+    assert_eq!(s.doc.as_deref(), Some("Opens a socket.\nReturns the fd."));
+    assert_eq!(s.signature, "pub fn open(port: u16) -> i32");
+
+    let a = analysis("a.py", "def f(x):\n    \"\"\"Do f.\"\"\"\n    return x\n");
+    assert_eq!(a.symbols[0].doc.as_deref(), Some("Do f."));
+    assert_eq!(a.symbols[0].signature, "def f(x)");
+
+    let a = analysis("a.c", "/* Adds. */\nint add(int a, int b) { return a + b; }\n");
+    assert_eq!(a.symbols[0].doc.as_deref(), Some("Adds."));
+}
+
+#[test]
+fn calls_and_imports() {
+    let a = analysis("a.c", "#include \"net.h\"\n#include <stdio.h>\nint main(void) { open_it(); return 0; }\n");
+    assert_eq!(a.imports, vec!["net.h", "stdio.h"]);
+    assert!(a.calls.iter().any(|c| c.name == "open_it" && c.from.as_deref() == Some("main")), "{:?}", a.calls);
+
+    let a = analysis("m.rs", "mod tree;\nuse crate::repo::Repo;\nfn f() { g(); }\n");
+    assert!(a.imports.contains(&"tree".to_string()), "{:?}", a.imports);
+    assert!(a.imports.iter().any(|i| i.starts_with("crate::repo")), "{:?}", a.imports);
+    assert!(a.calls.iter().any(|c| c.name == "g"), "{:?}", a.calls);
+
+    let a = analysis("a.py", "import os.path\nfrom .util import x\n");
+    assert_eq!(a.imports, vec!["os.path", ".util"]);
+
+    let a = analysis("a.ts", "import { x } from './util';\n");
+    assert_eq!(a.imports, vec!["./util"]);
+}
+
+#[test]
+fn every_language_with_imports_compiles_them() {
+    for l in lang::ALL {
+        if !lang::import_query_is_empty(*l) {
+            assert!(lang::imports_ok(*l), "import query failed for {l:?}");
+        }
+    }
+}
+
+#[test]
+fn c_body_change_is_detected() {
+    let old = "int add(int a, int b) { return a + b; }\nint add(int a, int b);\n";
+    let new = "int add(int a, int b) { return a - b; }\nint add(int a, int b);\n";
+    let d: Vec<_> = diff("x.c", Some(old.as_bytes()), Some(new.as_bytes())).unwrap().into_iter().map(|c| format!("{} {}", c.kind, c.path)).collect();
+    assert_eq!(d, vec!["function add"]);
+}

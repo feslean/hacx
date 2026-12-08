@@ -47,6 +47,8 @@ pub struct AppState {
     pub port: u16,
     pub events: broadcast::Sender<String>,
     pub shutdown: Notify,
+    /// Parsed files by content id, shared by /api/graph calls.
+    pub analyses: std::sync::Mutex<hx_engine::graph::AnalysisCache>,
 }
 
 impl AppState {
@@ -87,7 +89,7 @@ async fn main() -> Result<()> {
     let port = listener.local_addr()?.port();
     let token = new_token();
     let (events, _) = broadcast::channel(256);
-    let state = Arc::new(AppState { root: root.clone(), token: token.clone(), port, events, shutdown: Notify::new() });
+    let state = Arc::new(AppState { root: root.clone(), token: token.clone(), port, events, shutdown: Notify::new(), analyses: Default::default() });
 
     let info_path = repo.hacx_dir().join("daemon.json");
     let info = DaemonInfo {

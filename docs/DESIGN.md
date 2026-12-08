@@ -135,7 +135,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 0 ✅ | Repo scaffold, Rust workspace, this doc agreed (CI still to add) |
 | 1 ✅ | Object store + change model, `hx` status/diff/commit/log with `--json`, symbol-level `status`/`diff` (tree-sitter), git import/export bridge |
 | 2 ✅ | `hxd` daemon: index, fs watch, WebSocket events; `hx origin`, `hx why` |
-| 3 | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
+| 3 ✅ | Studio MVP: project map, file view, symbol side menu with classes, header banners, line→commit |
 | 4 | Agent coordination: leases, lanes, marks/resume, MCP server |
 | 5 | Semantic (AST) merge + hx patch format |
 | 6 | History heatmap, build profiles & macro visualization, tag patch stacks |
@@ -148,16 +148,18 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 3 | Source languages | **All major** — tree-sitter tier A, LSP tier B |
 | 4 | Studio shell | **Tauri desktop app** |
 
-## 8. Implemented (phases 0–2)
+## 8. Implemented (phases 0–3)
 
 | Crate | Contents |
 |---|---|
 | `hx-core` | Stat cache (`.hacx/index`: size + mtime → id, racy-mtime safe); BLAKE3 object store (zstd on disk, ids over uncompressed bytes); trees (sorted JSON, deterministic); changes with stable k–z `change_id` that survives `--amend`; refs/branches/HEAD; rev syntax (`@`, `@~N`, branch, hex prefix, change-id prefix); working-copy scan honoring `.gitignore` + `.hacxignore`; `eol` policy (keep / lf) |
-| `hx-symbols` | tree-sitter tag queries for 17 languages (C, C++, C#, Go, Java, JS, TS, TSX, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, Swift); qualified names (`Parser::parse`, `net::Socket`); symbol diff that ignores moves and doesn't flag a class when only its methods changed |
+| `hx-symbols` | tree-sitter tag queries for 17 languages; visibility (public / module / private), signatures, doc comments, call sites (plain / method / scoped) and imports per file (C, C++, C#, Go, Java, JS, TS, TSX, Kotlin, Lua, PHP, Python, Ruby, Rust, Scala, Shell, Swift); qualified names (`Parser::parse`, `net::Socket`); symbol diff that ignores moves and doesn't flag a class when only its methods changed |
 | `hx-git` | `git import` / `git export` through the `git` binary; incremental and SHA-preserving via `.hacx/git/map`; change id + intent in `Hacx-Change-Id` / `Hacx-Intent` trailers; adopts `eol=lf` when git uses autocrlf; adds `/.hacx/` to `.git/info/exclude`; refreshes git's index after exporting to the checked-out branch |
 | `hx-cli` | `init status diff commit log show origin why symbols branch config git daemon store cat`, all with `--json` |
-| `hx-engine` | Logic shared by CLI and daemon: status/diff reports, commit, line origin (blame, first-parent, maps working-copy lines too), symbol history (`why`) |
-| `hxd` | Local daemon: HTTP JSON API + WebSocket `/api/events` on 127.0.0.1; token in `.hacx/daemon.json` + loopback Host check; file watcher (150 ms debounce) pushing `files_changed` (with symbol status vs HEAD) and `head_changed` |
+| `hx-engine` | Logic shared by CLI and daemon: status/diff reports, commit, line origin (blame, first-parent, maps working-copy lines too), symbol history (`why`), project graph (imports resolved per language — Rust crates/modules, C headers → sibling sources, Python/JS/TS paths; call edges marked *resolved* or *name match*; parses cached by content id) |
+| `hxd` | Local daemon: HTTP JSON API + WebSocket `/api/events` on 127.0.0.1; token in `.hacx/daemon.json` + loopback Host check; file watcher (150 ms debounce) pushing `files_changed` (with symbol status vs HEAD) and `head_changed`; `/api/graph`, `/api/file`, `/api/symbols`, `/api/origin`, `/api/why`, `/api/log`; CORS only for the Studio origins |
+| `studio` | hacx Studio (React + Vite): **Map** — Cytoscape graph of files grouped by directory, import (solid) and call (pink, dashed when name-matched) arrows, click to focus a neighborhood; **Code** — Monaco with symbol-class gutter bars, header banner (signature, doc, calls/callers, last change), click a line number for its origin change; **History** — changes with the files and symbols each touched; live edits flash in the file list, map and editor |
+| `studio/src-tauri` | Desktop shell (Tauri 2): `open_repo` imports a git repo on first open, reuses a running `hxd` (daemon.json + ping) or starts one (`HACX_HXD`, next to the app, or `PATH`) and stops it on exit; recent repositories; strict CSP. Not a default workspace member: `cargo build -p hacx-studio`, or `npx tauri dev` in `studio/` |
 
 Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git status` after import, export of a new hx change lands on top of the original git SHA.
 
@@ -167,4 +169,5 @@ Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git 
 - Symbol tier B (LSP call graphs) not started; C/C++ headers always parse as C++.
 - Windows has no exec bit: it is inherited from the last change.
 - `origin` follows first parents only and stops at renames; `why` without `--file` diffs every changed file per change (slow on long histories until hxd keeps a symbol index).
-- `hxd` has no auto-start yet; Studio (phase 3) will launch it.
+- Studio is read-only; no lease identity yet, so live edits are not tinted per agent (phase 4).
+- Builds & tags view and history heatmap are phase 6.

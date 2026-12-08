@@ -10,6 +10,7 @@
 //! | GET  /api/origin?path=&line=&rev=       | change that last touched each/one line    |
 //! | GET  /api/why?symbol=&path=&limit=      | history of one symbol                     |
 //! | GET  /api/log?limit=&symbols=           | history                                   |
+//! | GET  /api/graph                         | files, symbols, import + call edges       |
 //! | GET  /api/events (WebSocket)            | live events (files_changed, head_changed) |
 //! | POST /api/shutdown                      | stops the daemon                          |
 
@@ -81,10 +82,30 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/origin", get(origin))
         .route("/api/why", get(why))
         .route("/api/log", get(log))
+        .route("/api/graph", get(graph))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
+        // Outermost: answers CORS preflights (which carry no token) for the
+        // Studio webview and the Vite dev server; real requests still need
+        // the token.
+        .layer(cors())
         .with_state(state)
+}
+
+fn cors() -> tower_http::cors::CorsLayer {
+    use axum::http::{HeaderName, HeaderValue, Method};
+    let origins = [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+    ];
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(origins.map(|o| HeaderValue::from_static(o)).to_vec())
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([HeaderName::from_static("x-hacx-token"), header::CONTENT_TYPE])
 }
 
 /// Loopback Host header + token check.
@@ -249,6 +270,17 @@ async fn log(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
             out.push(json!({ "id": id, "change": c, "files": files }));
         }
         Ok(json!({ "changes": out }))
+    })
+    .await
+}
+
+async fn graph(State(s): State<Arc<AppState>>) -> ApiResult {
+    let st = s.clone();
+    blocking(s, move |repo| {
+        let work = worktree::scan(repo, false)?;
+        let mut cache = st.analyses.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cache poisoned".into()))?;
+        let g = hx_engine::graph::build(repo, &work, &mut cache)?;
+        Ok(serde_json::to_value(g).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
     })
     .await
 }

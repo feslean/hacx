@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine"]
+members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine", "studio/src-tauri"]
+# The desktop shell is heavy; build it explicitly (`cargo build -p hacx-studio`).
+default-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine"]
 
 [workspace.package]
 version = "0.0.1"

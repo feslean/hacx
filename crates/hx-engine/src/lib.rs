@@ -1,6 +1,7 @@
 //! hacx engine: operations shared by the `hx` CLI and the `hxd` daemon.
 
 pub mod blame;
+pub mod graph;
 pub mod history;
 
 use std::path::{Component, PathBuf};

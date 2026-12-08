@@ -6,6 +6,7 @@
 //! by language-specific containers (e.g. Rust `impl` blocks, C++ namespaces).
 
 mod lang;
+mod meta;
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,15 +14,23 @@ use serde::Serialize;
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
 pub use lang::{Lang, language_for_path};
+pub use meta::Visibility;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Symbol {
-    /// function, method, class, struct, interface, module, macro, type, …
+    /// function, method, class, struct, interface, module, macro, prototype, …
     pub kind: String,
     /// Bare name, e.g. `parse`.
     pub name: String,
     /// Qualified name, e.g. `Parser::parse`.
     pub path: String,
+    /// public (application callable), module (non-API) or private (internal).
+    pub visibility: Visibility,
+    /// Declaration head, e.g. `pub fn parse(&self, src: &str) -> Ast`.
+    pub signature: String,
+    /// Doc comment / docstring, markers stripped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     pub start_byte: usize,
     pub end_byte: usize,
     /// 1-based, inclusive.
@@ -29,13 +38,53 @@ pub struct Symbol {
     pub end_line: usize,
 }
 
+/// How a call names its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallStyle {
+    /// `f(x)` — a free function.
+    Plain,
+    /// `obj.f(x)` — a method on some receiver.
+    Method,
+    /// `Type::f(x)` / `pkg.f(x)` where the qualifier is a path.
+    Scoped,
+}
+
+/// A call site: `name` is called on `line`, inside symbol `from` (qualified).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Call {
+    pub name: String,
+    pub style: CallStyle,
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Everything hacx knows about one file's source.
+#[derive(Debug, Clone, Serialize)]
+pub struct Analysis {
+    pub language: Lang,
+    pub symbols: Vec<Symbol>,
+    pub calls: Vec<Call>,
+    /// Raw import/include targets as written (`"net.h"`, `crate::tree`, `./x`).
+    pub imports: Vec<String>,
+}
+
 /// Extract symbol definitions; None when the language is unsupported.
 pub fn extract(path: &str, src: &[u8]) -> Option<Vec<Symbol>> {
-    let lang = language_for_path(path)?;
-    extract_lang(lang, src)
+    analyze(path, src).map(|a| a.symbols)
 }
 
 pub fn extract_lang(lang: Lang, src: &[u8]) -> Option<Vec<Symbol>> {
+    analyze_lang(lang, "", src).map(|a| a.symbols)
+}
+
+/// Symbols, call sites and imports of a file.
+pub fn analyze(path: &str, src: &[u8]) -> Option<Analysis> {
+    analyze_lang(language_for_path(path)?, path, src)
+}
+
+fn analyze_lang(lang: Lang, path: &str, src: &[u8]) -> Option<Analysis> {
     let spec = lang::spec(lang)?;
     let mut parser = Parser::new();
     parser.set_language(&spec.language).ok()?;
@@ -44,39 +93,59 @@ pub fn extract_lang(lang: Lang, src: &[u8]) -> Option<Vec<Symbol>> {
 
     struct Def<'t> {
         node: Node<'t>,
+        name_node: Node<'t>,
         kind: String,
         name: String,
     }
     let mut defs: Vec<Def> = Vec::new();
+    let mut refs: Vec<(Node, String, CallStyle)> = Vec::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), src);
     while let Some(m) = matches.next() {
         let mut def = None;
+        let mut call = None;
         let mut name = None;
         for cap in m.captures() {
             let cname = names[cap.index as usize];
             if let Some(kind) = cname.strip_prefix("definition.") {
                 def = Some((cap.node, kind));
+            } else if cname == "reference.call" || cname == "reference.send" {
+                call = Some(cap.node);
             } else if cname == "name" {
                 name = Some(cap.node);
             }
         }
-        let (Some((node, kind)), Some(name_node)) = (def, name) else { continue };
-        // Multiple patterns can tag the same node; keep the first.
-        if !seen.insert((node.start_byte(), node.end_byte())) {
+        let Some(name_node) = name else { continue };
+        let Ok(text) = name_node.utf8_text(src) else { continue };
+        let text = text.trim().to_string();
+        if text.is_empty() {
             continue;
         }
-        let name = name_node.utf8_text(src).ok()?.trim().to_string();
-        if name.is_empty() {
-            continue;
+        if let Some((node, kind)) = def {
+            let (node, kind) = match expand_declarator(node) {
+                (n, Some(k)) => (n, k),
+                (n, None) => (n, kind),
+            };
+            // Multiple patterns can tag the same node; keep the first.
+            // Rust tags call any fn in a `declaration_list` a method, including
+            // free functions inside `mod x { … }`.
+            let kind = if lang == Lang::Rust && kind == "method" && node.parent().and_then(|p| p.parent()).is_some_and(|g| g.kind() == "mod_item") {
+                "function"
+            } else {
+                kind
+            };
+            if seen.insert((node.start_byte(), node.end_byte())) {
+                defs.push(Def { node, name_node, kind: normalize_kind(kind).to_string(), name: text });
+            }
+        } else if let Some(node) = call {
+            refs.push((node, text, call_style(name_node)));
         }
-        defs.push(Def { node, kind: normalize_kind(kind).to_string(), name });
     }
 
     let by_node: HashMap<usize, usize> = defs.iter().enumerate().map(|(i, d)| (d.node.id(), i)).collect();
-    let mut out = Vec::with_capacity(defs.len());
+    let mut symbols = Vec::with_capacity(defs.len());
     for d in &defs {
         let mut chain = vec![d.name.clone()];
         let mut cur = d.node.parent();
@@ -85,24 +154,96 @@ pub fn extract_lang(lang: Lang, src: &[u8]) -> Option<Vec<Symbol>> {
                 chain.push(defs[i].name.clone());
             } else if let Some(field) = spec.containers.iter().find(|c| c.0 == n.kind()).map(|c| c.1) {
                 if let Some(t) = n.child_by_field_name(field).and_then(|f| f.utf8_text(src).ok()) {
+                    // `Resolver<'a>` → `Resolver`
+                    let t = t.split('<').next().unwrap_or(t);
                     chain.push(t.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
             }
             cur = n.parent();
         }
         chain.reverse();
-        out.push(Symbol {
+        symbols.push(Symbol {
             kind: d.kind.clone(),
             name: d.name.clone(),
             path: chain.join(spec.separator),
+            visibility: meta::visibility(lang, path, &d.kind, d.node, d.name_node, &d.name, src),
+            signature: meta::signature(d.node, src),
+            doc: meta::doc(lang, d.node, src),
             start_byte: d.node.start_byte(),
             end_byte: d.node.end_byte(),
             start_line: d.node.start_position().row + 1,
             end_line: d.node.end_position().row + 1,
         });
     }
-    out.sort_by_key(|s| (s.start_byte, std::cmp::Reverse(s.end_byte)));
-    Some(out)
+    symbols.sort_by_key(|s| (s.start_byte, std::cmp::Reverse(s.end_byte)));
+
+    // Attribute each call to the innermost enclosing symbol.
+    let calls = refs
+        .into_iter()
+        .map(|(node, name, style)| {
+            let from = symbols
+                .iter()
+                .filter(|s| s.start_byte <= node.start_byte() && node.end_byte() <= s.end_byte)
+                .min_by_key(|s| s.end_byte - s.start_byte)
+                .map(|s| s.path.clone());
+            Call { name, style, line: node.start_position().row + 1, from }
+        })
+        .collect();
+
+    let mut imports = Vec::new();
+    if let Some(q) = &spec.imports {
+        let idx = q.capture_index_for_name("path");
+        let mut cursor = QueryCursor::new();
+        let mut it = cursor.matches(q, tree.root_node(), src);
+        while let Some(m) = it.next() {
+            for cap in m.captures() {
+                if Some(cap.index) == idx {
+                    if let Ok(t) = cap.node.utf8_text(src) {
+                        let t = t.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`' | '<' | '>')).to_string();
+                        if !t.is_empty() && !imports.contains(&t) {
+                            imports.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(Analysis { language: lang, symbols, calls, imports })
+}
+
+/// Classify a call by the syntax around the called name.
+fn call_style(name: Node) -> CallStyle {
+    let Some(p) = name.parent() else { return CallStyle::Plain };
+    let k = p.kind();
+    if k.contains("scoped") || k.contains("qualified") || k == "selector_expression" {
+        // Go `pkg.F()` uses selector_expression for both packages and
+        // receivers; treat it as scoped so it can match either.
+        CallStyle::Scoped
+    } else if k.contains("field") || k.contains("member") || k == "attribute" || k.contains("navigation") || k == "method_invocation" || k == "call" && name.prev_sibling().is_some() {
+        CallStyle::Method
+    } else {
+        CallStyle::Plain
+    }
+}
+
+/// C/C++ tag queries mark only the `function_declarator`; widen it to the
+/// whole definition so the symbol covers its body (and its `static`, docs).
+/// A declarator inside a plain declaration is a prototype.
+fn expand_declarator(node: Node) -> (Node, Option<&'static str>) {
+    if node.kind() != "function_declarator" {
+        return (node, None);
+    }
+    let mut n = node;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "pointer_declarator" | "reference_declarator" | "function_declarator" | "parenthesized_declarator" => n = p,
+            "function_definition" => return (p, None),
+            "declaration" | "field_declaration" => return (p, Some("prototype")),
+            _ => break,
+        }
+    }
+    (node, None)
 }
 
 fn normalize_kind(k: &str) -> &str {
@@ -180,8 +321,8 @@ pub fn diff(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<Vec<Sy
     let lang = language_for_path(path)?;
     let old_src = old.unwrap_or(b"");
     let new_src = new.unwrap_or(b"");
-    let old_syms = if old.is_some() { extract_lang(lang, old_src)? } else { vec![] };
-    let new_syms = if new.is_some() { extract_lang(lang, new_src)? } else { vec![] };
+    let old_syms = if old.is_some() { analyze_lang(lang, path, old_src)?.symbols } else { vec![] };
+    let new_syms = if new.is_some() { analyze_lang(lang, path, new_src)?.symbols } else { vec![] };
 
     let old_k = keyed(&old_syms);
     let old_map: HashMap<&str, &Symbol> = old_k.iter().map(|(k, s)| (k.as_str(), *s)).collect();

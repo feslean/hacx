@@ -79,6 +79,8 @@ pub(crate) struct Spec {
     /// (node kind, name field) of non-definition nodes that qualify names.
     pub containers: &'static [(&'static str, &'static str)],
     pub separator: &'static str,
+    /// Query with a `@path` capture for import/include targets.
+    pub imports: Option<Query>,
 }
 
 const BASH_TAGS: &str = r#"
@@ -100,11 +102,62 @@ const SCALA_TAGS: &str = r#"
 (function_declaration name: (_) @name) @definition.function
 "#;
 
-/// Extra C/C++ definitions the upstream tag queries omit.
+/// Extra C/C++ definitions the upstream tag queries omit. Prototypes make
+/// header APIs visible even when their bodies live elsewhere.
 const C_EXTRA: &str = r#"
 (preproc_def name: (identifier) @name) @definition.macro
 (preproc_function_def name: (identifier) @name) @definition.macro
+(declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.prototype
+(declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.prototype
 "#;
+
+/// Call-site patterns for grammars whose tag queries capture none.
+fn call_query(lang: Lang) -> &'static str {
+    match lang {
+        Lang::C => {
+            "(call_expression function: (identifier) @name) @reference.call
+             (call_expression function: (field_expression field: (field_identifier) @name)) @reference.call"
+        }
+        Lang::Cpp => {
+            "(call_expression function: (identifier) @name) @reference.call
+             (call_expression function: (field_expression field: (field_identifier) @name)) @reference.call
+             (call_expression function: (qualified_identifier name: (identifier) @name)) @reference.call"
+        }
+        Lang::CSharp => {
+            "(invocation_expression function: (identifier) @name) @reference.call
+             (invocation_expression function: (member_access_expression name: (identifier) @name)) @reference.call"
+        }
+        Lang::Swift => "(call_expression (simple_identifier) @name) @reference.call",
+        Lang::Shell => "(command name: (command_name (word) @name)) @reference.call",
+        _ => "",
+    }
+}
+
+/// Import/include queries; each captures the target as `@path`.
+fn import_query(lang: Lang) -> &'static str {
+    match lang {
+        Lang::C | Lang::Cpp => "(preproc_include path: (_) @path)",
+        Lang::Python => {
+            "(import_statement name: (dotted_name) @path)
+             (import_statement name: (aliased_import name: (dotted_name) @path))
+             (import_from_statement module_name: (_) @path)"
+        }
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+            "(import_statement source: (string (string_fragment) @path))
+             (export_statement source: (string (string_fragment) @path))"
+        }
+        Lang::Rust => {
+            "(mod_item name: (identifier) @path !body)
+             (use_declaration argument: (_) @path)"
+        }
+        Lang::Go => "(import_spec path: (interpreted_string_literal) @path)",
+        Lang::Java => "(import_declaration (scoped_identifier) @path)",
+        Lang::CSharp => "(using_directive (qualified_name) @path) (using_directive (identifier) @path)",
+        Lang::Kotlin => "(import (qualified_identifier) @path)",
+        Lang::Php => "(namespace_use_clause (qualified_name) @path)",
+        Lang::Lua | Lang::Ruby | Lang::Shell | Lang::Swift | Lang::Scala => "",
+    }
+}
 
 const CPP_EXTRA: &str = r#"
 (namespace_definition name: (_) @name) @definition.module
@@ -162,10 +215,34 @@ fn build(lang: Lang) -> Option<Spec> {
             ".",
         ),
     };
-    // Try the richest query first; fall back if it doesn't compile against
-    // this grammar version.
-    let query = queries.iter().find_map(|q| Query::new(&language, q).ok())?;
-    Some(Spec { language, query, containers, separator })
+    // Try the richest query first (with call sites); fall back if it doesn't
+    // compile against this grammar version.
+    let calls = call_query(lang);
+    let variants: Vec<String> = queries
+        .iter()
+        .filter(|_| !calls.is_empty())
+        .map(|q| format!("{q}
+{calls}"))
+        .chain(queries.iter().cloned())
+        .collect();
+    let query = variants.iter().find_map(|q| Query::new(&language, q).ok())?;
+    // A Rust `mod x;` is an import of a file; `!body` needs a recent runtime,
+    // so fall back to `use` only if that query fails.
+    let iq = import_query(lang);
+    let imports = if iq.is_empty() {
+        None
+    } else {
+        Query::new(&language, iq).ok().or_else(|| match lang {
+            Lang::Rust => Query::new(&language, "(use_declaration argument: (_) @path)").ok(),
+            Lang::Kotlin => None,
+            _ => {
+                // Try each pattern alone and keep the ones that compile.
+                let ok: Vec<&str> = iq.split('\n').map(str::trim).filter(|l| Query::new(&language, l).is_ok()).collect();
+                Query::new(&language, &ok.join("\n")).ok()
+            }
+        })
+    };
+    Some(Spec { language, query, containers, separator, imports })
 }
 
 pub(crate) fn spec(lang: Lang) -> Option<&'static Spec> {
@@ -173,6 +250,17 @@ pub(crate) fn spec(lang: Lang) -> Option<&'static Spec> {
     let cache = CACHE.get_or_init(|| ALL.iter().map(|&l| (l, OnceLock::new())).collect());
     let slot = &cache.iter().find(|(l, _)| *l == lang)?.1;
     slot.get_or_init(|| build(lang)).as_ref()
+}
+
+#[allow(dead_code)]
+pub fn import_query_is_empty(lang: Lang) -> bool {
+    import_query(lang).is_empty()
+}
+
+/// Whether imports are extracted for this language.
+#[allow(dead_code)]
+pub fn imports_ok(lang: Lang) -> bool {
+    spec(lang).is_some_and(|s| s.imports.is_some())
 }
 
 /// Whether this language's query compiled (for `hx doctor` later).
