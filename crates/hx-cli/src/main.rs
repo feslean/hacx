@@ -524,8 +524,19 @@ static NO_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// Progress for a long git import, on one stderr line.
 fn import_progress() -> impl FnMut(usize, usize) {
+    use std::io::IsTerminal;
+    // A live counter on a terminal; logs and agents get one line.
+    let tty = std::io::stderr().is_terminal();
     let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut started = false;
     move |done, total| {
+        if !tty {
+            if !started {
+                started = true;
+                eprintln!("hx: importing git history ({total} commits)...");
+            }
+            return;
+        }
         if done == total || last.elapsed().as_millis() >= 200 {
             last = std::time::Instant::now();
             eprint!("\rhx: importing git history {done}/{total}");
