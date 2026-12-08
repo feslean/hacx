@@ -410,3 +410,15 @@ input { font: inherit; }
 .feed-row .link { cursor: pointer; text-decoration: underline dotted; }
 .org-empty { padding: 30px 40px; max-width: 720px; }
 .org-empty pre { background: var(--panel); padding: 12px; border-radius: 8px; border: 1px solid var(--line); white-space: pre-wrap; }
+
+/* ---- following git ------------------------------------------------------ */
+.git-import {
+  position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 50;
+  display: flex; align-items: center; gap: 12px; padding: 8px 14px;
+  background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 8px;
+  font-size: 12.5px; box-shadow: 0 6px 24px rgba(0,0,0,.35);
+}
+.git-import-label { white-space: nowrap; }
+.git-import-bar { flex: none; width: 180px; height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.git-import-bar > span { display: block; height: 100%; background: var(--c-api); transition: width .25s; }
+.git-mark { font: 600 10.5px var(--mono, monospace); padding: 1px 5px; border-radius: 4px; background: rgba(240, 80, 50, .18); color: #f47c5e; margin-right: 4px; }

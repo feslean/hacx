@@ -121,6 +121,8 @@ export interface Info {
   version: string;
   /** Identity Studio acts as (leases, commits). */
   agent?: string;
+  /** Git history being imported right now (first open of a git repository). */
+  importing?: { done: number; total: number } | null;
 }
 
 export interface MergeInfo {
@@ -181,6 +183,18 @@ export type HxEvent =
       presence?: import("./coord").Presence[];
     }
   | { type: "tags_changed" }
+  | { type: "git_import"; done: number; total: number }
+  | {
+      type: "git_synced";
+      branch: string | null;
+      tip: string | null;
+      imported: number;
+      moved: boolean;
+      switched: boolean;
+      diverged: boolean;
+      tags: string[];
+      message: string | null;
+    }
   | (import("./org").Org & { type: "org"; events: import("./org").OrgEvent[] })
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };

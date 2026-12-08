@@ -17,6 +17,11 @@
 //! - `head_changed`: `{ branch, head }` after a commit, amend or branch switch.
 //! - `coord_changed`: `{ leases, lanes, marks }` when a lease, mark or lane changes.
 //! - `tags_changed`: `{}` when a tag is created, moved or deleted.
+//! - `git_import`: `{ done, total }` while git history is being imported
+//!   (first open of a git repository, or a big pull).
+//! - `git_synced`: `{ branch, tip, imported, moved, switched, diverged, tags, message }`
+//!   after hacx picked up something git did (commit, pull, checkout); HEAD
+//!   changes it causes also arrive as `head_changed`.
 //!
 //! Every event carries a `seq`; `/api/changes?since=` serves them to pollers.
 
@@ -51,13 +56,19 @@ struct Touched {
     head: bool,
     coord: bool,
     tags: bool,
+    git: bool,
 }
 
 fn is_relevant(root: &Path, p: &Path) -> Touched {
     let Ok(rel) = p.strip_prefix(root) else { return Touched::default() };
     let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     match comps.first().map(String::as_str) {
-        Some(".git") | None => Touched::default(),
+        // git moved a branch, committed or switched: follow it.
+        Some(".git") => Touched {
+            git: matches!(comps.get(1).map(String::as_str), Some("HEAD" | "refs" | "packed-refs")) && !comps.last().is_some_and(|n| n.ends_with(".lock")),
+            ..Default::default()
+        },
+        None => Touched::default(),
         Some(".hacx") => match comps.get(1).map(String::as_str) {
             Some("HEAD" | "refs") => Touched { head: true, ..Default::default() },
             // `.lock` is the lease lock: taken and dropped on every claim.
@@ -90,7 +101,7 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
     loop {
         // Wait for the first event, then collect until things go quiet.
         let Ok(first) = rx.recv() else { return };
-        let (mut work, mut head, mut coord, mut tags) = (false, false, false, false);
+        let (mut work, mut head, mut coord, mut tags, mut git) = (false, false, false, false, false);
         let mut note = |ev: notify::Result<notify::Event>| {
             if let Ok(ev) = ev {
                 for p in &ev.paths {
@@ -99,6 +110,7 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
                     head |= t.head;
                     coord |= t.coord;
                     tags |= t.tags;
+                    git |= t.git;
                 }
             }
         };
@@ -107,6 +119,9 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
             note(ev);
         }
 
+        if git {
+            git_sync(&state);
+        }
         // Re-open each round so config changes (eol, user) are picked up.
         let Ok(repo) = state.repo() else { continue };
         if head
@@ -130,6 +145,36 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
             && let Err(e) = rescan(&state, &repo, &mut last_scan, &mut seen) {
                 state.emit(json!({ "type": "error", "error": format!("{e:#}") }));
             }
+    }
+}
+
+/// Pick up what git did, reporting import progress. The branch and HEAD
+/// moves it makes reach clients through the `.hacx/` watch as usual.
+pub fn git_sync(state: &AppState) {
+    let Ok(mut repo) = state.repo() else { return };
+    let mut last = std::time::Instant::now() - Duration::from_secs(1);
+    let mut progress = |done: usize, total: usize| {
+        *state.importing.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, total));
+        if done == total || last.elapsed() >= Duration::from_millis(250) {
+            last = std::time::Instant::now();
+            state.emit(json!({ "type": "git_import", "done": done, "total": total }));
+        }
+    };
+    let r = hx_engine::gitsync::sync(&mut repo, &mut progress);
+    *state.importing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    match r {
+        Ok(Some(o)) => {
+            let message = hx_engine::gitsync::describe(&o);
+            let mut ev = serde_json::to_value(&o).unwrap_or_default();
+            ev["type"] = "git_synced".into();
+            ev["message"] = message.into();
+            state.emit(ev);
+            if !o.tags.is_empty() {
+                state.emit(json!({ "type": "tags_changed" }));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => state.emit(json!({ "type": "error", "error": format!("following git: {e:#}") })),
     }
 }
 

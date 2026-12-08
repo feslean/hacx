@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use hx_core::change::{self, Change};
-use hx_core::tree::{self, FileEntry, FlatTree};
+use hx_core::tree::{self, EntryKind, TreeEntry};
 use hx_core::{Eol, ObjectId, ObjectKind, Repo, worktree};
 use serde::Serialize;
 
@@ -156,6 +156,7 @@ pub struct ImportStats {
 }
 
 struct GitCommit {
+    tree: String,
     author: String,
     timestamp: i64,
     tz_offset: i32,
@@ -186,9 +187,12 @@ fn parse_commit(raw: &[u8]) -> Result<GitCommit> {
     let text = String::from_utf8_lossy(raw);
     let (headers, body) = text.split_once("\n\n").unwrap_or((&text, ""));
     let mut author = String::new();
+    let mut tree = String::new();
     let (mut timestamp, mut tz_offset) = (0, 0);
     for line in headers.lines() {
-        if let Some(rest) = line.strip_prefix("author ") {
+        if let Some(t) = line.strip_prefix("tree ") {
+            tree = t.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("author ") {
             // "Name <email> 1700000000 +0100"
             let mut it = rest.rsplitn(3, ' ');
             let tz = it.next().unwrap_or("+0000");
@@ -222,29 +226,140 @@ fn parse_commit(raw: &[u8]) -> Result<GitCommit> {
     } else {
         body.to_string()
     };
-    Ok(GitCommit { author, timestamp, tz_offset, message, change_id, intent, marks })
+    Ok(GitCommit { tree, author, timestamp, tz_offset, message, change_id, intent, marks })
 }
 
-/// Import `git_branch` of the git repository at `git_dir` into hacx branch
-/// `into`. Already-imported commits are skipped.
-pub fn import(repo: &mut Repo, git_dir: &Path, git_branch: &str, into: &str) -> Result<ImportStats> {
-    // Match git's checkout line endings so a fresh import shows a clean status.
+/// Converts git trees and blobs into hacx objects, once each: a git tree
+/// seen before (an unchanged directory) maps straight to its hacx tree.
+struct Converter<'r> {
+    repo: &'r Repo,
+    cat: CatFile,
+    eol: Eol,
+    hash_len: usize,
+    blobs: HashMap<String, ObjectId>,
+    trees: HashMap<String, Option<ObjectId>>,
+}
+
+impl Converter<'_> {
+    fn blob(&mut self, sha: &str) -> Result<ObjectId> {
+        if let Some(id) = self.blobs.get(sha) {
+            return Ok(*id);
+        }
+        let (_, data) = self.cat.get(sha)?;
+        let id = self.repo.put(ObjectKind::Blob, &worktree::normalize(self.eol, data))?;
+        self.blobs.insert(sha.to_string(), id);
+        Ok(id)
+    }
+
+    /// A git tree as a hacx tree; None when nothing trackable is inside
+    /// (hacx, like git, has no empty directories).
+    fn tree(&mut self, sha: &str) -> Result<Option<ObjectId>> {
+        if let Some(t) = self.trees.get(sha) {
+            return Ok(*t);
+        }
+        let (kind, raw) = self.cat.get(sha)?;
+        if kind != "tree" {
+            bail!("{sha} is a {kind}, expected tree");
+        }
+        let bad = || anyhow!("malformed git tree {sha}");
+        let mut entries = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let sp = raw[i..].iter().position(|&b| b == b' ').ok_or_else(bad)? + i;
+            let nul = raw[sp..].iter().position(|&b| b == 0).ok_or_else(bad)? + sp;
+            let end = nul + 1 + self.hash_len;
+            if end > raw.len() {
+                return Err(bad());
+            }
+            let mode = std::str::from_utf8(&raw[i..sp])?.to_string();
+            let name = String::from_utf8_lossy(&raw[sp + 1..nul]).into_owned();
+            let child: String = raw[nul + 1..end].iter().map(|b| format!("{b:02x}")).collect();
+            i = end;
+            match mode.as_str() {
+                "40000" | "040000" => {
+                    if let Some(id) = self.tree(&child)? {
+                        entries.push(TreeEntry { name, kind: EntryKind::Dir, id, exec: false });
+                    }
+                }
+                "160000" => {} // submodules are not tracked
+                _ => {
+                    let id = self.blob(&child)?;
+                    entries.push(TreeEntry { name, kind: EntryKind::File, id, exec: mode == "100755" });
+                }
+            }
+        }
+        let id = if entries.is_empty() { None } else { Some(tree::write_entries(self.repo, entries)?) };
+        self.trees.insert(sha.to_string(), id);
+        Ok(id)
+    }
+}
+
+/// Progress callback: (commits converted, commits to convert).
+pub type Progress<'a> = &'a mut dyn FnMut(usize, usize);
+
+/// Match git's checkout line endings so a fresh import shows a clean
+/// status, and keep `.hacx/` out of `git status`.
+pub fn prepare(repo: &mut Repo, git_dir: &Path) -> Result<()> {
     let autocrlf = git_out(git_dir, &["config", "--get", "core.autocrlf"]).unwrap_or_default();
     if matches!(autocrlf.trim(), "true" | "input") && repo.config().eol != Eol::Lf {
         let mut cfg = repo.config().clone();
         cfg.eol = Eol::Lf;
         repo.save_config(cfg)?;
     }
+    exclude_hacx_dir(repo, git_dir)
+}
 
-    exclude_hacx_dir(repo, git_dir)?;
+/// The hacx change a git commit was imported as / exported from.
+pub fn hx_for(repo: &Repo, sha: &str) -> Result<Option<ObjectId>> {
+    Ok(Map::load(repo)?.to_hx.get(sha).copied())
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevImport {
+    pub tip: Option<ObjectId>,
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+/// Import the history behind git revision `rev` (commits already in the
+/// map are skipped without being listed again). Does not move any branch.
+pub fn import_rev(repo: &Repo, git_dir: &Path, rev: &str, progress: Progress) -> Result<RevImport> {
     let mut map = Map::load(repo)?;
-    let list = git_out(git_dir, &["rev-list", "--reverse", "--topo-order", "--parents", git_branch])?;
-    let mut cat = CatFile::spawn(git_dir)?;
-    let mut blob_cache: HashMap<String, ObjectId> = HashMap::new();
+    if let Some(&id) = git_out(git_dir, &["rev-parse", "-q", "--verify", &format!("{rev}^{{commit}}")])
+        .ok()
+        .and_then(|s| map.to_hx.get(s.trim()))
+    {
+        return Ok(RevImport { tip: Some(id), imported: 0, skipped: 1 });
+    }
+    // List only commits not imported yet: stop at the git side of every
+    // hacx branch we know about.
+    let known: Vec<String> = repo
+        .branches()?
+        .into_iter()
+        .filter_map(|(_, id)| map.to_git.get(&id).cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut args = vec!["rev-list", "--reverse", "--topo-order", "--parents", rev];
+    if !known.is_empty() {
+        args.push("--not");
+        args.extend(known.iter().map(String::as_str));
+    }
+    let list = match git_out(git_dir, &args) {
+        Ok(l) => l,
+        // A known sha git no longer has: list everything instead.
+        Err(_) => git_out(git_dir, &["rev-list", "--reverse", "--topo-order", "--parents", rev])?,
+    };
+    let lines: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+    let total = lines.len();
+    let hash_len = match git_out(git_dir, &["rev-parse", "--show-object-format"]).unwrap_or_default().trim() {
+        "sha256" => 32,
+        _ => 20,
+    };
+    let mut conv = Converter { repo, cat: CatFile::spawn(git_dir)?, eol: repo.config().eol, hash_len, blobs: HashMap::new(), trees: HashMap::new() };
     let (mut imported, mut skipped) = (0, 0);
     let mut tip = None;
-
-    for line in list.lines() {
+    for (n, line) in lines.iter().enumerate() {
         let mut shas = line.split_whitespace();
         let sha = shas.next().ok_or_else(|| anyhow!("empty rev-list line"))?.to_string();
         let parents: Vec<String> = shas.map(str::to_string).collect();
@@ -253,35 +368,15 @@ pub fn import(repo: &mut Repo, git_dir: &Path, git_branch: &str, into: &str) -> 
             tip = Some(id);
             continue;
         }
-
-        let (kind, raw) = cat.get(&sha)?;
+        let (kind, raw) = conv.cat.get(&sha)?;
         if kind != "commit" {
             bail!("{sha} is a {kind}, expected commit");
         }
         let gc = parse_commit(&raw)?;
-
-        let ls = git_out(git_dir, &["ls-tree", "-r", "-z", "--full-tree", &sha])?;
-        let mut flat = FlatTree::new();
-        for rec in ls.split('\0').filter(|r| !r.is_empty()) {
-            let (meta, path) = rec.split_once('\t').ok_or_else(|| anyhow!("bad ls-tree record"))?;
-            let mut m = meta.split(' ');
-            let (mode, typ, bsha) = (m.next().unwrap_or(""), m.next().unwrap_or(""), m.next().unwrap_or(""));
-            if typ != "blob" {
-                continue; // submodules are not tracked
-            }
-            let id = match blob_cache.get(bsha) {
-                Some(id) => *id,
-                None => {
-                    let (_, data) = cat.get(bsha)?;
-                    let id = repo.put(ObjectKind::Blob, &worktree::normalize(repo.config().eol, data))?;
-                    blob_cache.insert(bsha.to_string(), id);
-                    id
-                }
-            };
-            flat.insert(path.to_string(), FileEntry { id, exec: mode == "100755" });
-        }
-        let tree_id = tree::write_flat(repo, &flat)?;
-
+        let tree_id = match conv.tree(&gc.tree)? {
+            Some(id) => id,
+            None => tree::write_entries(repo, Vec::new())?,
+        };
         let parent_ids = parents
             .iter()
             .map(|p| map.to_hx.get(p).copied().ok_or_else(|| anyhow!("parent {p} of {sha} not imported (shallow clone?)")))
@@ -306,12 +401,76 @@ pub fn import(repo: &mut Repo, git_dir: &Path, git_branch: &str, into: &str) -> 
         map.add(id, sha);
         imported += 1;
         tip = Some(id);
+        progress(n + 1, total);
+        // Save now and then so an interrupted import resumes where it was.
+        if imported % 250 == 0 {
+            map.save()?;
+        }
     }
     map.save()?;
-    if let Some(t) = tip {
+    if tip.is_none() {
+        // Nothing new was listed: the tip itself is already known.
+        let sha = git_out(git_dir, &["rev-parse", &format!("{rev}^{{commit}}")])?;
+        tip = map.to_hx.get(sha.trim()).copied();
+    }
+    Ok(RevImport { tip, imported, skipped })
+}
+
+/// Import `git_branch` of the git repository at `git_dir` into hacx branch
+/// `into`. Already-imported commits are skipped.
+pub fn import(repo: &mut Repo, git_dir: &Path, git_branch: &str, into: &str) -> Result<ImportStats> {
+    prepare(repo, git_dir)?;
+    let r = import_rev(repo, git_dir, git_branch, &mut |_, _| {})?;
+    if let Some(t) = r.tip {
         repo.write_branch(into, t)?;
     }
-    Ok(ImportStats { branch: into.to_string(), imported, skipped, tip, eol: repo.config().eol })
+    Ok(ImportStats { branch: into.to_string(), imported: r.imported, skipped: r.skipped, tip: r.tip, eol: repo.config().eol })
+}
+
+// ---- following git ------------------------------------------------------
+
+/// The folder holding `.git` (a directory, or a file for worktrees) at or
+/// above `start`.
+pub fn git_root(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitHead {
+    /// Checked-out branch; None when detached.
+    pub branch: Option<String>,
+    /// Commit HEAD points at; None in a repository without commits.
+    pub sha: Option<String>,
+}
+
+fn packed_ref(dotgit: &Path, name: &str) -> Option<String> {
+    let s = fs::read_to_string(dotgit.join("packed-refs")).ok()?;
+    s.lines().filter(|l| !l.starts_with('#') && !l.starts_with('^')).find_map(|l| {
+        let (sha, r) = l.split_once(' ')?;
+        (r.trim() == name).then(|| sha.to_string())
+    })
+}
+
+/// Where git's HEAD is, read from `.git` directly when possible (this runs
+/// before every hx command, so it avoids starting git).
+pub fn git_head(work: &Path) -> Result<GitHead> {
+    let dotgit = work.join(".git");
+    if dotgit.is_dir() {
+        let head = fs::read_to_string(dotgit.join("HEAD")).context("reading .git/HEAD")?;
+        let head = head.trim();
+        if let Some(r) = head.strip_prefix("ref: ") {
+            let sha = fs::read_to_string(dotgit.join(r))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| packed_ref(&dotgit, r));
+            return Ok(GitHead { branch: r.strip_prefix("refs/heads/").map(str::to_string), sha });
+        }
+        return Ok(GitHead { branch: None, sha: Some(head.to_string()) });
+    }
+    let branch = git_out(work, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let sha = git_out(work, &["rev-parse", "-q", "--verify", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(GitHead { branch, sha })
 }
 
 // ---- export -------------------------------------------------------------

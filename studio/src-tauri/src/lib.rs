@@ -69,18 +69,22 @@ fn read_info(root: &Path) -> Option<DaemonInfo> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The repository root for `path`, importing git history on first open.
+/// The repository root for `path`. A git repository becomes a hacx one on
+/// first open; hxd then imports its history in the background (Studio shows
+/// the progress) and keeps following git from there on.
 fn ensure_repo(path: &Path) -> Result<PathBuf, String> {
+    let git = hx_git::git_root(path);
     match hx_core::Repo::discover(path) {
-        Ok(repo) => Ok(repo.root().to_path_buf()),
-        Err(hx_core::Error::NotARepo(_)) if path.join(".git").exists() => {
-            let mut repo = hx_core::Repo::init(path).map_err(|e| e.to_string())?;
-            hx_git::import(&mut repo, path, "HEAD", hx_core::repo::DEFAULT_BRANCH)
-                .map_err(|e| format!("importing git history: {e}"))?;
-            Ok(repo.root().to_path_buf())
-        }
-        Err(hx_core::Error::NotARepo(_)) => Err(format!("{} is not a hacx or git repository", path.display())),
-        Err(e) => Err(e.to_string()),
+        // A git repository nested in a hacx one is its own project.
+        Ok(repo) if !git.as_ref().is_some_and(|g| g != repo.root() && g.starts_with(repo.root())) => Ok(repo.root().to_path_buf()),
+        found => match git {
+            Some(g) => Ok(hx_core::Repo::init(&g).map_err(|e| e.to_string())?.root().to_path_buf()),
+            None => match found {
+                Err(hx_core::Error::NotARepo(_)) => Err(format!("{} is not a hacx or git repository", path.display())),
+                Err(e) => Err(e.to_string()),
+                Ok(repo) => Ok(repo.root().to_path_buf()),
+            },
+        },
     }
 }
 
@@ -117,10 +121,10 @@ fn spawn_hxd(root: &Path) -> Result<Spawned, String> {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("hxd exited early ({status})"));
         }
-        if let Some(info) = read_info(root).filter(|i| i.pid == child.id()) {
-            if request(info.port, &info.token, "GET", "/api/info").is_some() {
-                return Ok(Spawned { child, port: info.port, token: info.token });
-            }
+        if let Some(info) = read_info(root).filter(|i| i.pid == child.id())
+            && request(info.port, &info.token, "GET", "/api/info").is_some()
+        {
+            return Ok(Spawned { child, port: info.port, token: info.token });
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -132,10 +136,10 @@ fn connect(app: &AppHandle, path: &Path) -> Result<Session, String> {
     let root = ensure_repo(path)?;
     let root_s = root.display().to_string();
     // A daemon already serving this repository (ours or someone else's).
-    if let Some(info) = read_info(&root) {
-        if request(info.port, &info.token, "GET", "/api/info").is_some() {
-            return Ok(Session { port: info.port, token: info.token, root: root_s });
-        }
+    if let Some(info) = read_info(&root)
+        && request(info.port, &info.token, "GET", "/api/info").is_some()
+    {
+        return Ok(Session { port: info.port, token: info.token, root: root_s });
     }
     let daemons = app.state::<Daemons>();
     let mut map = daemons.0.lock().map_err(|e| e.to_string())?;
@@ -224,7 +228,7 @@ mod tests {
         assert!(ok, "git {args:?}");
     }
 
-    /// A git repo is imported on first open, then served by a fresh hxd.
+    /// A git repo is adopted on first open, then served (and imported) by a fresh hxd.
     #[test]
     fn opens_git_repo_and_starts_daemon() {
         let dir = tempfile::tempdir().unwrap();
@@ -248,6 +252,17 @@ mod tests {
         let mut sp = spawn_hxd(&got).unwrap();
         let info = request(sp.port, &sp.token, "GET", "/api/info").unwrap();
         assert!(info.contains("\"root\""), "{info}");
+        // hxd imports the git history by itself.
+        let mut imported = false;
+        for _ in 0..100 {
+            let i = request(sp.port, &sp.token, "GET", "/api/info").unwrap_or_default();
+            if i.contains("\"head\":\"") && i.contains("\"importing\":null") {
+                imported = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(imported, "git history imported by hxd");
         request(sp.port, &sp.token, "POST", "/api/shutdown");
         let _ = sp.child.wait();
         assert!(read_info(&got).is_none(), "daemon.json removed on shutdown");

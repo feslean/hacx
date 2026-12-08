@@ -50,6 +50,9 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [skew, setSkew] = useState(0);
   const [feed, setFeed] = useState<OrgEvent[]>([]);
   const [localEdits, setLocalEdits] = useState<Map<string, LocalEdit>>(new Map());
+  // Following git: import progress, and the last thing picked up from git.
+  const [importing, setImporting] = useState<{ done: number; total: number } | null>(null);
+  const [gitNote, setGitNote] = useState<{ text: string; warn: boolean; at: number } | null>(null);
 
   const loadProfiles = useCallback(() => {
     client
@@ -84,6 +87,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     try {
       const [i, g, s, m] = await Promise.all([client.info(), client.graph(), client.status(), client.merge().catch(() => null)]);
       setInfo(i);
+      setImporting(i.importing ?? null);
       setGraph(g);
       setStatus(s);
       setMerge(m);
@@ -127,6 +131,13 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           setRevision((r) => r + 1);
         }
         if (e.type === "tags_changed") setTagsRev((r) => r + 1);
+        if (e.type === "git_import") setImporting(e.done < e.total ? { done: e.done, total: e.total } : null);
+        if (e.type === "git_synced") {
+          setImporting(null);
+          if (e.message) setGitNote({ text: e.message, warn: e.diverged, at: Date.now() });
+          clearTimeout(timer.current);
+          timer.current = setTimeout(refresh, 150);
+        }
         if (e.type === "org") {
           const { events, ...o } = e;
           setOrg(o);
@@ -172,6 +183,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         const keep = a.filter((x) => Date.now() - x.at < 12000);
         return keep.length === a.length ? a : keep;
       });
+      setGitNote((g) => (g && !g.warn && Date.now() - g.at > 10000 ? null : g));
     }, 1000);
     return () => clearInterval(t);
   }, []);
@@ -208,10 +220,10 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     <CoordContext.Provider value={{ ...coord, me: info?.agent }}>
     <LensContext.Provider value={lens}>
     <div className="app">
-      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={status} onClose={inTauri() ? onClose : undefined} />
+      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={importing ? null : status} onClose={inTauri() ? onClose : undefined} />
       <div className={`main ${showRight ? "" : "no-right"}`}>
         <aside className="pane pane-left">
-          <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(p) => navigate({ path: p })} />
+          {!importing && <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(p) => navigate({ path: p })} />}
           <FileList graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, view !== "map")} />
         </aside>
         <section className="pane pane-center">
@@ -233,8 +245,23 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           </aside>
         )}
       </div>
-      {alerts.length > 0 && (
+      {importing && (
+        <div className="git-import" role="status">
+          <span className="git-import-label">
+            Importing git history · {importing.done.toLocaleString()} / {importing.total.toLocaleString()} commits
+          </span>
+          <span className="git-import-bar">
+            <span style={{ width: `${importing.total ? (100 * importing.done) / importing.total : 0}%` }} />
+          </span>
+        </div>
+      )}
+      {(alerts.length > 0 || gitNote) && (
         <div className="toasts">
+          {gitNote && (
+            <div className={`toast ${gitNote.warn ? "warn" : ""}`} onClick={() => setGitNote(null)} title="Dismiss">
+              <span className="git-mark">git</span> {gitNote.text}
+            </div>
+          )}
           {alerts.map((a) => (
             <div key={`${a.seq}-${a.at}`} className="toast warn" onClick={() => navigate({ path: a.path })}>
               🔒 <b>{a.by}</b> edited <span className="mono">{a.target}</span> under <b>{a.holder}</b>'s lease

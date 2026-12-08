@@ -478,6 +478,14 @@ enum GitCmd {
 }
 
 fn main() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.payload().downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        if msg.contains("failed printing to stdout") {
+            std::process::exit(0); // reader went away (`hx log | head`)
+        }
+        default_hook(info);
+    }));
     // `run` is one big match; unoptimized builds give it a frame larger than
     // Windows' 1 MiB main-thread stack, so run on a thread with room to spare.
     let t = std::thread::Builder::new().name("hx".into()).stack_size(16 << 20).spawn(real_main).expect("spawning main thread");
@@ -511,16 +519,76 @@ fn real_main() {
     }
 }
 
+/// Commands that manage git following themselves don't trigger it.
+static NO_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Progress for a long git import, on one stderr line.
+fn import_progress() -> impl FnMut(usize, usize) {
+    let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    move |done, total| {
+        if done == total || last.elapsed().as_millis() >= 200 {
+            last = std::time::Instant::now();
+            eprint!("\rhx: importing git history {done}/{total}");
+            if done == total {
+                eprintln!();
+            }
+        }
+    }
+}
+
+/// The repository here. A folder that is only a git repository becomes a
+/// hacx one on first use (history imported), and every command first picks
+/// up whatever git did since the last one.
 fn open() -> Result<Repo> {
-    Ok(Repo::discover(std::env::current_dir()?)?)
+    let cwd = std::env::current_dir()?;
+    let skip = NO_SYNC.load(std::sync::atomic::Ordering::Relaxed);
+    let found = Repo::discover(&cwd);
+    // A git repository nested inside a hacx one is its own project.
+    let git = if skip { None } else { hx_git::git_root(&cwd) };
+    let nested = matches!((&found, &git), (Ok(r), Some(g)) if g != r.root() && g.starts_with(r.root()));
+    let mut progress = import_progress();
+    match found {
+        Ok(mut repo) if !nested => {
+            if !skip {
+                match hx_engine::gitsync::sync(&mut repo, &mut progress) {
+                    Ok(Some(o)) => {
+                        if let Some(d) = hx_engine::gitsync::describe(&o) {
+                            eprintln!("hx: {d}");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("hx: warning: following git failed: {e:#}"),
+                }
+            }
+            Ok(repo)
+        }
+        found => {
+            if git.is_some()
+                && let Some(repo) = hx_engine::gitsync::open_or_adopt(&cwd, &mut progress)?
+            {
+                eprintln!("hx: now following the git repository in {}", hx_engine::display_path(repo.root().to_path_buf()).display());
+                return Ok(repo);
+            }
+            Ok(found?)
+        }
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
     let json = cli.json;
+    // These manage git following themselves.
+    if matches!(cli.cmd, Cmd::Git { .. } | Cmd::Config { .. } | Cmd::Init { .. }) {
+        NO_SYNC.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     match cli.cmd {
         Cmd::Init { path } => {
             std::fs::create_dir_all(&path)?;
-            let repo = Repo::init(&path)?;
+            let mut repo = Repo::init(&path)?;
+            if let Some(o) = hx_engine::gitsync::sync(&mut repo, &mut import_progress())?
+                && let Some(d) = hx_engine::gitsync::describe(&o)
+            {
+                eprintln!("hx: {d}");
+            }
             let root = hx_engine::display_path(repo.root().canonicalize()?);
             emit(json, json!({ "ok": true, "root": root }), || format!("initialized hacx repo in {}", root.display()));
         }
@@ -750,12 +818,19 @@ fn run(cli: Cli) -> Result<()> {
                         _ => bail!("leases must be warn or block"),
                     }
                 }
-                (Some(k @ ("eol" | "user" | "leases")), None) => {
+                (Some("git_sync"), Some(v)) => {
+                    cfg.git_sync = match v.as_str() {
+                        "on" | "true" => true,
+                        "off" | "false" => false,
+                        _ => bail!("git_sync must be on or off"),
+                    }
+                }
+                (Some(k @ ("eol" | "user" | "leases" | "git_sync")), None) => {
                     let v = serde_json::to_value(&cfg)?[k].clone();
                     emit(json, json!({ k: v }), || v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                     return Ok(());
                 }
-                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases)"),
+                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases, git_sync)"),
             }
             repo.save_config(cfg.clone())?;
             emit(json, json!({ "ok": true }), || "ok".into());
@@ -769,19 +844,7 @@ fn run(cli: Cli) -> Result<()> {
                     None => repo.head()?.branch.unwrap_or_else(|| "main".into()),
                 };
                 let st = hx_git::import(&mut repo, &from, &branch, &into)?;
-                // Bring over git tags on imported commits, oldest commit first so
-                // each tag's stack is measured from the one before it.
-                let mut gtags = hx_git::git_tags(&repo, &from)?;
-                gtags.sort_by_key(|t| (Change::load(&repo, t.target).map(|c| c.timestamp).unwrap_or(0), t.name.clone()));
-                let mut tags = Vec::new();
-                for t in gtags {
-                    if hx_engine::tags::validate_name(&t.name).is_err() || repo.tag_target(&t.name).is_some() {
-                        continue; // existing hacx tags win; export pushes them back to git
-                    }
-                    let opts = hx_engine::tags::CreateOpts { message: t.message, profile: None, base: None, force: false };
-                    hx_engine::tags::create(&repo, &t.name, t.target, opts)?;
-                    tags.push(t.name);
-                }
+                let tags = hx_engine::gitsync::import_git_tags(&repo, &from)?;
                 let mut v = serde_json::to_value(&st)?;
                 v["tags"] = json!(tags);
                 emit(json, v, || {

@@ -49,6 +49,13 @@ pub struct Config {
     /// What committing over someone else's lease does.
     #[serde(default)]
     pub leases: LeasePolicy,
+    /// Follow a git repository in the same folder automatically.
+    #[serde(default = "yes")]
+    pub git_sync: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +111,7 @@ impl Repo {
         for sub in SUBDIRS {
             fs::create_dir_all(dir.join(sub))?;
         }
-        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None, leases: LeasePolicy::Warn };
+        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None, leases: LeasePolicy::Warn, git_sync: true };
         fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
         fs::write(dir.join("HEAD"), format!("ref: heads/{DEFAULT_BRANCH}\n"))?;
         Ok(Repo { root, store: dir.clone(), local: dir, lane: None, config })

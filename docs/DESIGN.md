@@ -19,6 +19,7 @@ hacx is a **new version-control system** whose data model is symbol-aware from t
   - **build profiles** (tags + macro sets per build).
 - Agents and the UI talk to a local daemon.
 - **Git bridge** (required, not optional): `hx git import` / `hx git export` / push to a git remote, so GitHub, CI and existing clones keep working. hacx metadata rides along in git notes where possible. Without this bridge adoption is near zero, so it ships in phase 1.
+- **Git following is automatic**: any `hx` command, `hxd` or Studio pointed at a git repository adopts it (history imported on first use, with progress) and afterwards picks up every git commit, pull and checkout on its own. `hx git import` exists for importing *other* git repositories or branches.
 
 ## 2. Components
 
@@ -155,6 +156,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | 6 ✅ | History heatmap, build profiles & macro visualization, tag patch stacks |
 | 7 ✅ | Close the known gaps: renames everywhere, LSP call hierarchy, writable Studio, attributed live edits and `hx watch`, marks in changes, exec bit on Windows, wider build-condition coverage, git tag import, CI |
 | 8 ✅ | Online: `hxhub`, push/fetch/pull/clone, live presence across machines, Studio organization view and live editor badges |
+| 8.1 ✅ | Automatic git following (no import step), 2× faster import, tracked-but-ignored files |
 
 ## 7. Decisions
 | # | Question | Status |
@@ -188,7 +190,7 @@ Target: **every major language** (decided). Two tiers so this stays achievable:
 | `hx-engine::patch` (phase 6) | `verified_on` from the change's `Verified-On:` trailer (`hx commit --verified-on debug,release`) or `hx patch create --verified-on`; `requires`: symbols outside the patch, called from the symbols it adds or modifies, that resolve to exactly one definition in the tree. `apply` reports those missing from the working copy (`MISSING helper in util.rs`) |
 | `hxd` / Studio (phase 6) | `/api/heat`, `/api/builds`, `/api/regions`, `/api/tags`, `/api/tagdiff`; `tags_changed` events. Studio top bar: build-profile picker (remembered per repo) and a 🔥 heat toggle. Profiles dim compiled-out code in the editor and mark each `#if`/`#[cfg]` with its verdict (hover: condition and the names it reads); the code title shows lines out and unknowns. Heat colors map nodes and puts a churn bar beside each file. History gains **Heat** (window 7/30/90 days/all, hottest symbols per file) and **Tags** (patch stacks with picked-from and verified-on marks, and a compare-with view: only-in-A, only-in-B, in both) |
 | `studio` | hacx Studio (React + Vite): **Map** — Cytoscape graph of files grouped by directory, import (solid) and call (pink, dashed when name-matched) arrows, click to focus a neighborhood; **Code** — Monaco with symbol-class gutter bars, header banner (signature, doc, calls/callers, last change), click a line number for its origin change; **History** — changes with the files and symbols each touched; live edits flash in the file list, map and editor |
-| `studio/src-tauri` | Desktop shell (Tauri 2): `open_repo` imports a git repo on first open, reuses a running `hxd` (daemon.json + ping) or starts one (`HACX_HXD`, next to the app, or `PATH`) and stops it on exit; recent repositories; strict CSP. Not a default workspace member: `cargo build -p hacx-studio`, or `npx tauri dev` in `studio/` |
+| `studio/src-tauri` | Desktop shell (Tauri 2): `open_repo` adopts a git repo on first open (hxd imports it, see phase 8.1), reuses a running `hxd` (daemon.json + ping) or starts one (`HACX_HXD`, next to the app, or `PATH`) and stops it on exit; recent repositories; strict CSP. Not a default workspace member: `cargo build -p hacx-studio`, or `npx tauri dev` in `studio/` |
 
 Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git status` after import, export of a new hx change lands on top of the original git SHA.
 
@@ -221,7 +223,20 @@ Verified on a real 18-commit repo: import in ~1.3 s, clean `hx status` and `git 
 
 Verified on one machine with a hub and three workspaces (alice; bob with agent `claude-7`; bob as a person): push/clone/pull with a symbol merge, a refused non-fast-forward push, live badges and outlines, live copy, org view and feed.
 
+**Phase 8.1** (following git automatically):
+
+| Area | Contents |
+|---|---|
+| `hx-engine::gitsync` | A hacx repository sharing its folder with git mirrors it with no command. First use (`hx <anything>`, `hx init`, hxd, Studio's open) creates `.hacx/` at the git root and imports the history; afterwards each `hx` command and every change under `.git/` (HEAD, refs, packed-refs) while hxd runs picks up what git did. git's current branch `b` becomes hacx branch `b` and HEAD follows git's checkouts; `git/<b>` records where git is. The hacx branch only fast-forwards: hacx changes not yet exported are kept, and if both moved the result says `diverged` (`hx merge git/<b>`). Git tags on newly imported commits become hacx tags. Cheap when nothing changed: `.hacx/git/synced` holds the last git sha and branch, and git's refs are read straight from `.git/` (no process). `.hacx/git/sync.lock` keeps hx and hxd from importing at once. Off: `hx config git_sync off` or `HX_NO_GIT_SYNC=1`; lanes never sync. A git repository nested inside a hacx one is its own project |
+| `hx-git` import | One `git cat-file --batch` process; git trees converted once per git tree sha (unchanged subtrees reused across commits), blobs once per blob sha; `rev-list` stops at commits already imported (`--not` the git shas of known hacx tips); sha-256 git repos supported; map saved every 250 commits; progress callback. 823-commit, 800-file project: 116 s → 61 s debug, 41 s release |
+| Working copy | Files tracked in HEAD stay tracked even when an ignore rule matches them (git semantics): they were showing as deleted after importing repos with force-added files |
+| hxd / Studio | `git_import {done,total}` events and `importing` in `/api/info` drive a progress bar in Studio (the commit box and change count wait until it's done); `git_synced` events show what was picked up from git as a toast (`imported 1 git commit(s); beta moved to …`, a lasting warning when diverged). The Tauri `open_repo` only creates `.hacx/` and lets hxd import in the background |
+| CLI | Progress on stderr (`hx: importing git history n/total`), one line when something was picked up (`hx: imported 2 git commit(s); main moved to …`); `hx config git_sync on|off`; `hx log | head` no longer panics on the closed pipe |
+
+Verified on a large real repository (800+ commits): a fresh `git clone` with only `hxd` started shows the import progress in Studio, then branch `beta` at the same tip as a manual import with a clean working copy; a `git commit` made in the clone appears in Studio within a few seconds.
+
 **Known gaps** (next phases):
+- Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.
 - Hub access is all-or-nothing per user (no per-repo permissions, no orgs within a hub); tags, marks and leases are not synced through the hub (leases are shown, not enforced, across machines).
 - Live presence is hub-relayed long-polling (≈ 1 s latency), in-memory only (a hub restart drops sessions until they post again), and carries whole-file text per edit (≤ 256 KiB) rather than deltas.
 - No hub web UI or hosted service; TLS needs a certificate you provide.

@@ -173,9 +173,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn info(State(s): State<Arc<AppState>>) -> ApiResult {
     let port = s.port;
+    let importing = *s.importing.lock().unwrap_or_else(|e| e.into_inner());
     blocking(s, move |repo| {
         let head = repo.head()?;
         Ok(json!({
+            "importing": importing.map(|(done, total)| json!({ "done": done, "total": total })),
             "root": repo.root(),
             "branch": head.branch,
             "head": head.id,

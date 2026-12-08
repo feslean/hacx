@@ -58,6 +58,8 @@ pub struct AppState {
     pub org: std::sync::Mutex<hub::Org>,
     /// Live edits on their way to the hub (set when the link starts).
     pub hub_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<hub::Edit>>>,
+    /// A git history import in progress: (commits done, total).
+    pub importing: std::sync::Mutex<Option<(usize, usize)>>,
 }
 
 #[derive(Default)]
@@ -113,7 +115,16 @@ async fn main() -> Result<()> {
         None => std::env::current_dir()?,
     };
     let start = hx_engine::display_path(start.canonicalize().with_context(|| format!("no such directory {}", start.display()))?);
-    let repo = Repo::discover(&start)?;
+    // A plain git repository is adopted: served right away (empty), its
+    // history imported in the background (see `gitsync`).
+    let git = hx_git::git_root(&start);
+    let repo = match Repo::discover(&start) {
+        Ok(r) if !git.as_ref().is_some_and(|g| g != r.root() && g.starts_with(r.root())) => r,
+        found => match &git {
+            Some(g) => Repo::init(g)?,
+            None => found?,
+        },
+    };
     let root = repo.root().to_path_buf();
 
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], args.port)))
@@ -133,6 +144,7 @@ async fn main() -> Result<()> {
         logged: Notify::new(),
         org: Default::default(),
         hub_tx: Default::default(),
+        importing: Default::default(),
     });
 
     let info_path = repo.local_dir().join("daemon.json");
@@ -145,6 +157,10 @@ async fn main() -> Result<()> {
     std::fs::write(&info_path, serde_json::to_vec_pretty(&info)?)?;
 
     let _watcher = watch::start(state.clone())?;
+    {
+        let st = state.clone();
+        std::thread::Builder::new().name("hxd-git".into()).spawn(move || watch::git_sync(&st))?;
+    }
     hub::start(state.clone());
     println!("hxd: serving {} on http://127.0.0.1:{port}", root.display());
 

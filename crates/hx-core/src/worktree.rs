@@ -100,20 +100,39 @@ pub fn clear_exec_overrides(repo: &Repo) {
 /// re-read, so repeated scans cost roughly one `stat` per file.
 pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
     let root = repo.root();
-    // Filesystems without an exec bit (Windows) keep the flag from the last change.
-    let inherited: FlatTree = if cfg!(unix) {
-        FlatTree::new()
-    } else {
-        match repo.head()?.id {
-            Some(id) => crate::tree::read_flat(repo, crate::Change::load(repo, id)?.tree)?,
-            None => FlatTree::new(),
-        }
+    // Tracked files are always scanned, even when an ignore rule matches them
+    // (git keeps tracking force-added files). Off unix, this is also where a
+    // file's exec bit comes from: those filesystems have none.
+    let head: FlatTree = match repo.head()?.id {
+        Some(id) => crate::tree::read_flat(repo, crate::Change::load(repo, id)?.tree)?,
+        None => FlatTree::new(),
     };
 
     let overrides = exec_overrides(repo);
     let old_cache = StatCache::load(repo);
     let mut new_cache = StatCache::new(repo.config().eol);
     let mut out = FlatTree::new();
+    let mut add = |rel: String, path: &Path, meta: Option<fs::Metadata>| -> Result<()> {
+        let stat = meta.as_ref().map(|m| (m.len(), mtime_ns(m)));
+        let cached = stat.and_then(|(size, mtime)| old_cache.lookup(&rel, size, mtime));
+        let id = match cached {
+            Some(id) if !store || repo.has(id) => id,
+            _ => {
+                let data = normalize(repo.config().eol, fs::read(path)?);
+                if store { repo.put(ObjectKind::Blob, &data)? } else { object::encode(ObjectKind::Blob, &data).0 }
+            }
+        };
+        if let Some((size, mtime)) = stat {
+            new_cache.entries.insert(rel.clone(), CacheEntry { size, mtime_ns: mtime, id });
+        }
+        let exec = match overrides.get(&rel) {
+            Some(x) => *x,
+            None => is_exec(path) || (!cfg!(unix) && head.get(&rel).is_some_and(|e| e.exec)),
+        };
+        out.insert(rel, FileEntry { id, exec });
+        Ok(())
+    };
+    let mut seen = std::collections::HashSet::new();
     for entry in walker(root) {
         let entry = match entry {
             Ok(e) => e,
@@ -123,24 +142,19 @@ pub fn scan(repo: &Repo, store: bool) -> Result<FlatTree> {
             continue;
         }
         let Some(rel) = rel_path(root, entry.path()) else { continue };
-        let meta = entry.metadata().ok();
-        let stat = meta.as_ref().map(|m| (m.len(), mtime_ns(m)));
-        let cached = stat.and_then(|(size, mtime)| old_cache.lookup(&rel, size, mtime));
-        let id = match cached {
-            Some(id) if !store || repo.has(id) => id,
-            _ => {
-                let data = normalize(repo.config().eol, fs::read(entry.path())?);
-                if store { repo.put(ObjectKind::Blob, &data)? } else { object::encode(ObjectKind::Blob, &data).0 }
-            }
-        };
-        if let Some((size, mtime)) = stat {
-            new_cache.entries.insert(rel.clone(), CacheEntry { size, mtime_ns: mtime, id });
+        seen.insert(rel.clone());
+        add(rel, entry.path(), entry.metadata().ok())?;
+    }
+    for rel in head.keys() {
+        if seen.contains(rel) {
+            continue;
         }
-        let exec = match overrides.get(&rel) {
-            Some(x) => *x,
-            None => is_exec(entry.path()) || inherited.get(&rel).is_some_and(|e| e.exec),
-        };
-        out.insert(rel, FileEntry { id, exec });
+        let path = root.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            add(rel.clone(), &path, Some(meta))?;
+        }
     }
     if new_cache.entries != old_cache.entries || old_cache.eol != new_cache.eol {
         // Best effort: a failed cache write only costs speed next time.
@@ -321,5 +335,22 @@ mod tests {
         let keys: Vec<_> = flat.keys().cloned().collect();
         assert_eq!(keys, vec![".gitignore", "src/a.txt"]);
         assert_eq!(repo.get(flat["src/a.txt"].id).unwrap().1, b"l1\nl2\n");
+
+        // A file the last change tracks stays tracked even though ignored.
+        let mut tracked = flat.clone();
+        tracked.insert("skip.log".into(), FileEntry { id: repo.put(ObjectKind::Blob, b"no").unwrap(), exec: false });
+        let c = crate::Change {
+            change_id: crate::change::new_change_id(),
+            parents: vec![],
+            tree: crate::tree::write_flat(&repo, &tracked).unwrap(),
+            author: "t".into(),
+            timestamp: 1,
+            tz_offset: 0,
+            message: "m\n".into(),
+            intent: None,
+            marks: vec![],
+        };
+        repo.update_head(c.store(&repo).unwrap()).unwrap();
+        assert!(scan(&repo, false).unwrap().contains_key("skip.log"));
     }
 }

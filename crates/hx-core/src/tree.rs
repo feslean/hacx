@@ -69,6 +69,13 @@ fn write_node(repo: &Repo, node: &Node) -> Result<ObjectId> {
     repo.put(ObjectKind::Tree, &serde_json::to_vec(&entries)?)
 }
 
+/// Store one directory level (children already stored), in the same
+/// canonical form as [`write_flat`], so ids match.
+pub fn write_entries(repo: &Repo, mut entries: Vec<TreeEntry>) -> Result<ObjectId> {
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    repo.put(ObjectKind::Tree, &serde_json::to_vec(&entries)?)
+}
+
 pub fn read_entries(repo: &Repo, id: ObjectId) -> Result<Vec<TreeEntry>> {
     Ok(serde_json::from_slice(&repo.get_kind(id, ObjectKind::Tree)?)?)
 }
