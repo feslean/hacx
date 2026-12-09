@@ -5,7 +5,7 @@ members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols",
 default-members = ["crates/hx-core", "crates/hx-cli", "crates/hxd", "crates/hx-symbols", "crates/hx-git", "crates/hx-engine", "crates/hx-remote", "crates/hx-hub"]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
