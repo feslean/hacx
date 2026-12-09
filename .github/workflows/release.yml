@@ -3,9 +3,23 @@ name: Release
 # Push a tag like v0.1.0 to build hacx Studio installers and the command-line
 # tools for Linux, macOS (Apple silicon and Intel) and Windows. Everything is
 # attached to a draft GitHub release; publish it by hand after a look.
+#
+# Run it by hand (Actions → Release → Run workflow) to rebuild some platforms
+# for an existing tag, e.g. macOS only when its runners were unavailable.
+# Files already on the release are replaced.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (it must exist)
+        required: true
+      platforms:
+        description: Which platforms to build
+        type: choice
+        options: [all, macos, linux, windows]
+        default: all
 
 permissions:
   contents: write
@@ -19,17 +33,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.create.outputs.id }}
+      tag: ${{ steps.create.outputs.tag }}
+      matrix: ${{ steps.create.outputs.matrix }}
     steps:
       - id: create
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
-          # The id comes straight from the create call: a draft has no tag yet,
-          # so it can't be looked up by tag afterwards.
-          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="hacx $TAG" -F draft=true -F generate_release_notes=true --jq .id)
+          # Reuse the release of this tag when there is one (a rerun), else
+          # create a draft; its id comes from the create call itself.
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)
+          if [ -z "$id" ]; then
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="hacx $TAG" -F draft=true -F generate_release_notes=true --jq .id)
+          fi
           test -n "$id"
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          # macOS builds run on Intel runners, which cross-compile for Apple
+          # silicon: the Apple-silicon runners are often out of capacity.
+          all='[
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "platform": "linux"},
+            {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "platform": "windows"},
+            {"os": "macos-15-intel", "target": "aarch64-apple-darwin", "platform": "macos"},
+            {"os": "macos-15-intel", "target": "x86_64-apple-darwin", "platform": "macos"}
+          ]'
+          matrix=$(echo "$all" | jq -c --arg p "$PLATFORMS" '[.[] | select($p == "all" or .platform == $p)]')
+          {
+            echo "id=$id"
+            echo "tag=$TAG"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
 
   studio:
     name: Studio (${{ matrix.target }})
@@ -38,13 +71,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+        include: ${{ fromJSON(needs.draft.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.draft.outputs.tag }}
       - name: Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
@@ -81,13 +112,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+        include: ${{ fromJSON(needs.draft.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.draft.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -100,7 +129,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.draft.outputs.tag }}
         run: |
           name="hacx-cli-$TAG-${{ matrix.target }}"
           mkdir "$name"
