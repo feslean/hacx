@@ -132,7 +132,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
       scrollBeyondLastLine: false,
       renderLineHighlight: "all",
       glyphMargin: false,
-      lineDecorationsWidth: 14,
+      lineDecorationsWidth: 10,
       smoothScrolling: true,
       stickyScroll: { enabled: true },
     });
@@ -249,13 +249,14 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     const cur = model.getValue().split("\n");
     const hs = base.text === null ? [{ aStart: 0, aEnd: 0, bStart: 0, bEnd: cur.length }] : diffLines(old, cur);
     const decos: monaco.editor.IModelDeltaDecoration[] = [];
-    const mark = (kind: "add" | "mod" | "del", from: number, to: number, hover: string, color: string) =>
+    // On the line itself (tint + line number), apart from the symbol-class bars in the gutter.
+    const mark = (kind: "add" | "mod", from: number, to: number, tint: boolean, color: string) =>
       decos.push({
         range: new monaco.Range(from, 1, to, 1),
         options: {
           isWholeLine: true,
-          linesDecorationsClassName: `dd dd-${kind}`,
-          linesDecorationsTooltip: hover,
+          className: tint ? `chg-${kind}` : undefined,
+          lineNumberClassName: `ln-${kind}`,
           overviewRuler: { color, position: monaco.editor.OverviewRulerLane.Left },
           minimap: { color, position: monaco.editor.MinimapPosition.Gutter },
         },
@@ -268,16 +269,17 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
           range: new monaco.Range(at, 1, at, 1),
           options: {
             isWholeLine: true,
-            linesDecorationsClassName: `dd dd-del${h.bStart === 0 ? " top" : ""}`,
+            className: `chg-del${h.bStart === 0 ? " top" : ""}`,
+            lineNumberClassName: "ln-del",
             hoverMessage: { value: `**${was.length} line(s) removed** since HEAD:\n\n${fence(was)}` },
             overviewRuler: { color: "#f87171", position: monaco.editor.OverviewRulerLane.Left },
             minimap: { color: "#f87171", position: monaco.editor.MinimapPosition.Gutter },
           },
         });
       } else if (h.aEnd === h.aStart) {
-        mark("add", h.bStart + 1, h.bEnd, base.text === null ? "New file: not in HEAD" : "Added since HEAD", "#4ade80");
+        mark("add", h.bStart + 1, h.bEnd, base.text !== null, "#4ade80");
       } else {
-        mark("mod", h.bStart + 1, h.bEnd, `Changed since HEAD (${was.length} line(s) before)`, "#fbbf24");
+        mark("mod", h.bStart + 1, h.bEnd, true, "#60a5fa");
         decos.push({ range: new monaco.Range(h.bStart + 1, 1, h.bStart + 1, 1), options: { hoverMessage: { value: `**HEAD had:**\n\n${fence(was)}` } } });
       }
     }
@@ -341,7 +343,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     lastDecor.current?.set(
       lastChange.lines.map((l) => ({
         range: new monaco.Range(l, 1, l, 1),
-        options: { linesDecorationsClassName: "dd dd-last", linesDecorationsTooltip: lastChange.tip, overviewRuler: { color: "#a78bfa", position: monaco.editor.OverviewRulerLane.Left } },
+        options: { lineNumberClassName: "ln-last", overviewRuler: { color: "#a78bfa", position: monaco.editor.OverviewRulerLane.Left } },
       })),
     );
   }, [lastChange, hunks.length, heatOn]);
@@ -585,7 +587,8 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
           </span>
         ) : (
           lastChange && (
-            <span className="last-chg" title={`Lines written by the newest change to this file are marked in violet${heatOn ? " (hidden while the heat lens is on)" : ""}`}>
+            <span className="last-chg" title={`${lastChange.tip}
+Its lines have violet line numbers${heatOn ? " (hidden while the heat lens is on)" : ""}.`}>
               last: {lastChange.summary} · {authorName(lastChange.author)} · {ago(now - lastChange.timestamp * 1000)}
             </span>
           )

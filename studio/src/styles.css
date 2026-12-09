@@ -164,13 +164,15 @@ input { font: inherit; }
 .recent-1 { background: color-mix(in srgb, var(--c-live) 11%, transparent); }
 .recent-2 { background: color-mix(in srgb, var(--c-live) 5%, transparent); }
 .recent-del { box-shadow: inset 0 -2px 0 color-mix(in srgb, #f87171 70%, transparent); }
-/* change marks against HEAD (right edge of the decorations gutter) */
-.dd { width: 4px !important; margin-left: 10px; }
-.dd-add { background: var(--c-added); }
-.dd-mod { background: var(--c-modified); }
-.dd-last { background: color-mix(in srgb, #a78bfa 75%, transparent); }
-.dd-del { width: 0 !important; height: 0 !important; margin-top: 16px; border-left: 6px solid #f87171; border-top: 4px solid transparent; border-bottom: 4px solid transparent; background: none; }
-.dd-del.top { margin-top: -4px; }
+/* change marks against HEAD: on the line (tint + number), not in the symbol gutter */
+.chg-add { background: rgba(74, 222, 128, .15); box-shadow: inset 3px 0 0 #4ade80; }
+.chg-mod { background: rgba(96, 165, 250, .16); box-shadow: inset 3px 0 0 #60a5fa; }
+.chg-del { box-shadow: inset 0 -2px 0 rgba(248, 113, 113, .85); }
+.chg-del.top { box-shadow: inset 0 2px 0 rgba(248, 113, 113, .85); }
+.monaco-editor .line-numbers.ln-add { color: #4ade80; font-weight: 600; }
+.monaco-editor .line-numbers.ln-mod { color: #60a5fa; font-weight: 600; }
+.monaco-editor .line-numbers.ln-del { color: #f87171; font-weight: 600; }
+.monaco-editor .line-numbers.ln-last { color: #a78bfa; }
 .chg-sum { display: inline-flex; gap: 4px; align-items: center; }
 .chg-sum .good { color: var(--c-added); }
 .chg-sum .bad { color: #f87171; }
