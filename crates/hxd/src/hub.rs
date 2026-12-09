@@ -9,6 +9,22 @@
 //! `org` event: `{ type: "org", user, session, now, sessions, events }` —
 //! `sessions` is every session on the hub (all repositories), `events` the
 //! joins/edits/leaves/ref updates since the last one, `now` the hub's clock.
+//!
+//! Background fetch (a third thread): when the hub announces a push to a
+//! followed branch (the current one, and `main`) of this repository — and
+//! once after connecting, to catch up — fetch it, so `<remote>/<branch>` is
+//! always current. Safeguards:
+//! - it only writes objects and `<remote>/<branch>` refs of followed
+//!   branches: never a local branch, HEAD, the working copy or other remote
+//!   branches, and it never prunes (deleted branches go on a manual fetch);
+//! - it takes the repository's fetch lock without waiting (a manual fetch,
+//!   pull or push in progress wins; it retries a little later);
+//! - pushes are batched and fetched after a random 0.5–2.5 s, so a team
+//!   doesn't hit the hub at once; failures back off;
+//! - `hx config auto_fetch off` turns it off.
+//!
+//! It then emits `{ type: "remote_updated", updated, incoming, by }`, where
+//! `incoming` is what the current branch doesn't have yet. Nothing is merged.
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -42,13 +58,15 @@ pub struct Org {
     pub error: Option<String>,
     pub now: i64,
     pub sessions: Value,
+    /// The last background fetch's error, if it failed.
+    pub fetch_error: Option<String>,
 }
 
 impl Org {
     pub fn to_json(&self) -> Value {
         json!({
             "remote": self.remote, "user": self.user, "session": self.session, "connected": self.connected,
-            "error": self.error, "now": self.now, "sessions": if self.sessions.is_null() { json!([]) } else { self.sessions.clone() },
+            "error": self.error, "fetch_error": self.fetch_error, "now": self.now, "sessions": if self.sessions.is_null() { json!([]) } else { self.sessions.clone() },
         })
     }
 }
@@ -86,9 +104,92 @@ pub fn start(state: Arc<AppState>) {
     *state.hub_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let session = crate::new_token()[..20].to_string();
     set(&state, |o| o.session = session.clone());
+    let (ftx, frx) = mpsc::channel::<Option<String>>();
     let s1 = state.clone();
+    let s2 = state.clone();
     let _ = std::thread::Builder::new().name("hxd-hub-pub".into()).spawn(move || publish(s1, rx));
-    let _ = std::thread::Builder::new().name("hxd-hub-poll".into()).spawn(move || poll(state));
+    let _ = std::thread::Builder::new().name("hxd-hub-fetch".into()).spawn(move || fetcher(s2, frx));
+    let _ = std::thread::Builder::new().name("hxd-hub-poll".into()).spawn(move || poll(state, ftx));
+}
+
+/// Branches fetched in the background: the current one and `main`.
+fn followed(repo: &Repo) -> Vec<String> {
+    let mut b = vec!["main".to_string()];
+    if let Ok(h) = repo.head()
+        && let Some(cur) = h.branch
+        && !b.contains(&cur)
+    {
+        b.push(cur);
+    }
+    b
+}
+
+/// A push event from the hub that concerns a followed branch of this repository.
+fn wants_fetch(ev: &Value, repo_name: &str, followed: &[String]) -> bool {
+    ev["type"] == "ref" && ev["repo"].as_str() == Some(repo_name) && ev["branch"].as_str().is_some_and(|b| followed.iter().any(|f| f == b))
+}
+
+fn jitter() -> Duration {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    Duration::from_millis(500 + (n % 2000) as u64)
+}
+
+fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
+    while let Ok(first) = rx.recv() {
+        // Batch pushes that arrive while we wait.
+        let mut by: Vec<String> = first.into_iter().collect();
+        std::thread::sleep(jitter());
+        while let Ok(more) = rx.try_recv() {
+            by.extend(more);
+        }
+        by.sort();
+        by.dedup();
+        let mut tries = 0;
+        loop {
+            match fetch_once(&state) {
+                Ok(Some(ev)) => {
+                    if let Some(mut ev) = ev {
+                        ev["by"] = json!(by);
+                        state.emit(ev);
+                    }
+                    set(&state, |o| o.fetch_error = None);
+                    break;
+                }
+                // Another fetch, pull or push holds the lock: it may already
+                // bring what we wanted; look again shortly.
+                Ok(None) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    set(&state, |o| o.fetch_error = Some(format!("{e:#}")));
+                    std::thread::sleep(Duration::from_secs(30));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// `Ok(None)`: the lock was busy. `Ok(Some(None))`: nothing new.
+fn fetch_once(state: &AppState) -> anyhow::Result<Option<Option<Value>>> {
+    let repo = state.repo()?;
+    if !repo.config().auto_fetch {
+        return Ok(Some(None));
+    }
+    let Some(r) = hx_remote::default(&repo)?.filter(|r| !r.token.is_empty()) else { return Ok(Some(None)) };
+    let name = r.name.clone();
+    let opts = hx_remote::FetchOpts { only: Some(followed(&repo)), prune: false, wait: false };
+    let Some(out) = hx_remote::fetch_with(&repo, r, &opts)? else { return Ok(None) };
+    if out.updated.is_empty() {
+        return Ok(Some(None));
+    }
+    let incoming = match repo.head()?.branch {
+        Some(b) => hx_remote::incoming(&repo, &name, &b)?,
+        None => None,
+    };
+    Ok(Some(Some(json!({ "type": "remote_updated", "remote": name, "updated": out.updated, "objects": out.objects, "incoming": incoming }))))
 }
 
 /// Files with uncommitted edits, as the hub wants them.
@@ -173,17 +274,30 @@ fn publish(state: Arc<AppState>, rx: mpsc::Receiver<Edit>) {
     }
 }
 
-fn poll(state: Arc<AppState>) {
+fn poll(state: Arc<AppState>, fetch: mpsc::Sender<Option<String>>) {
     let mut since = 0u64;
+    let mut caught_up = false;
     loop {
         let Some(r) = remote(&state) else {
             std::thread::sleep(Duration::from_secs(5));
             continue;
         };
+        let repo_name = r.repo.clone();
         let res = Hub::new(r).and_then(|h| h.poll(since, 25));
         match res {
             Ok(v) => {
                 since = v["seq"].as_u64().unwrap_or(since);
+                // Pushes made while we were away, then each new one.
+                let follow = state.repo().map(|r| followed(&r)).unwrap_or_default();
+                if !caught_up {
+                    caught_up = true;
+                    let _ = fetch.send(None);
+                }
+                for ev in v["events"].as_array().into_iter().flatten() {
+                    if wants_fetch(ev, &repo_name, &follow) {
+                        let _ = fetch.send(ev["user"].as_str().map(str::to_string));
+                    }
+                }
                 let (session, ev) = {
                     let mut o = state.org.lock().unwrap_or_else(|e| e.into_inner());
                     o.connected = true;
@@ -204,6 +318,8 @@ fn poll(state: Arc<AppState>) {
                     o.connected = false;
                     o.error = Some(format!("{e:#}"));
                 });
+                // Catch up again after reconnecting.
+                caught_up = false;
                 std::thread::sleep(Duration::from_secs(5));
             }
         }
@@ -217,5 +333,28 @@ pub fn leave(state: &AppState) {
         && let Ok(h) = Hub::new(r)
     {
         let _ = h.leave(&session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_pushes_to_followed_branches_of_this_repo_fetch() {
+        let f = vec!["main".to_string(), "feature".to_string()];
+        assert!(wants_fetch(&json!({ "type": "ref", "repo": "acme/app", "branch": "main", "user": "bob" }), "acme/app", &f));
+        assert!(wants_fetch(&json!({ "type": "ref", "repo": "acme/app", "branch": "feature" }), "acme/app", &f));
+        assert!(!wants_fetch(&json!({ "type": "ref", "repo": "acme/other", "branch": "main" }), "acme/app", &f));
+        assert!(!wants_fetch(&json!({ "type": "ref", "repo": "acme/app", "branch": "experiment" }), "acme/app", &f));
+        assert!(!wants_fetch(&json!({ "type": "edit", "repo": "acme/app", "branch": "main" }), "acme/app", &f));
+    }
+
+    #[test]
+    fn jitter_stays_in_range() {
+        for _ in 0..50 {
+            let j = jitter();
+            assert!(j >= Duration::from_millis(500) && j < Duration::from_millis(2500));
+        }
     }
 }

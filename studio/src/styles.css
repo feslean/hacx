@@ -541,6 +541,7 @@ input { font: inherit; }
 .git-import-label { white-space: nowrap; }
 .git-import-bar { flex: none; width: 180px; height: 4px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
 .git-import-bar > span { display: block; height: 100%; background: var(--c-api); transition: width .25s; }
+.hub-mark { font: 600 10.5px var(--mono, monospace); padding: 1px 5px; border-radius: 4px; background: rgba(96, 165, 250, .18); color: #7cb4fa; margin-right: 4px; }
 .git-mark { font: 600 10.5px var(--mono, monospace); padding: 1px 5px; border-radius: 4px; background: rgba(240, 80, 50, .18); color: #f47c5e; margin-right: 4px; }
 
 /* Settings drawer */

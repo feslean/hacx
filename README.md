@@ -155,7 +155,7 @@ A desktop app for the humans supervising agents:
 
 ## Teams: a self-hosted hub, published to GitHub
 
-`hxhub` is one small program a team runs on any machine it can reach: a spare PC, a VM, a home server. It holds the team's repositories and shows who is editing what, live. Nothing goes through a third party.
+`hxhub` is one small program a team runs on any machine it can reach: a spare PC, a VM, a home server. It holds the team's repositories and shows who is editing what, live. Teammates' pushes arrive in the background as soon as they happen (downloaded, never merged until you pull). Nothing goes through a third party.
 
 ```sh
 # the admin, once

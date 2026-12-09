@@ -33,7 +33,8 @@ const INSTRUCTIONS: &str = "hacx (hx) is a symbol-aware version control system. 
 Targets are `path` or `path::Symbol` (e.g. `src/parse.rs::Parser::parse`). \
 Before editing code another agent may touch, hx_claim it; hx_release when done. \
 Leave hx_mark checkpoints at milestones (summary + next step) and start a session with hx_resume. \
-For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done. Merges (hx_merge, lane sync, hx_pick) work symbol by symbol; a conflict names the symbol and leaves diff3 markers to resolve.";
+For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_lane sync early and often, hx_lane land when done. Merges (hx_merge, lane sync, hx_pick) work symbol by symbol; a conflict names the symbol and leaves diff3 markers to resolve. \
+Branches named origin/* are teammates' work on the team hub and may update in the background; hx_status mentions new ones. Never pull, merge or push them unless the user asks.";
 
 /// The coding workflow, in tool names. Each call re-reads the whole
 /// context, so the point is few, big calls.

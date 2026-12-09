@@ -1776,6 +1776,7 @@ dependencies = [
  "hx-git",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 

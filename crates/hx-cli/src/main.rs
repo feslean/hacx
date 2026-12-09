@@ -349,7 +349,7 @@ enum Cmd {
         #[arg(long, default_value = "@")]
         at: String,
     },
-    /// Read or set repository config: eol (keep|lf), user, leases (warn|block).
+    /// Read or set repository config: eol (keep|lf), user, leases (warn|block), git_sync (on|off), auto_fetch (on|off).
     Config { key: Option<String>, value: Option<String> },
     /// Git interoperability.
     Git {
@@ -915,6 +915,13 @@ fn run(cli: Cli) -> Result<()> {
             let me = hx_engine::coord::agent(&repo);
             let contested = hx_engine::coord::lease_conflicts(&repo, &me, &hx_engine::coord::touched(&files))?;
             let merge_state = hx_engine::integrate::state(&repo)?;
+            // What teammates pushed that this branch doesn't have (as of the
+            // last fetch, which hxd may do in the background). Never fails status.
+            let incoming = head
+                .branch
+                .as_deref()
+                .and_then(|b| Some((hx_remote::default(&repo).ok()??, b)))
+                .and_then(|(r, b)| hx_remote::incoming(&repo, &r.name, b).ok().flatten());
             if json {
                 println!(
                     "{}",
@@ -927,6 +934,7 @@ fn run(cli: Cli) -> Result<()> {
                         "merging": merge_state.as_ref().map(|st| json!({ "label": st.label, "other": st.other, "unresolved": hx_engine::integrate::unresolved(&repo, st) })),
                         "files": files,
                         "contested": contested.iter().map(|(t, l)| json!({ "target": t, "lease": l })).collect::<Vec<_>>(),
+                        "incoming": incoming,
                     })
                 );
             } else {
@@ -941,6 +949,9 @@ fn run(cli: Cli) -> Result<()> {
                 ops::print_reports(&files);
                 for (t, l) in &contested {
                     println!("! {t} is leased by {} ({} left)", l.holder, hx_engine::format_age(l.remaining()));
+                }
+                if let Some(i) = &incoming {
+                    println!("{} has {} change(s) this branch doesn't: `hx pull` merges them (nothing is merged until you do)", i.remote_branch, i.count);
                 }
                 if let Some(st) = &merge_state {
                     let left = hx_engine::integrate::unresolved(&repo, st);
@@ -1335,12 +1346,19 @@ fn run(cli: Cli) -> Result<()> {
                         _ => bail!("git_sync must be on or off"),
                     }
                 }
-                (Some(k @ ("eol" | "user" | "leases" | "git_sync")), None) => {
+                (Some("auto_fetch"), Some(v)) => {
+                    cfg.auto_fetch = match v.as_str() {
+                        "on" | "true" => true,
+                        "off" | "false" => false,
+                        _ => bail!("auto_fetch must be on or off"),
+                    }
+                }
+                (Some(k @ ("eol" | "user" | "leases" | "git_sync" | "auto_fetch")), None) => {
                     let v = serde_json::to_value(&cfg)?[k].clone();
                     emit(json, json!({ k: v }), || v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                     return Ok(());
                 }
-                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases, git_sync)"),
+                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases, git_sync, auto_fetch)"),
             }
             repo.save_config(cfg.clone())?;
             emit(json, json!({ "ok": true }), || "ok".into());

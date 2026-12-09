@@ -70,6 +70,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   // Following git: import progress, and the last thing picked up from git.
   const [importing, setImporting] = useState<{ done: number; total: number } | null>(null);
   const [gitNote, setGitNote] = useState<{ text: string; warn: boolean; at: number } | null>(null);
+  // Teammates' pushes fetched in the background (never merged): shown until pulled or dismissed.
+  const [incoming, setIncoming] = useState<{ branch: string; remoteBranch: string; count: number; by: string[] } | null>(null);
 
   const loadProfiles = useCallback(() => {
     client
@@ -151,6 +153,12 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           setRevision((r) => r + 1);
         }
         if (e.type === "tags_changed") setTagsRev((r) => r + 1);
+        if (e.type === "remote_updated") {
+          const i = e.incoming;
+          setIncoming(i && i.count > 0 ? { branch: i.branch, remoteBranch: i.remote_branch, count: i.count, by: e.by ?? [] } : null);
+        }
+        // After a pull (or any move of this branch) the notice may be stale.
+        if (e.type === "head_changed") setIncoming(null);
         if (e.type === "git_import") setImporting(e.done < e.total ? { done: e.done, total: e.total } : null);
         if (e.type === "git_synced") {
           setImporting(null);
@@ -299,8 +307,15 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           </span>
         </div>
       )}
-      {(alerts.length > 0 || gitNote) && (
+      {(alerts.length > 0 || gitNote || incoming) && (
         <div className="toasts">
+          {incoming && (
+            <div className="toast" onClick={() => setIncoming(null)} title="Fetched in the background; nothing was merged. Click to dismiss.">
+              <span className="hub-mark">hub</span>{" "}
+              {incoming.by.length > 0 ? <b>{incoming.by.join(", ")}</b> : "Teammates"} pushed {incoming.count} change{incoming.count === 1 ? "" : "s"} to{" "}
+              <span className="mono">{incoming.branch}</span>: run <span className="mono">hx pull</span> to merge {incoming.count === 1 ? "it" : "them"}
+            </div>
+          )}
           {gitNote && (
             <div className={`toast ${gitNote.warn ? "warn" : ""}`} onClick={() => setGitNote(null)} title="Dismiss">
               <span className="git-mark">git</span> {gitNote.text}

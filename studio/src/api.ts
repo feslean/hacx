@@ -236,6 +236,15 @@ export type HxEvent =
       presence?: import("./coord").Presence[];
     }
   | { type: "tags_changed" }
+  | {
+      /** hxd fetched teammates' pushes in the background; nothing was merged. */
+      type: "remote_updated";
+      remote: string;
+      updated: string[];
+      objects: number;
+      incoming: { branch: string; remote_branch: string; tip: string; count: number } | null;
+      by?: string[];
+    }
   | { type: "git_import"; done: number; total: number }
   | {
       type: "git_synced";

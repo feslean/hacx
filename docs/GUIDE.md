@@ -391,7 +391,7 @@ hx push        # share yours
 What to expect:
 
 - `hx push` only fast-forwards. If a teammate pushed first you get `fetch and merge first`: run `hx pull` (merges by function, so edits to different functions never conflict), then push again.
-- `hx fetch` alone downloads without merging: the hub's branches appear as `origin/main`, `origin/feature-x`; merge one with `hx merge origin/feature-x`.
+- `hx fetch` alone downloads without merging: the hub's branches appear as `origin/main`, `origin/feature-x`; merge one with `hx merge origin/feature-x`. With Studio (or `hxd`) running, `main` and your branch are fetched for you as soon as someone pushes ([§10.3](#103-live-presence-and-background-fetch)); you only `hx pull` to merge.
 - Push another branch with `hx push -b feature-x`.
 - The token is stored in `.hacx/remotes.json` on your machine only (never committed, never exported to git). To keep it out of files entirely, skip `--token` and set `HX_HUB_TOKEN` in your environment.
 - Commits carry your own name: set it once with `hx config user "Bob <bob@example.com>"` (default: your git name and email).
@@ -401,9 +401,27 @@ What to expect:
 
 **With agents:** nothing changes. Claude Code and other agents keep using `hx mcp` on your machine; you push when the work is ready. To let claude.ai or ChatGPT work on the hub directly, see [§12](#12-claude-and-chatgpt).
 
-### 10.3 Live presence
+### 10.3 Live presence and background fetch
 
-With a remote that has a token, `hxd` (started by Studio, or by hand) joins the hub's live channel automatically: it publishes which files and functions you and your agents are editing, and receives everyone else's. Studio's **Organization** view shows every repository, branch, machine and agent, with live edit badges; click one to see that person's current text of the file. Nothing is published without a remote and a token.
+With a remote that has a token, `hxd` (started by Studio, or by hand) joins the hub's live channel automatically. Everything below happens within a second or two, with no polling:
+
+- **Presence:** it publishes which files and functions you and your agents are editing, and receives everyone else's. Studio's **Organization** view shows every repository, branch, machine and agent, with live edit badges; click one to see that person's current text of the file.
+- **Teammates' pushes arrive by themselves:** when someone pushes to `main` or to the branch you're on, hxd fetches it right away, so `origin/main` is always current. Studio shows *"bob pushed 2 changes to main: run `hx pull` to merge them"*, and `hx status` says the same.
+
+**Background fetch never merges.** It only downloads, and only updates the hub's copy of your followed branches (`origin/main`, `origin/<your branch>`). Your branches, your working copy and your uncommitted edits change only when you run `hx pull` or `hx merge`. The cautions it takes:
+
+| Risk | Safeguard |
+|---|---|
+| Changing your work | Writes only objects (never overwritten) and `origin/<followed branch>`; never a local branch, HEAD or a file |
+| Racing a fetch, pull or push you run | A per-repository fetch lock (`.hacx/fetch.lock`); the background fetch never waits for it: if you're fetching, yours wins and it retries a few seconds later |
+| A branch vanishing under you | It never removes `origin/*` branches the hub deleted; only a fetch you run does |
+| Downloading everything | Only the branch you're on and `main`; other branches arrive when you `hx fetch` |
+| Every machine hitting the hub at once | A random 0.5–2.5 s delay, pushes batched into one fetch, failures back off |
+| Agents acting on it | The agent instructions say never to pull or merge `origin/*` unless asked |
+
+Turn it off per repository with `hx config auto_fetch off`. Without hxd running (command line only), fetch by hand as usual: `hx fetch` or `hx pull`.
+
+Nothing is published or fetched without a remote and a token.
 
 ### 10.4 What the hub does not do
 
@@ -503,6 +521,7 @@ hx cond -p release                   # a summary over the whole project
 | `eol` | `keep` (default), `lf` | Line endings on commit |
 | `leases` | `warn` (default), `block` | What committing over someone else's lease does |
 | `git_sync` | `on` (default), `off` | Follow a git repository in the same folder |
+| `auto_fetch` | `on` (default), `off` | Let hxd fetch teammates' pushes to `main` and your branch in the background (never merges; [§10.3](#103-live-presence-and-background-fetch)) |
 
 **Environment** (`hx`):
 
@@ -547,6 +566,7 @@ hx cond -p release                   # a summary over the whole project
 | `missing or unknown token` | The token was reissued (`hxhub user add` again) or mistyped: `hx remote add origin URL --token NEW` |
 | A checkpoint says work reached the remote another way | Merge the branch it names (e.g. `hx merge origin/github/main`), then publish again |
 | `may not publish checkpoints` | A hub admin runs `hxhub user publisher NAME on` |
+| `another fetch is running in this repository` | A fetch, pull or push is still running; if none is, the lock was left by a crash: delete `.hacx/fetch.lock` (it is also taken over by itself after ten minutes) |
 | Studio shows no one in Organization | The repository has no remote with a token, or `hxd` isn't running (`hx daemon`) |
 | Calls are matched by name, not exact | Install the language's server (rust-analyzer, clangd, gopls, pyright, typescript-language-server) |
 | The agent still uses git | Add the instruction from [§6](#tell-the-agent-to-use-it) to its instructions file, and check the MCP server is registered (`claude mcp list`) |

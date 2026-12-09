@@ -305,7 +305,9 @@ pub fn push(repo: &Repo, remote: Remote, branch: &str, force: bool) -> Result<Pu
         hub.upload(&sync::write_pack(repo, &ids)?)?;
     }
     hub.set_ref(branch, old, tip, force)?;
-    // Remember where the hub is now, like fetch would.
+    // Remember where the hub is now, like fetch would (under the fetch lock,
+    // so a background fetch that read the hub earlier can't write over it).
+    let _lock = FetchLock::take(repo, true)?;
     repo.write_branch(&format!("{name}/{branch}"), tip)?;
     Ok(PushOut { remote: name, branch: branch.into(), from: old, to: tip, objects, up_to_date: false })
 }
@@ -322,10 +324,80 @@ pub struct FetchOut {
     pub objects: usize,
 }
 
+/// What a fetch may change.
+#[derive(Debug, Clone, Default)]
+pub struct FetchOpts {
+    /// Only these hub branches (others' `<remote>/<branch>` copies stay as
+    /// they are); `None` for all.
+    pub only: Option<Vec<String>>,
+    /// Drop `<remote>/<branch>` copies of branches the hub deleted
+    /// (only with `only: None`).
+    pub prune: bool,
+    /// Wait for another fetch to finish; otherwise return `None` at once.
+    pub wait: bool,
+}
+
+/// One fetch (or push's ref update) at a time per repository, across
+/// processes: `.hacx/fetch.lock`, created exclusively, removed on drop. A
+/// lock older than ten minutes is from a process that died and is taken over.
+pub struct FetchLock(std::path::PathBuf);
+
+impl FetchLock {
+    const STALE: Duration = Duration::from_secs(600);
+
+    pub fn take(repo: &Repo, wait: bool) -> Result<Option<FetchLock>> {
+        let path = repo.hacx_dir().join("fetch.lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Some(FetchLock(path)));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Self::STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if !wait {
+                        return Ok(None);
+                    }
+                    if std::time::Instant::now() > deadline {
+                        bail!("another fetch is running in this repository ({} exists; remove it if no hx is running)", path.display());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+impl Drop for FetchLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn fetch(repo: &Repo, remote: Remote) -> Result<FetchOut> {
+    let opts = FetchOpts { only: None, prune: true, wait: true };
+    Ok(fetch_with(repo, remote, &opts)?.expect("a waiting fetch always runs"))
+}
+
+/// Fetch as `opts` allows. Only ever writes objects (content-addressed, so
+/// never overwritten) and `<remote>/<branch>` refs: never a local branch,
+/// HEAD or the working copy. `None` when another fetch holds the lock and
+/// `opts.wait` is false.
+pub fn fetch_with(repo: &Repo, remote: Remote, opts: &FetchOpts) -> Result<Option<FetchOut>> {
+    let Some(_lock) = FetchLock::take(repo, opts.wait)? else { return Ok(None) };
     let hub = Hub::new(remote)?;
     let name = hub.remote.name.clone();
-    let refs = hub.refs()?;
+    let mut refs = hub.refs()?;
+    if let Some(only) = &opts.only {
+        refs.retain(|b, _| only.contains(b));
+    }
     let want: Vec<ObjectId> = refs.values().copied().filter(|id| !repo.has(*id)).collect();
     let mut objects = 0;
     if !want.is_empty() {
@@ -349,12 +421,38 @@ pub fn fetch(repo: &Repo, remote: Remote) -> Result<FetchOut> {
     }
     let prefix = format!("{name}/");
     let mut pruned = Vec::new();
-    for (b, _) in repo.branches()? {
-        if b.starts_with(&prefix) && !branches.contains_key(&b) && repo.delete_branch(&b)? {
-            pruned.push(b);
+    if opts.prune && opts.only.is_none() {
+        for (b, _) in repo.branches()? {
+            if b.starts_with(&prefix) && !branches.contains_key(&b) && repo.delete_branch(&b)? {
+                pruned.push(b);
+            }
         }
     }
-    Ok(FetchOut { remote: name, branches, updated, pruned, objects })
+    Ok(Some(FetchOut { remote: name, branches, updated, pruned, objects }))
+}
+
+/// Changes on `<remote>/<branch>` that `branch` doesn't have yet.
+#[derive(Debug, Clone, Serialize)]
+pub struct Incoming {
+    pub branch: String,
+    pub remote_branch: String,
+    pub tip: ObjectId,
+    pub count: usize,
+}
+
+pub fn incoming(repo: &Repo, remote: &str, branch: &str) -> Result<Option<Incoming>> {
+    let remote_branch = format!("{remote}/{branch}");
+    let Some(theirs) = repo.read_branch(&remote_branch)? else { return Ok(None) };
+    let mine = repo.read_branch(branch)?;
+    if mine == Some(theirs) {
+        return Ok(None);
+    }
+    let have = match mine {
+        Some(m) => sync::reachable_changes(repo, &[m])?,
+        None => HashSet::new(),
+    };
+    let count = sync::reachable_changes(repo, &[theirs])?.into_iter().filter(|id| !have.contains(id)).count();
+    Ok((count > 0).then(|| Incoming { branch: branch.into(), remote_branch, tip: theirs, count }))
 }
 
 #[cfg(test)]
@@ -369,5 +467,22 @@ mod tests {
         assert!(parse_url("https://x/a/../b").is_err());
         assert!(parse_url("https://x").is_err());
         assert_eq!(q("a b/ç"), "a%20b%2F%C3%A7");
+    }
+
+    #[test]
+    fn fetch_lock_is_exclusive_and_recovers_from_crashes() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = Repo::init(d.path()).unwrap();
+        let first = FetchLock::take(&repo, false).unwrap().expect("free");
+        // A background fetch doesn't wait for a busy lock.
+        assert!(FetchLock::take(&repo, false).unwrap().is_none());
+        drop(first);
+        assert!(FetchLock::take(&repo, false).unwrap().is_some(), "released on drop");
+        // A lock left by a process that died is taken over after ten minutes.
+        let path = repo.hacx_dir().join("fetch.lock");
+        std::fs::write(&path, "1").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert!(FetchLock::take(&repo, false).unwrap().is_some());
     }
 }
