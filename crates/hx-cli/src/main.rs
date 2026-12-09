@@ -1479,7 +1479,7 @@ fn cap_output(text: String) -> String {
 /// BOM, or UTF-16 (what Windows PowerShell's `>` and Out-File write).
 fn decode_script(b: Vec<u8>) -> String {
     let utf16 = |b: &[u8], le: bool| -> String {
-        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let units: Vec<u16> = (0..b.len() / 2).map(|i| [b[2 * i], b[2 * i + 1]]).map(|c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) }).collect();
         String::from_utf16_lossy(&units)
     };
     match b.as_slice() {
