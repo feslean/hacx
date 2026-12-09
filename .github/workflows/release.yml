@@ -25,8 +25,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "hacx $TAG" --generate-notes
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+          # The id comes straight from the create call: a draft has no tag yet,
+          # so it can't be looked up by tag afterwards.
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="hacx $TAG" -F draft=true -F generate_release_notes=true --jq .id)
+          test -n "$id"
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   studio:
@@ -107,4 +109,4 @@ jobs:
           cp README.md "$name/"
           if [[ -n "$ext" ]]; then 7z a "$name.zip" "$name" >/dev/null; file="$name.zip"
           else tar czf "$name.tar.gz" "$name"; file="$name.tar.gz"; fi
-          gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber
