@@ -377,11 +377,11 @@ mod tests {
         assert!(list_text(&repo).contains("drop is unused [old.gd::drop] gone"));
 
         // explore → code → commit becomes a trail found by a later task.
-        note_explore(&repo, &["tickle".into(), "notes".into()]);
+        note_explore(&repo, &["click".into(), "notes".into()]);
         note_read(&repo, &["notes.gd::keep".into()]);
-        on_commit(&repo, "abc123", "Tickle notes", vec!["notes.gd::keep".into(), "notes.gd::tickled".into()]).unwrap();
-        let m = recall(&repo, &["tickle".into(), "notes".into(), "delete".into()], &[]);
-        assert!(m.contains("change abc123: Tickle notes") && m.contains("it changed: notes.gd::keep, notes.gd::tickled"), "{m}");
+        on_commit(&repo, "abc123", "Click notes", vec!["notes.gd::keep".into(), "notes.gd::clickd".into()]).unwrap();
+        let m = recall(&repo, &["click".into(), "notes".into(), "delete".into()], &[]);
+        assert!(m.contains("change abc123: Click notes") && m.contains("it changed: notes.gd::keep, notes.gd::clickd"), "{m}");
         assert!(recall(&repo, &["songs".into(), "volume".into()], &[]).is_empty());
     }
 }

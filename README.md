@@ -5,8 +5,8 @@
 On the same task with the same model, an agent working through hacx spent **55% fewer tokens** and finished **42% faster** than with a conventional versioning tool.
 
 ```
-hx explore tickle notes panel     # one call: the code, its callers, its tests, the project's rules
-hx code notes.gd::add             # any extra definitions, in one call
+hx explore login rate limit tests # one call: the code, its callers, its tests, the project's rules
+hx code src/auth.rs::login        # any extra definitions, in one call
 hx edit -f change.hx -m "..."     # every edit and new file at once, then commit
 ```
 
@@ -20,10 +20,14 @@ hx edit -f change.hx -m "..."     # every edit and new file at once, then commit
 - [How hacx cuts time](#how-hacx-cuts-time)
 - [Why adopt it](#why-adopt-it)
 - [hacx Studio](#hacx-studio)
+- [Teams: a self-hosted hub, published to GitHub](#teams-a-self-hosted-hub-published-to-github)
+- [Claude and ChatGPT](#claude-and-chatgpt)
 - [Getting started](#getting-started)
 - [Command overview](#command-overview)
 - [Supported languages](#supported-languages)
 - [How we measure](#how-we-measure)
+
+**Full documentation:** the [usage guide](docs/GUIDE.md) covers every feature, step by step.
 
 ---
 
@@ -145,16 +149,50 @@ A desktop app for the humans supervising agents:
 - **History timeline and churn heatmap**: which code changes most, and when.
 - **Line → change**: from any line to the change, intent and checkpoint behind it.
 - **Organization view**: every repository, branch, machine and agent on your hub, with live edit badges.
+- **Checkpoints**: the publish timeline, outside work to merge, open pull requests, and a Publish button.
+
+---
+
+## Teams: a self-hosted hub, published to GitHub
+
+`hxhub` is one small program a team runs on any machine it can reach: a spare PC, a VM, a home server. It holds the team's repositories and shows who is editing what, live. Nothing goes through a third party.
+
+```sh
+# the admin, once
+hxhub user add alice                         # prints alice's token
+hxhub serve --listen 0.0.0.0:7420            # behind HTTPS for the internet
+
+# each teammate
+hx clone https://hub.example.com/acme/app --token hxt_…
+hx pull   # …work, commit…   hx push
+```
+
+**Checkpoints** keep GitHub or GitLab as the public face of the project without push races: the hub is the only writer, and each `hx checkpoint -m "…"` publishes one clean commit, always a fast-forward, never forced. Pull requests are merged on the hub and closed for you; work that reaches GitHub another way is detected and merged, never overwritten. SSH deploy keys, pinned host keys and signed webhooks are built in.
+
+Step-by-step setup: [usage guide §10–11](docs/GUIDE.md#10-the-self-hosted-hub). Design: [CHECKPOINTS.md](docs/CHECKPOINTS.md).
+
+---
+
+## Claude and ChatGPT
+
+- **Claude Code and other coding agents:** `claude mcp add --scope user hacx -- hx mcp`, once, for every project.
+- **Claude Desktop:** a one-click extension (`.mcpb`) in each release; pick the folders to work on.
+- **claude.ai and ChatGPT:** the hub serves the same tools as a custom connector at `https://your-hub/mcp`, with OAuth sign-in. Each conversation works on its own branch; landing and publishing go through the hub's usual checks.
+
+Details: [CONNECTOR.md](docs/CONNECTOR.md).
 
 ---
 
 ## Getting started
 
-hacx is written in Rust. Build it from source:
+**Download** a build from [Releases](https://github.com/feslean/hacx/releases): the command line tools (`hx`, `hxd`, `hxhub`) for Windows, Linux and macOS, hacx Studio installers, and the Claude Desktop extension. Put `hx` on your `PATH` ([install details](docs/GUIDE.md#1-install)).
+
+**Or build from source** (Rust):
 
 ```sh
+git clone https://github.com/feslean/hacx && cd hacx
 cargo build --release
-# binaries: target/release/hx (CLI and MCP server), target/release/hxd (daemon)
+# target/release/hx (CLI and MCP server), hxd (daemon), hxhub (team hub)
 ```
 
 Use it in an existing project. There's no import step: the first command adopts the repository and its history.
@@ -216,6 +254,15 @@ hx brief --write    # writes it into CLAUDE.md
 |---|---|
 | `hx push` / `hx fetch` / `hx pull` / `hx clone` | Sync with a self-hosted `hxhub` |
 | `hx merge` / `hx pick` / `hx patch` | Structure-aware merging and portable patches |
+| `hx checkpoint -m` / `list` / `show` | Publish to GitHub or GitLab: one clean commit, never forced |
+| `hx git export` | Write hacx commits into the git repository it follows |
+
+| Agents | |
+|---|---|
+| `hx mcp` | Every command above as MCP tools (`--project DIR` for several repositories) |
+| `hx brief --write` | The project summary agents load once, into CLAUDE.md |
+
+The [usage guide](docs/GUIDE.md) covers every command and option.
 
 Every command accepts `--json` for stable, machine-readable output.
 

@@ -41,7 +41,7 @@ One git commit per checkpoint on the mapped GitHub branch (hub `main` → GitHub
 ```
 Checkpoint 12: notes panel and the release workflow
 
-- release: macOS on Intel runners (Leandro)
+- release: macOS on Intel runners (Ada)
 - hx-cli: UTF-16 decoding without chunks_exact (agent claude-3)
 …
 

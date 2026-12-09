@@ -623,7 +623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path()).unwrap();
         let d = dir.path();
-        fs::write(d.join("main.gd"), "extends Node\r\n\r\nfunc _a(ev):\r\n\tif ev == \"tickle\":\r\n\t\tprint(ev)\r\n\r\nfunc _b():\r\n\tpass\r\n").unwrap();
+        fs::write(d.join("main.gd"), "extends Node\r\n\r\nfunc _a(ev):\r\n\tif ev == \"click\":\r\n\t\tprint(ev)\r\n\r\nfunc _b():\r\n\tpass\r\n").unwrap();
         let rel = |p: &str| Ok(p.to_string());
         let script = "@@ change main.gd::_a\n<<<\n    print(ev)\n===\n    print(ev)\n    _note(ev)\n>>>\n@@ insert-after main.gd::_b\n\nfunc _note(ev):\n\tpass\n@@ create notes/k.gd\nextends RefCounted\n";
         let ops = parse(script, rel).unwrap();
@@ -632,7 +632,7 @@ mod tests {
         let main = fs::read_to_string(d.join("main.gd")).unwrap();
         assert_eq!(
             main,
-            "extends Node\r\n\r\nfunc _a(ev):\r\n\tif ev == \"tickle\":\r\n\t\tprint(ev)\r\n\t\t_note(ev)\r\n\r\nfunc _b():\r\n\tpass\r\n\r\nfunc _note(ev):\r\n\tpass\r\n"
+            "extends Node\r\n\r\nfunc _a(ev):\r\n\tif ev == \"click\":\r\n\t\tprint(ev)\r\n\t\t_note(ev)\r\n\r\nfunc _b():\r\n\tpass\r\n\r\nfunc _note(ev):\r\n\tpass\r\n"
         );
         assert_eq!(fs::read_to_string(d.join("notes/k.gd")).unwrap(), "extends RefCounted\n");
         apply(&repo, &parse("@@ create b.gd\nextends Node\npass\n", rel).unwrap()).unwrap();

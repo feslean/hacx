@@ -209,7 +209,7 @@ const NotesScript = preload(\"res://scripts/notes.gd\")\r\n\
 const KEEP := 50  # per pet\r\n\
 const WORDS := [\"a\",\r\n\
 \t\"b # not a comment\"]\r\n\
-signal tickled(times: int)\r\n\
+signal clickd(times: int)\r\n\
 @onready var _panel: Control = $Panel\r\n\
 \r\n\
 ## Called on every hand event.\r\n\
@@ -217,7 +217,7 @@ signal tickled(times: int)\r\n\
 func _hand_event(ev: String,\r\n\
 \t\tday: int) -> void:\r\n\
 \tvar n := 1\r\n\
-\tif ev == \"tickle\":\r\n\
+\tif ev == \"click\":\r\n\
 \t\tNotesScript.note(_panel, ev)\r\n\
 \t\t_bump(n)\r\n\
 \t# trailing comment\r\n\
@@ -241,7 +241,7 @@ func last():\r\n\
             "constant NotesScript 2-2",
             "constant KEEP 3-3",
             "constant WORDS 4-5",
-            "signal tickled 6-6",
+            "signal clickd 6-6",
             "variable _panel 7-7",
             "function _hand_event 11-16",
             "function _bump 19-20",
@@ -259,6 +259,6 @@ func last():\r\n\
     let calls: Vec<String> = a.calls.iter().map(|c| format!("{}:{:?}:{}", c.name, c.style, c.from.as_deref().unwrap_or("-"))).collect();
     assert!(calls.contains(&"note:Scoped:_hand_event".to_string()), "{calls:?}");
     assert!(calls.contains(&"_bump:Plain:_hand_event".to_string()), "{calls:?}");
-    assert!(!calls.iter().any(|c| c.starts_with("_hand_event:") || c.starts_with("tickled:")), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("_hand_event:") || c.starts_with("clickd:")), "{calls:?}");
     assert_eq!(a.imports, vec!["res://scripts/notes.gd".to_string()]);
 }

@@ -114,7 +114,7 @@ const RULE_WORDS: &[&str] = &["test", "translat", "i18n", "l10n", "lint", "forma
 pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
     let terms: Vec<String> = opts.terms.iter().map(|t| t.trim().to_lowercase()).filter(|t| t.len() >= 2).collect();
     if terms.is_empty() {
-        anyhow::bail!("give a few words about the task, e.g. hx explore tickle notes save");
+        anyhow::bail!("give a few words about the task, e.g. hx explore login rate limit");
     }
     let work = worktree::scan(repo, false)?;
     let mut files: Vec<File> = Vec::new();
@@ -837,14 +837,14 @@ mod tests {
         fs::create_dir_all(d.join("tests")).unwrap();
         fs::write(
             d.join("game/main.gd"),
-            "extends Node\n\nfunc _on_tickle(ev):\n\t_save_notes(ev)\n\nfunc _save_notes(ev):\n\tprint(ev)\n\nfunc _unrelated():\n\tpass\n",
+            "extends Node\n\nfunc _on_click(ev):\n\t_save_notes(ev)\n\nfunc _save_notes(ev):\n\tprint(ev)\n\nfunc _unrelated():\n\tpass\n",
         )
         .unwrap();
         fs::write(d.join("tests/test_main.gd"), "func run():\n\tassert(_save_notes != null)\n").unwrap();
-        fs::write(d.join("README.md"), "# Game\nTickle it and it keeps notes.\n").unwrap();
-        let out = explore(&repo, &ExploreOpts { terms: vec!["tickle".into(), "notes".into()], paths: vec![], budget: 4000 }).unwrap();
-        assert!(out.contains("game/main.gd:3-4 function _on_tickle"), "{out}");
-        assert!(out.contains("_save_notes") && out.contains("called from: _on_tickle:4"), "{out}");
+        fs::write(d.join("README.md"), "# Game\nClick it and it keeps notes.\n").unwrap();
+        let out = explore(&repo, &ExploreOpts { terms: vec!["click".into(), "notes".into()], paths: vec![], budget: 4000 }).unwrap();
+        assert!(out.contains("game/main.gd:3-4 function _on_click"), "{out}");
+        assert!(out.contains("_save_notes") && out.contains("called from: _on_click:4"), "{out}");
         assert!(!out.contains("_unrelated"), "{out}");
         assert!(out.contains("TESTS") && out.contains("tests/test_main.gd"), "{out}");
         assert!(out.contains("DOCS") && out.contains("README.md"), "{out}");

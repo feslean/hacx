@@ -370,16 +370,16 @@ mod tests {
         fs::write(d.join("game/project.godot"), "").unwrap();
         fs::write(
             d.join("game/main.gd"),
-            "extends Node\n# tickle docs\nconst KEEP := 20\n\nfunc _hand_event(ev: String) -> void:\n\tif ev == \"tickle\":\n\t\t_note(ev)\n\nfunc _note(ev):\n\tprint(ev)\n",
+            "extends Node\n# click docs\nconst KEEP := 20\n\nfunc _hand_event(ev: String) -> void:\n\tif ev == \"click\":\n\t\t_note(ev)\n\nfunc _note(ev):\n\tprint(ev)\n",
         )
         .unwrap();
-        fs::write(d.join("lib.rs"), "pub fn tickle() -> u8 {\n    1\n}\n").unwrap();
+        fs::write(d.join("lib.rs"), "pub fn click() -> u8 {\n    1\n}\n").unwrap();
 
-        let o = grep(&repo, &GrepOpts { pattern: "tickle".into(), max: 80, per_file: 25, ..Default::default() }).unwrap();
+        let o = grep(&repo, &GrepOpts { pattern: "click".into(), max: 80, per_file: 25, ..Default::default() }).unwrap();
         assert_eq!((o.total, o.files_matched), (3, 2));
         let text = grep_text(&o);
-        assert!(text.contains("game/main.gd (10 lines)\n  (top level)\n    2: # tickle docs\n  function _hand_event 5-7\n    6: if ev == \"tickle\":"), "{text}");
-        assert!(text.contains("lib.rs (3 lines)\n  function tickle 1-3\n    1: pub fn tickle() -> u8 {"), "{text}");
+        assert!(text.contains("game/main.gd (10 lines)\n  (top level)\n    2: # click docs\n  function _hand_event 5-7\n    6: if ev == \"click\":"), "{text}");
+        assert!(text.contains("lib.rs (3 lines)\n  function click 1-3\n    1: pub fn click() -> u8 {"), "{text}");
 
         // Scoped to a folder, whole words, capped.
         let o = grep(&repo, &GrepOpts { pattern: "ev".into(), paths: vec!["game".into()], word: true, max: 2, per_file: 25, ..Default::default() }).unwrap();
@@ -392,8 +392,8 @@ mod tests {
         assert_eq!(code_text(&c), "game/main.gd:9-10 function _note\n9 func _note(ev):\n10 \tprint(ev)");
         let t = Target::parse("game/main.gd:6", rel).unwrap();
         assert_eq!(code(&repo, &t, 1).unwrap()[0].cut, 2);
-        assert_eq!(Target::parse("tickle", rel).unwrap(), Target::Name("tickle".into()));
-        assert_eq!(code(&repo, &Target::Name("tickle".into()), 400).unwrap()[0].file, "lib.rs");
+        assert_eq!(Target::parse("click", rel).unwrap(), Target::Name("click".into()));
+        assert_eq!(code(&repo, &Target::Name("click".into()), 400).unwrap()[0].file, "lib.rs");
         assert_eq!(Target::parse("game/main.gd", rel).unwrap(), Target::File("game/main.gd".into()));
         let whole = code(&repo, &Target::File("game/main.gd".into()), 400).unwrap();
         assert_eq!(whole[0].symbol.start_line, 1);
