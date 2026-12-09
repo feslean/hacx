@@ -308,6 +308,99 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         out.push_str(&line);
     }
 
+    // 1a. WIRING, from the relation graph (the map Studio draws): every
+    // other file that imports or calls the best files, with the function and
+    // line, so the places a change must be hooked into are known up front
+    // instead of found with greps and reads.
+    {
+        let mut cache = crate::graph::AnalysisCache::new();
+        if let Ok(g) = crate::graph::build(repo, &work, &mut cache) {
+            let tops: Vec<&str> = order.iter().take(5).map(|&(fi, _)| files[fi].path.as_str()).collect();
+            let cap = budget / 6;
+            let mut sec = String::new();
+            for top in &tops {
+                // from file -> [(symbol in from, line, symbol in top)]
+                let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                const COMMON: &[&str] = &["add", "get", "set", "keys", "has", "size", "parse", "count", "rows", "load", "save", "open", "close", "new", "init", "_init", "ready", "_ready", "update", "name", "text", "value", "remove", "clear", "find", "run"];
+                let noise = |f: &str| f.split('/').any(|seg| seg.starts_with('.') || seg.starts_with("qa") || seg == "tools" || seg == "bench");
+                let edges: Vec<&crate::graph::Edge> = g
+                    .edges
+                    .iter()
+                    .filter(|e| e.to == *top && e.from != *top && !noise(&e.from))
+                    .filter(|e| !e.from_symbol.as_deref().is_some_and(|f| f.contains("_debug") || f.contains("debug_")))
+                    .filter(|e| !e.to_symbol.as_deref().is_some_and(|t| COMMON.contains(&t.rsplit(['.', ':']).next().unwrap_or(t))))
+                    .collect();
+                // A hub every script imports says nothing about where to hook in.
+                let user_files: std::collections::BTreeSet<&str> = edges.iter().map(|e| e.from.as_str()).collect();
+                if user_files.len() > 15 {
+                    sec.push_str(&format!("{top}: used by {} files (a hub; its users are not listed)
+", user_files.len()));
+                    continue;
+                }
+                for e in edges {
+                    let v = users.entry(e.from.as_str()).or_default();
+                    let at = match (&e.from_symbol, e.line) {
+                        (Some(f), Some(l)) => format!("{f}:{l}"),
+                        (Some(f), None) => f.clone(),
+                        (None, Some(l)) => format!("L{l}"),
+                        (None, None) => "import".into(),
+                    };
+                    let item = match &e.to_symbol {
+                        Some(t) => format!("{at} → {}", t.rsplit(['.', ':']).next().unwrap_or(t)),
+                        None => at,
+                    };
+                    if !v.contains(&item) {
+                        v.push(item);
+                    }
+                }
+                if users.is_empty() {
+                    continue;
+                }
+                // Code users first, tests after; most uses first.
+                let mut us: Vec<(&str, Vec<String>)> = users.into_iter().collect();
+                us.sort_by_key(|(f, v)| (is_test(f), std::cmp::Reverse(v.len())));
+                let mut block = format!("{top} is used by:\n");
+                let mut tests_shown = 0;
+                for (f, v) in us.iter().take(8) {
+                    // Each file gets its share, so one busy file can't crowd out the rest.
+                    if block.len() > cap / 4 {
+                        block.push_str("  …\n");
+                        break;
+                    }
+                    let more = if v.len() > 6 { format!(" +{}", v.len() - 6) } else { String::new() };
+                    block.push_str(&format!("  {f}{}: {}{more}\n", if is_test(f) { " (test)" } else { "" }, v[..v.len().min(6)].join(", ")));
+                    // What that test asserts about it: the lines a change to it may break.
+                    if is_test(f)
+                        && tests_shown < 3
+                        && let Some((_, tl)) = tests.iter().find(|(p, _)| p == f)
+                    {
+                        let a = test_asserts(tl, top);
+                        if !a.is_empty() {
+                            tests_shown += 1;
+                        }
+                        for l in a.iter().take(3) {
+                            block.push_str(&format!("      {}\n", clip(l, 120)));
+                        }
+                        if a.len() > 3 {
+                            block.push_str(&format!("      … {} more assert(s)\n", a.len() - 3));
+                        }
+                    }
+                }
+                if us.len() > 8 {
+                    block.push_str(&format!("  … {} more file(s)\n", us.len() - 8));
+                }
+                if sec.len() + block.len() > cap {
+                    continue;
+                }
+                sec.push_str(&block);
+            }
+            if !sec.is_empty() {
+                out.push_str("\nWIRING (from the relation graph: who imports or calls the best files, and what their tests assert about them; hook your change in the same places, and update those asserts in the same hx edit when it changes what they see)\n");
+                out.push_str(&sec);
+            }
+        }
+    }
+
     // 1b. Every use of the rarest word in the relevant files: where the
     // task's event or concept flows through the code (agents grep for it next).
     {
@@ -645,10 +738,57 @@ pub(crate) fn rules(repo: &Repo, terms: &[String], per_file: usize) -> Vec<Strin
         .collect()
 }
 
+/// `x = ...` / `var x: T = ...` / `const X = ...`: the name and the value.
+fn assigned(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim_start();
+    let t = ["var ", "let ", "const ", "local ", "static var "].iter().find_map(|k| t.strip_prefix(k)).unwrap_or(t);
+    let eq = t.find('=')?;
+    if t[eq..].starts_with("==") || (eq > 0 && matches!(t.as_bytes()[eq - 1], b'!' | b'<' | b'>' | b'=' | b':')) {
+        return None;
+    }
+    let lhs = t[..eq].split(':').next()?.trim();
+    (!lhs.is_empty() && lhs.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((lhs, &t[eq + 1..]))
+}
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+}
+
+/// The assertions a test makes on what it builds from `file`: names bound
+/// to it (`const P = preload("…/file")`), objects made from those, values
+/// read from those objects, then the assert lines that use any of them.
+/// What an agent otherwise greps for when its change alters what the test sees.
+fn test_asserts(lines: &[String], file: &str) -> Vec<String> {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let mut names: Vec<&str> = lines.iter().filter(|l| l.contains(base)).filter_map(|l| assigned(l)).map(|(n, _)| n).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    for _ in 0..2 {
+        for l in lines {
+            if let Some((n, rhs)) = assigned(l)
+                && !names.contains(&n)
+                && words(rhs).any(|w| names.contains(&w))
+            {
+                names.push(n);
+            }
+        }
+    }
+    let is_check = |t: &str| ["require(", "assert", "expect(", "check(", "_check(", "ok("].iter().any(|k| t.starts_with(k)) || t.contains(".assert");
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if is_check(t) && words(t).any(|w| names.contains(&w)) {
+            out.push(format!("L{} {}", i + 1, clip(t, 150)));
+        }
+    }
+    out
+}
+
 /// Most useful sections first, for agents that read only the top of the
 /// output: rules, the recipe, code, tests, docs, then the map.
 fn reorder(out: &str) -> String {
-    const ORDER: &[&str] = &["\nMEMORY", "\nRULES", "\nWHERE", "\nPRECEDENT", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
+    const ORDER: &[&str] = &["\nMEMORY", "\nRULES", "\nWHERE", "\nPRECEDENT", "\nWIRING", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
     let mut starts: Vec<(usize, usize)> = ORDER.iter().enumerate().filter_map(|(k, h)| out.find(h).map(|i| (i, k))).collect();
     starts.sort_unstable();
     let Some(&(first, _)) = starts.first() else { return out.to_string() };
@@ -658,6 +798,29 @@ fn reorder(out: &str) -> String {
     let body: String = parts.iter().map(|p| p.1).collect();
     let lines = out.lines().count();
     format!("{}({lines} lines, sized to be read whole: don't cut it with head)\n{body}", &out[..first])
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    #[test]
+    fn asserts_on_objects_built_from_a_file_are_found() {
+        let t: Vec<String> = [
+            "const NotesPanel = preload(\"res://scripts/notes_panel.gd\")",
+            "func run():",
+            "\tvar panel: CanvasLayer = NotesPanel.new()",
+            "\tvar texts: Array = labels.call(panel._body)",
+            "\trequire(texts.size() == 8, \"eight labels\")",
+            "\trequire(other == 1, \"unrelated\")",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let a = test_asserts(&t, "prototype/scripts/notes_panel.gd");
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].starts_with("L5 require(texts.size() == 8"), "{a:?}");
+    }
 }
 
 #[cfg(test)]

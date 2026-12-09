@@ -503,10 +503,102 @@ pub fn text(files: &[FileOut]) -> String {
     s.trim_end().to_string()
 }
 
+/// Test lines that use what an edit changed: names of the definitions it
+/// modified or removed, and the scripts it modified. An agent learns here,
+/// in the edit's own output, which tests may need the same change, instead
+/// of hunting for them with greps and reads.
+pub fn tests_touching(repo: &Repo, files: &[FileOut]) -> Vec<String> {
+    const COMMON: &[&str] = &["init", "_init", "ready", "_ready", "process", "_process", "open", "close", "update", "draw", "_draw", "main", "run", "test", "setup", "name", "data", "rows", "text", "value", "items", "load", "save"];
+    let edited: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for f in files.iter().filter(|f| !f.created) {
+        for c in f.symbols.iter().flatten() {
+            if matches!(c.status, hx_symbols::SymbolStatus::Added) {
+                continue;
+            }
+            let n = c.path.rsplit(['.', ':']).next().unwrap_or(&c.path).to_string();
+            if n.len() >= 4 && !COMMON.contains(&n.as_str()) && !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        // A script is used by name: its file name (preload/import) and class-style name.
+        let file = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+        let stem = file.split('.').next().unwrap_or("").to_string();
+        if stem.len() >= 4 && !names.contains(&file) {
+            names.push(file);
+            let class: String = stem.split('_').filter(|w| !w.is_empty()).map(|w| w[..1].to_uppercase() + &w[1..]).collect();
+            if stem.contains('_') && !names.contains(&class) {
+                names.push(class);
+            }
+        }
+    }
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let Ok(work) = crate::worktree::scan(repo, false) else { return Vec::new() };
+    let word = |line: &str, n: &str| {
+        line.match_indices(n).any(|(i, _)| {
+            let before = line[..i].chars().next_back();
+            let after = line[i + n.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    let mut out = Vec::new();
+    for path in work.keys() {
+        if !crate::explore::is_test(path) || edited.contains(&path.as_str()) || hx_symbols::language_for_path(path).is_none() || path.split('/').any(|s| s.starts_with('.')) {
+            continue;
+        }
+        let Ok(data) = crate::worktree::read_file(repo, path) else { continue };
+        if data.len() > 2_000_000 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&data);
+        let mut hits = 0;
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with('#') || t.starts_with("//") || t.starts_with("--") || t.starts_with('*') {
+                continue;
+            }
+            let used: Vec<&String> = names.iter().filter(|n| word(line, n)).collect();
+            if used.is_empty() {
+                continue;
+            }
+            hits += 1;
+            if hits <= 4 {
+                let l: String = line.trim().chars().take(110).collect();
+                out.push(format!("{path}:{} [{}] {l}", i + 1, used.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        if hits > 4 {
+            out.push(format!("{path}: … {} more line(s)", hits - 4));
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn tests_that_use_an_edited_definition_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        let d = dir.path();
+        fs::create_dir_all(d.join("tests")).unwrap();
+        fs::write(d.join("notes_panel.gd"), "func show_rows(x):\n\treturn x\n").unwrap();
+        fs::write(d.join("tests/test_panel.gd"), "const NotesPanel = preload(\"res://notes_panel.gd\")\nfunc t():\n\tassert(NotesPanel.show_rows(1) == 1)\nfunc u():\n\tpass\n").unwrap();
+        let rel = |p: &str| Ok(p.to_string());
+        let out = apply(&repo, &parse("@@ change notes_panel.gd::show_rows\n<<<\n\treturn x\n===\n\treturn x + 1\n>>>\n", rel).unwrap()).unwrap();
+        let hits = tests_touching(&repo, &out);
+        assert!(hits.iter().any(|h| h.starts_with("tests/test_panel.gd:3") && h.contains("show_rows")), "{hits:?}");
+        assert!(hits.iter().any(|h| h.starts_with("tests/test_panel.gd:1")), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.contains(":5")), "{hits:?}");
+    }
 
     #[test]
     fn change_takes_part_of_a_line_like_an_editor() {

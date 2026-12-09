@@ -30,9 +30,9 @@ For parallel work use a lane (hx_lane new) and pass its path as `workspace`; hx_
 const WORKFLOW: &str = "\
 For a coding task, use 4-5 calls in all. Each call re-reads your whole context, so fewer, bigger calls save tokens; don't explore file by file.
   1. hx_explore {terms: 6-10 words from the task}: the best-matching code with source and callers, the tests, docs, the project's RULES, MEMORY from earlier agents, and a PRECEDENT (the past change that did the same kind of thing). Follow the precedent: it shows every file such a change touches.
-  2. hx_code {targets: [FILE::NAME, ...]}: every other definition you need, in one call.
+  2. hx_code {targets: [FILE::NAME, ...]}: every other definition you need, in one call (a bare FILE: whole if short, else its outline).
   3. hx_edit {script}: every edit and new file in one call, anchored by definition name; use it instead of your editor tools. It prints the changed lines, so no diff, status or Read is needed to check them. Nothing is written unless every edit applies.
-  4. The project's own steps from RULES (shell), then hx_commit {message}, then hx_remember {text, about: [FILE::NAME]} with what the next agent should know that the code doesn't say.";
+  4. The project's own steps from RULES (shell), then hx_commit {message} (or, when nothing has to run in between, give hx_edit a `message` and it commits too: one call), then hx_remember {text, about: [FILE::NAME]} with what the next agent should know that the code doesn't say.";
 
 /// Everything the server tells the agent up front: it lands in the cached
 /// part of the prompt, the same for every agent on this repository state.
@@ -111,7 +111,7 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "hx_code",
-            description: "Source of definitions, all in ONE call: FILE::NAME, FILE:LINE or a bare NAME. Definitions already shown in this session and unchanged are named, not repeated (again: true prints them).",
+            description: "Source of definitions, all in ONE call: FILE::NAME, FILE:LINE, a bare NAME, or a FILE (whole if short, else its outline). A target that fails doesn't stop the others. Definitions already shown in this session and unchanged are named, not repeated (again: true prints them).",
             props: json!({ "targets": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME, FILE:LINE or NAME" }, "max_lines": int_("Lines per definition (default 400)"), "again": bool_("Print definitions already shown") }),
             required: &["targets"],
             argv: |a| {
@@ -128,10 +128,14 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "hx_edit",
-            description: "Every edit and new file in ONE call, all or nothing, anchored by definition name (no Read needed). Script ops: `@@ create FILE` (whole file follows); `@@ insert-after FILE::NAME`, `insert-before`, `replace`, `delete`, `@@ append FILE` (lines follow); `@@ change FILE::NAME` (or `@@ change FILE`) followed by blocks `<<<` old lines `===` new lines `>>>`, where the old text (whole lines, or part of a line as in an editor's replace) must occur once in that definition; indentation may differ. Prints the changed lines; on failure names the op to fix and shows the closest text to copy, and nothing is written.",
-            props: json!({ "script": str_("The edit script") }),
+            description: "Every edit and new file in ONE call, all or nothing, anchored by definition name (no Read needed). Script ops: `@@ create FILE` (whole file follows); `@@ insert-after FILE::NAME`, `insert-before`, `replace`, `delete`, `@@ append FILE` (lines follow); `@@ change FILE::NAME` (or `@@ change FILE`) followed by blocks `<<<` old lines `===` new lines `>>>`, where the old text (whole lines, or part of a line as in an editor's replace) must occur once in that definition; indentation may differ. Prints the changed lines; on failure names the op to fix and shows the closest text to copy, and nothing is written. With `message`, the edits are committed too, in the same call.",
+            props: json!({ "script": str_("The edit script"), "message": str_("Commit the edits with this message (same call)") }),
             required: &["script"],
-            argv: |_| vec!["edit".into()],
+            argv: |a| {
+                let mut v = vec!["edit".to_string()];
+                opt(&mut v, "-m", s(a, "message"));
+                v
+            },
         },
         Tool {
             name: "hx_grep",

@@ -155,6 +155,8 @@ pub enum Target {
     Line { file: String, line: usize },
     /// `Name` — that definition wherever it is.
     Name(String),
+    /// `file` — the whole file when it is short, else its outline.
+    File(String),
 }
 
 impl Target {
@@ -172,7 +174,7 @@ impl Target {
             return Ok(Target::Line { file: rel(f)?, line });
         }
         if s.contains(['/', '\\']) || s.rsplit_once('.').is_some_and(|(_, ext)| hx_symbols::language_for_path(&format!("x.{ext}")).is_some()) {
-            bail!("say which definition: {s}::Name, or {s}:LINE");
+            return Ok(Target::File(rel(s)?));
         }
         Ok(Target::Name(s.to_string()))
     }
@@ -214,6 +216,34 @@ pub fn code(repo: &Repo, target: &Target, max_lines: usize) -> Result<Vec<Code>>
         Ok((data, a.symbols))
     };
     match target {
+        Target::File(file) => {
+            let data = worktree::read_file(repo, file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+            let text = String::from_utf8_lossy(&data);
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() <= max_lines.max(1) {
+                return Ok(vec![Code {
+                    file: file.clone(),
+                    symbol: SymRef { kind: "file".into(), path: "(whole file)".into(), start_line: 1, end_line: lines.len() },
+                    signature: String::new(),
+                    lines: lines.iter().map(|l| l.to_string()).collect(),
+                    cut: 0,
+                }]);
+            }
+            // Too long to print whole: its outline, so the next call can name what it needs.
+            let syms = hx_symbols::analyze(file, &data).map(|a| a.symbols).unwrap_or_default();
+            let top: Vec<&Symbol> = syms
+                .iter()
+                .filter(|s| !syms.iter().any(|t| !std::ptr::eq(*s, t) && t.start_line <= s.start_line && s.end_line <= t.end_line && (t.start_line, t.end_line) != (s.start_line, s.end_line)))
+                .collect();
+            let shown: Vec<&Symbol> = if top.len() > 1 { top } else { syms.iter().collect() };
+            Ok(vec![Code {
+                file: file.clone(),
+                symbol: SymRef { kind: "outline".into(), path: format!("{} lines, over --max-lines {max_lines}: its definitions; ask hx code {file}::NAME for the ones you need", lines.len()), start_line: 1, end_line: lines.len() },
+                signature: String::new(),
+                lines: shown.iter().take(300).map(|s| format!("L{}-{} {} {}  {}", s.start_line, s.end_line, s.kind, s.path, s.signature.lines().next().unwrap_or("").trim().chars().take(90).collect::<String>())).collect(),
+                cut: shown.len().saturating_sub(300),
+            }])
+        }
         Target::Symbol { file, name } => {
             let (data, syms) = analyzed(file)?;
             let exact: Vec<&Symbol> = syms.iter().filter(|s| s.path == *name).collect();
@@ -305,6 +335,16 @@ pub fn code_text(cs: &[Code]) -> String {
         s.push_str(&format!("{} definitions match\n", cs.len()));
     }
     for c in cs {
+        if c.symbol.kind == "outline" {
+            s.push_str(&format!("{} is {}\n", c.file, c.symbol.path));
+            for l in &c.lines {
+                s.push_str(&format!("  {l}\n"));
+            }
+            if c.cut > 0 {
+                s.push_str(&format!("  … {} more\n", c.cut));
+            }
+            continue;
+        }
         s.push_str(&format!("{}:{}-{} {} {}\n", c.file, c.symbol.start_line, c.symbol.end_line, c.symbol.kind, c.symbol.path));
         for (i, l) in c.lines.iter().enumerate() {
             s.push_str(&format!("{} {l}\n", c.symbol.start_line + i));
@@ -354,7 +394,12 @@ mod tests {
         assert_eq!(code(&repo, &t, 1).unwrap()[0].cut, 2);
         assert_eq!(Target::parse("tickle", rel).unwrap(), Target::Name("tickle".into()));
         assert_eq!(code(&repo, &Target::Name("tickle".into()), 400).unwrap()[0].file, "lib.rs");
-        assert!(Target::parse("game/main.gd", rel).is_err());
+        assert_eq!(Target::parse("game/main.gd", rel).unwrap(), Target::File("game/main.gd".into()));
+        let whole = code(&repo, &Target::File("game/main.gd".into()), 400).unwrap();
+        assert_eq!(whole[0].symbol.start_line, 1);
+        assert!(code_text(&whole).contains("(whole file)"));
+        let outline = code(&repo, &Target::File("game/main.gd".into()), 2).unwrap();
+        assert!(code_text(&outline).contains("its definitions"), "{}", code_text(&outline));
         let e = code(&repo, &Target::parse("game/main.gd::note_x", rel).unwrap(), 400).unwrap_err().to_string();
         assert!(e.contains("no note_x in game/main.gd"), "{e}");
     }

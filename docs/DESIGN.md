@@ -293,6 +293,19 @@ Measured (warm runs, 3 each, cost in input-token equivalents): agents doing a fo
 | Ranked TESTS | `hx explore` TESTS matched file stems and names as substrings (`main` matched `remaining`) and listed tests in path order, so the panel tests agents then hunted for were missing. Names now match as whole identifiers, with each file's class-style name (`notes_panel` → `NotesPanel`) added and common stems (`main`, `utils`, …) dropped; tests are ranked by the rarity (idf) of the names they use, +1.5 when the test's name has a task word, ×0.4 in tooling folders, hidden folders skipped; asserting lines are sampled first |
 | `hx edit --help` | The final round's one costly follow-up run cut `hx --help` with `head -80`, missed the edit format at its end, found none under `hx edit --help` and fell back to 24 editor calls. The format, with a worked example, is now the `hx edit --help` text, and the workflow points there |
 
+**Phase 8.6** (levers from traces, and the relation graph):
+
+| Lever | What |
+|---|---|
+| Inline-sized output | Agent tools show ~30 KB of a command's output; past that it is saved to a file the agent reads back whole in an extra call (seen in 2 of 4 traced runs). Every text output now stops at a line before 28 KB (`HX_MAX_OUTPUT`, 0 = off) and says what was left out; `hx code` prints whole definitions while they fit and names the rest for one more call |
+| `hx code FILE` | A bare file is a target: printed whole when short (≤ `--max-lines`), else its outline (definitions with line ranges and signatures). A target that fails no longer fails the others; it is named at the end |
+| Edit + commit in one call | `hx edit -m MSG`, or end the script with `@@ commit` and the message lines (no shell quoting of the message). Edit scripts may be UTF-8 with or without BOM, or UTF-16 (Windows PowerShell's `Out-File`) |
+| TESTS after an edit | `hx edit` ends with the test lines that use what it changed (modified/removed definitions by name, the script's file name and class-style name; comments skipped), so tests to update are named without a search |
+| WIRING in `hx explore` | From the relation graph Studio draws: for the best files, every other file that imports or calls them (function:line → symbol), code users before tests, hubs (> 15 users) only counted, QA/tooling/debug users and generic names dropped; for tests, the asserts they make on objects built from that file (one step of assignments followed), i.e. the lines a change to it may break |
+| Edit format in `hx --help` | Every traced run spent a call on `hx edit --help`; the format now ends the main help too |
+
+Measured (first task, 3 cold runs each, input-token equivalents): before 8.6 375 k (one run left two tests failing); with the first four levers 429 k; with all of them 382 k (384 k, 382 k, 381 k), −45 % vs git's 693 k, every run updating the panel tests correctly. Requests per run fell from 17–20 to 16–17. What is left: a run costs ~80 k for the agent's fixed ~64 k setup, ~80 k for its output (the edit script and reasoning), and ~10 k per request; −60 % (≤ 277 k) needs about 7 requests, and agents still verify with reads and greps what the tools already showed. The MCP route (workflow in the server instructions, no help calls) is the next measurement.
+
 **Known gaps** (next phases):
 - Git following imports git's current branch only (other git branches are imported when checked out); a hacx branch that diverged from git needs a manual `hx merge git/<b>`; following is pull-only — hacx commits reach git with `hx git export`.
 - Hub access is all-or-nothing per user (no per-repo permissions, no orgs within a hub); tags, marks and leases are not synced through the hub (leases are shown, not enforced, across machines).

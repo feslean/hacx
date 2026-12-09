@@ -29,15 +29,18 @@ fewer, bigger calls are what saves tokens: don't explore with grep/sed/cat/head.
        PRECEDENT: the past change that did the same kind of thing, trimmed to its parts.
        Follow the precedent; it shows every file such a change has to touch.
   2. hx code <FILE::NAME> <FILE::NAME> ...   everything else you need, in ONE call
-       (also FILE:LINE or a bare NAME). hx precedent FILE::NAME for another recipe.
-  3. hx edit <<'EOF' ... EOF   ALL edits AND new files in ONE call (format: hx edit --help).
+       (also FILE:LINE, a bare NAME, or a FILE: whole if short, else its outline).
+       hx precedent FILE::NAME for another recipe.
+  3. hx edit <<'EOF' ... EOF   ALL edits AND new files in ONE call (format below).
        Use it instead of your editor/Write tools: 10 edits there are 10 calls (plus a
        Read before each); here they are one, anchored by definition name, so no Read
        is needed. Nothing is written unless every edit applies: fix the one named
        in the error and resend the same script.
   4. the project's own steps from RULES (e.g. a string extractor), then
        hx commit -m \"msg\"   (hx edit already printed every changed line: no diff,
-       status or Read needed to check it)
+       status or Read needed to check it). When nothing has to run between the edit
+       and the commit, end the edit script with `@@ commit` and the message lines:
+       edit and commit in ONE call.
   5. In the same call as the commit, leave the next agent what you learned that the
      code doesn't say (where things live, conventions, pitfalls), anchored to code:
        hx remember \"Draft notes live in notes.json under 'x'; forget clears them\" \\
@@ -67,6 +70,10 @@ Script format (stdin, or -f FILE). Ops start with `@@`; all apply or none:
   @@ delete FILE::NAME             remove that definition
   @@ change FILE::NAME             one or more blocks:  <<<  old text  ===  new text  >>>
   @@ change FILE                   the same, anywhere in the file
+  @@ commit                        last: the lines after it are the commit message
+                                   (edits and commit in one call; or hx edit -m MSG)
+Scripts may be UTF-8 (with or without BOM) or UTF-16, so on Windows PowerShell
+`$script | Out-File e.txt; hx edit -f e.txt` works as well as a bash heredoc.
 The old text of a change must occur once in that definition (or file): whole lines or
 part of one, like an editor's replace; indentation may differ. On a miss the error names
 the op and shows the closest text to copy; nothing is written. On success hx edit prints
@@ -117,7 +124,10 @@ Changing code:
 In a git repository hx follows git by itself: no import step.";
 
 #[derive(Parser)]
-#[command(name = "hx", version, about = "hacx: version control for humans and agents", before_help = AGENT_WORKFLOW, after_help = AGENT_GUIDE)]
+#[command(name = "hx", version, about = "hacx: version control for humans and agents", before_help = AGENT_WORKFLOW, after_help = format!("{AGENT_GUIDE}
+
+hx edit SCRIPT FORMAT (also: hx edit --help)
+{EDIT_FORMAT}"))]
 struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -294,6 +304,10 @@ enum Cmd {
         /// Read the script from this file instead of stdin.
         #[arg(short = 'f', long)]
         file: Option<PathBuf>,
+        /// Commit the edits with this message (also: end the script with `@@ commit`
+        /// and the message lines), so edit and commit are one call.
+        #[arg(short = 'm', long)]
+        message: Option<String>,
     },
     /// Record something the next agent should know, anchored to code:
     /// hx remember "notes are saved by the caller" --about FILE::NAME
@@ -1022,19 +1036,33 @@ fn run(cli: Cli) -> Result<()> {
             emit(json, json!({ "text": out }), || out.clone());
         }
 
-        Cmd::Edit { file } => {
+        Cmd::Edit { file, message } => {
             let repo = open()?;
-            let script = match file {
-                Some(f) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+            let bytes = match file {
+                Some(f) => std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?,
                 None => {
-                    let mut s = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-                    s
+                    let mut b = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)?;
+                    b
                 }
             };
+            let (script, in_script) = split_commit(&decode_script(bytes));
+            let message = message.or(in_script);
             let ops = hx_engine::edit::parse(&script, |p| hx_engine::repo_rel(&repo, p))?;
             let out = hx_engine::edit::apply(&repo, &ops)?;
-            emit(json, serde_json::to_value(&out)?, || hx_engine::edit::text(&out));
+            let tests = hx_engine::edit::tests_touching(&repo, &out);
+            emit(json, json!({ "files": serde_json::to_value(&out)?, "tests": tests }), || {
+                let mut t = hx_engine::edit::text(&out);
+                if !tests.is_empty() {
+                    t.push_str("\n\nTESTS that use what this edit changed (if their expectations change, fix them in your next hx edit; no search needed):\n");
+                    t.push_str(&tests.iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"));
+                }
+                t
+            });
+            if let Some(message) = message {
+                drop(repo);
+                return run(Cli { json, agent: None, cmd: Cmd::Commit { message: Some(message), intent: None, author: None, amend: false, verified_on: Vec::new() } });
+            }
         }
 
         Cmd::Remember { text, about } => {
@@ -1069,9 +1097,16 @@ fn run(cli: Cli) -> Result<()> {
             let repo = open()?;
             let mut all = Vec::new();
             hx_engine::memory::note_read(&repo, &targets);
+            // One bad target doesn't cost the others: it is named at the end.
+            let mut failed = Vec::new();
             for t in &targets {
-                let t = hx_engine::nav::Target::parse(t, |p| hx_engine::repo_rel(&repo, p))?;
-                all.extend(hx_engine::nav::code(&repo, &t, max_lines)?);
+                match hx_engine::nav::Target::parse(t, |p| hx_engine::repo_rel(&repo, p)).and_then(|t| hx_engine::nav::code(&repo, &t, max_lines)) {
+                    Ok(cs) => all.extend(cs),
+                    Err(e) => failed.push(format!("{t}: {e}")),
+                }
+            }
+            if all.is_empty() && !failed.is_empty() {
+                bail!("{}", failed.join("\n"));
             }
             // In one agent session, a definition already shown unchanged is
             // named, not printed again: it is still in the agent's context.
@@ -1082,7 +1117,29 @@ fn run(cli: Cli) -> Result<()> {
             let mut fresh = all;
             fresh.retain(|c| !shown_again.contains(&format!("{}::{}", c.file, c.symbol.path)));
             emit(json, serde_json::to_value(&fresh)?, || {
-                let mut t = hx_engine::nav::code_text(&fresh);
+                // Whole definitions while they fit what a tool shows inline;
+                // the rest by name, to ask for in a second call.
+                let budget = 26_000;
+                let mut t = String::new();
+                let mut later = Vec::new();
+                if fresh.len() > 1 {
+                    t.push_str(&format!("{} definitions\n", fresh.len()));
+                }
+                for c in &fresh {
+                    let one = hx_engine::nav::code_text(std::slice::from_ref(c));
+                    if t.len() + one.len() > budget && !t.is_empty() {
+                        later.push(format!("{}::{} (L{}-{})", c.file, c.symbol.path, c.symbol.start_line, c.symbol.end_line));
+                    } else {
+                        t.push_str(&one);
+                        t.push('\n');
+                    }
+                }
+                if !later.is_empty() {
+                    t.push_str(&format!("\n(not printed, to stay under the ~30 KB a tool shows inline; ask for them in one more hx code call: {})", later.join(", ")));
+                }
+                if !failed.is_empty() {
+                    t.push_str(&format!("\n(could not show: {})", failed.join("; ")));
+                }
                 if !shown_again.is_empty() {
                     t.push_str(&format!("\n(already shown earlier in this session and unchanged since: {}; ask with again (--again) to print them)", shown_again.join(", ")));
                 }
@@ -1396,7 +1453,59 @@ fn emit(json: bool, value: serde_json::Value, text: impl FnOnce() -> String) {
     if json {
         println!("{value}");
     } else {
-        println!("{}", text());
+        println!("{}", cap_output(text()));
     }
+}
+
+/// Agent tools show about 30 KB of a command's output inline; past that the
+/// output is saved to a file the agent then reads back whole, in an extra
+/// call. So text output stops at a line before that (HX_MAX_OUTPUT bytes,
+/// default 28000; 0 = no limit) and says what was left out.
+fn cap_output(text: String) -> String {
+    let cap = std::env::var("HX_MAX_OUTPUT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(28_000);
+    if cap == 0 || text.len() <= cap {
+        return text;
+    }
+    let cut = text.as_bytes()[..cap].iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    let left = text[cut..].lines().count();
+    format!(
+        "{}\n[… {left} more line(s), {} KB, left out: a tool shows only ~30 KB inline. Ask for less (a narrower target or path) instead of re-reading this]",
+        &text[..cut],
+        (text.len() - cut) / 1024
+    )
+}
+
+/// An edit script as a file or a pipe may hold it: UTF-8 with or without a
+/// BOM, or UTF-16 (what Windows PowerShell's `>` and Out-File write).
+fn decode_script(b: Vec<u8>) -> String {
+    let utf16 = |b: &[u8], le: bool| -> String {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b.as_slice() {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        // UTF-16LE without a BOM: ASCII text with a zero every other byte.
+        [_, 0, _, 0, ..] if b.len().is_multiple_of(2) && b.iter().skip(1).step_by(2).take(200).all(|&x| x == 0) => utf16(&b, true),
+        _ => String::from_utf8_lossy(&b).into_owned(),
+    }
+}
+
+/// `@@ commit` ends an edit script: the lines after it are the commit
+/// message, so edits and commit are one call (and no shell quoting).
+fn split_commit(script: &str) -> (String, Option<String>) {
+    let mut ops = Vec::new();
+    let mut lines = script.lines();
+    for l in lines.by_ref() {
+        if l.trim_end() == "@@ commit" || l.trim_start().starts_with("@@ commit ") {
+            let head = l.trim().trim_start_matches("@@ commit").trim().to_string();
+            let rest: Vec<&str> = lines.collect();
+            let msg = [head.as_str()].into_iter().chain(rest).collect::<Vec<_>>().join("\n").trim().to_string();
+            return (ops.join("\n"), (!msg.is_empty()).then_some(msg));
+        }
+        ops.push(l);
+    }
+    (script.to_string(), None)
 }
 
