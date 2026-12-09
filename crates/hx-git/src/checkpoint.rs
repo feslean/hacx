@@ -61,6 +61,16 @@ impl Forge {
         }
     }
 
+    /// Prefix of the hub branches holding the remote's work (`github/main`,
+    /// `gitlab/mr/3`); other servers use the target's name.
+    pub fn label(self, target: &str) -> String {
+        match self {
+            Forge::Github => "github".into(),
+            Forge::Gitlab => "gitlab".into(),
+            Forge::Other => target.to_string(),
+        }
+    }
+
     /// The HTTP user name a token is sent with.
     fn token_user(self) -> &'static str {
         match self {
@@ -125,7 +135,7 @@ pub fn check_url(url: &str) -> Result<()> {
 }
 
 /// Host and path of an https, ssh:// or scp-style (`git@host:path`) URL.
-fn split_url(url: &str) -> Option<(String, String)> {
+pub fn split_url(url: &str) -> Option<(String, String)> {
     let u = url.trim();
     if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).or_else(|| u.strip_prefix("ssh://")) {
         let (auth, path) = rest.split_once('/')?;
@@ -344,7 +354,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// Run git with credentials; errors quote git's own message only.
-fn git_auth(dir: &Path, auth: &Auth, args: &[&str]) -> Result<String> {
+pub fn git_auth(dir: &Path, auth: &Auth, args: &[&str]) -> Result<String> {
     let mut c = git(dir);
     c.args(args);
     auth.apply(&mut c);
@@ -464,7 +474,7 @@ fn read_remote(repo: &Repo, git_dir: &Path, name: &str, book: &Book, source_tip:
         }
         return Ok(Remote::Empty);
     };
-    let drift_branch = format!("{name}/{}", t.branch);
+    let drift_branch = format!("{}/{}", t.forge.unwrap_or_else(|| Forge::detect(&url)).label(name), t.branch);
     let change = match hx_for(repo, &sha)? {
         Some(c) => c,
         None => {
@@ -482,6 +492,66 @@ fn read_remote(repo: &Repo, git_dir: &Path, name: &str, book: &Book, source_tip:
         return Ok(Remote::Drift { branch: drift_branch, tip: change, imported: 0 });
     }
     Ok(Remote::Known { sha, change })
+}
+
+/// Refs on the remote matching `pattern` (e.g. `refs/pull/*/head`): (sha, ref).
+pub fn ls_remote(git_dir: &Path, url: &str, pattern: &str, auth: &Auth) -> Result<Vec<(String, String)>> {
+    ensure_git_dir(git_dir)?;
+    let out = git_auth(git_dir, auth, &["ls-remote", url, pattern])?;
+    Ok(out.lines().filter_map(|l| l.split_once('\t')).map(|(s, r)| (s.to_string(), r.to_string())).collect())
+}
+
+/// Fetch one remote ref and import it as hacx branch `branch`; returns its
+/// change. Used for pull/merge requests and for rebuilding a hub.
+pub fn import_remote_ref(repo: &Repo, git_dir: &Path, url: &str, remote: &str, branch: &str, auth: &Auth) -> Result<ObjectId> {
+    ensure_git_dir(git_dir)?;
+    check_url(url)?;
+    let hidden = format!("refs/hacx/import/{}", remote.trim_start_matches("refs/"));
+    git_auth(git_dir, auth, &["fetch", "-q", "--no-tags", url, &format!("+{remote}:{hidden}")]).with_context(|| format!("fetching {remote}"))?;
+    let imp = import_rev(repo, git_dir, &hidden, &mut |_, _| {})?;
+    let tip = imp.tip.ok_or_else(|| anyhow!("{remote} gave no commit"))?;
+    repo.write_branch(branch, tip)?;
+    Ok(tip)
+}
+
+/// Whether `change` is part of `tip`'s history.
+pub fn contains(repo: &Repo, tip: ObjectId, change: ObjectId) -> Result<bool> {
+    Ok(tip == change || sync::reachable_changes(repo, &[tip])?.contains(&change))
+}
+
+/// Rebuild a target's checkpoint record from the remote branch: every
+/// first-parent commit with a `Hacx-Checkpoint: N` trailer. The branch must
+/// have been imported already (`import_remote_ref`).
+pub fn recover_records(repo: &Repo, git_dir: &Path, remote: &str, forge: Forge, url: &str) -> Result<Vec<Record>> {
+    let hidden = format!("refs/hacx/import/{}", remote.trim_start_matches("refs/"));
+    let log = git_out(git_dir, &["log", "--first-parent", "--reverse", "--format=%H%x00%P%x00%an <%ae>%x00%at%x00%B%x1e", &hidden])?;
+    let mut out = Vec::new();
+    for entry in log.split('\x1e') {
+        let f: Vec<&str> = entry.trim_start_matches('\n').splitn(5, '\0').collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let (sha, parents, by, at, body) = (f[0], f[1], f[2], f[3], f[4]);
+        let Some(n) = body.lines().find_map(|l| l.strip_prefix("Hacx-Checkpoint:")).and_then(|v| v.trim().parse::<u64>().ok()) else { continue };
+        let Some(change) = hx_for(repo, sha)? else { continue };
+        let c = Change::load(repo, change)?;
+        let subject = body.lines().next().unwrap_or("");
+        let message = subject.split_once(": ").filter(|(h, _)| h.starts_with("Checkpoint ")).map(|(_, m)| m).unwrap_or(subject);
+        out.push(Record {
+            n,
+            change,
+            change_id: c.change_id,
+            sha: sha.to_string(),
+            parent: parents.split(' ').next().filter(|p| !p.is_empty()).map(str::to_string),
+            by: by.to_string(),
+            at: at.trim().parse().unwrap_or(0),
+            message: message.trim().to_string(),
+            changes: body.lines().filter(|l| l.starts_with("- ")).count().max(1),
+            tag: None,
+            web: web_url(url, forge, sha),
+        });
+    }
+    Ok(out)
 }
 
 /// Look at the remote without publishing: a hub runs this now and then to
@@ -656,7 +726,7 @@ pub fn publish(repo: &Repo, git_dir: &Path, opts: &Publish, auth: &Auth) -> Resu
             if let Some(p) = &parent_sha
                 && git_out(git_dir, &["merge-base", "--is-ancestor", p, &exported]).is_err()
             {
-                let branch = format!("{name}/{}", t.branch);
+                let branch = format!("{}/{}", forge.label(name), t.branch);
                 return Ok(Outcome::Drift { branch, tip: base.unwrap_or(tip), imported: 0 });
             }
             exported

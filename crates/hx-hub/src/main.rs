@@ -27,6 +27,7 @@
 //! | GET  /api/checkpoints?repo=            | the GitHub mirror, its checkpoints, drift   |
 //! | POST /api/checkpoint?repo= {message,tag?,dry_run?} | publish a checkpoint (publishers) |
 
+mod forge;
 mod live;
 mod mirror;
 
@@ -128,6 +129,23 @@ enum MirrorCmd {
     Keygen { repo: String },
     /// Check that the hub can reach the remote with its credentials.
     Test { repo: String },
+    /// Set up a push webhook (GitHub or GitLab) so the hub reacts at once instead of polling:
+    /// prints the URL path and the secret to enter there.
+    Webhook {
+        repo: String,
+        /// Make a new secret (the old one stops working).
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Give the hub a token for the GitHub/GitLab API, so it can close pull/merge requests
+    /// it published (when the mirror pushes with an SSH key or the push token can't).
+    ApiToken {
+        repo: String,
+        /// File holding the token (GitHub: pull requests write; GitLab: api scope).
+        token_file: PathBuf,
+    },
+    /// Rebuild an empty hub repository from the remote: its branch and its checkpoint record.
+    Restore { repo: String },
     /// Mirrors and their checkpoint counts.
     List,
     /// Change when automatic checkpoints happen.
@@ -443,6 +461,8 @@ async fn set_ref(State(hub): State<Arc<Hub>>, Extension(c): Extension<Caller>, Q
 // ---- serve --------------------------------------------------------------
 
 fn router(hub: Arc<Hub>) -> Router {
+    // Webhooks carry their own signature instead of a hub token.
+    let hooks = Router::new().route("/hooks/{org}/{name}", post(mirror::webhook)).layer(DefaultBodyLimit::max(25 << 20)).with_state(hub.clone());
     Router::new()
         .route("/api/whoami", get(whoami))
         .route("/api/repos", get(repos))
@@ -460,6 +480,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .layer(DefaultBodyLimit::max(1 << 30))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .with_state(hub)
+        .merge(hooks)
 }
 
 async fn serve(data: PathBuf, listen: SocketAddr, tls: Option<(PathBuf, PathBuf)>) -> Result<()> {
@@ -561,6 +582,19 @@ fn main() -> Result<()> {
                 eprintln!("then: hxhub mirror test {repo}");
             }
             MirrorCmd::Test { repo } => println!("{repo}: {}", mirror::test(&args.data, &repo)?),
+            MirrorCmd::Webhook { repo, rotate } => {
+                let secret = mirror::webhook_secret(&args.data, &repo, rotate)?;
+                println!("URL:    https://<this hub's address>/hooks/{repo}");
+                println!("Secret: {secret}");
+                eprintln!("hxhub: GitHub: Settings › Webhooks › Add webhook: that URL, content type application/json, the secret, events \"Pushes\" and \"Pull requests\".");
+                eprintln!("hxhub: GitLab: Settings › Webhooks: that URL, the secret as \"Secret token\", triggers \"Push events\" and \"Merge request events\".");
+                eprintln!("hxhub: the hub must be reachable from the service over HTTPS (serve with --tls-cert/--tls-key, or behind a proxy).");
+            }
+            MirrorCmd::ApiToken { repo, token_file } => {
+                mirror::set_api_token(&args.data, &repo, &token_file)?;
+                println!("{repo}: API token saved; published pull/merge requests will be commented on and closed");
+            }
+            MirrorCmd::Restore { repo } => println!("{}", mirror::restore(&args.data, &repo)?),
             MirrorCmd::List => {
                 for repo in mirror::mirrored(&args.data) {
                     let d = mirror::describe(&args.data, &repo)?;

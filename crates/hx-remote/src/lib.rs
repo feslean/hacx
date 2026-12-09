@@ -317,6 +317,8 @@ pub struct FetchOut {
     pub branches: BTreeMap<String, ObjectId>,
     /// Branches that moved (or are new) since the last fetch.
     pub updated: Vec<String>,
+    /// `<remote>/<branch>` copies dropped because the hub deleted the branch.
+    pub pruned: Vec<String>,
     pub objects: usize,
 }
 
@@ -345,7 +347,14 @@ pub fn fetch(repo: &Repo, remote: Remote) -> Result<FetchOut> {
         }
         branches.insert(local, *id);
     }
-    Ok(FetchOut { remote: name, branches, updated, objects })
+    let prefix = format!("{name}/");
+    let mut pruned = Vec::new();
+    for (b, _) in repo.branches()? {
+        if b.starts_with(&prefix) && !branches.contains_key(&b) && repo.delete_branch(&b)? {
+            pruned.push(b);
+        }
+    }
+    Ok(FetchOut { remote: name, branches, updated, pruned, objects })
 }
 
 #[cfg(test)]

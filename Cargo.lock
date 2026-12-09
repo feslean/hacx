@@ -1758,11 +1758,13 @@ dependencies = [
  "hx-core",
  "hx-git",
  "hx-remote",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "ureq",
 ]
 
 [[package]]

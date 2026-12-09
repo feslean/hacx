@@ -81,12 +81,16 @@ pub fn fetch(repo: &Repo, remote: Option<&str>, json: bool) -> Result<hx_remote:
     let r = pick(repo, remote)?;
     let out = hx_remote::fetch(repo, r)?;
     emit(json, serde_json::to_value(&out)?, || {
-        if out.updated.is_empty() {
+        let mut s = if out.updated.is_empty() {
             format!("{}: up to date", out.remote)
         } else {
             let names: Vec<String> = out.updated.iter().map(|b| format!("{b} {}", out.branches[b].short())).collect();
             format!("fetched {} object(s): {}", out.objects, names.join(", "))
+        };
+        if !out.pruned.is_empty() {
+            s.push_str(&format!("\nremoved (deleted on the hub): {}", out.pruned.join(", ")));
         }
+        s
     });
     Ok(out)
 }

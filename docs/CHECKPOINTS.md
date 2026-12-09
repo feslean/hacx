@@ -66,6 +66,9 @@ Hacx-Source: rpvwnynuqmunqxyzopvlrtksmwuvnoyl
 | `hx checkpoint config --url … [--branch main] [--full]` | without a hub | Where this machine publishes (by default the git remote `origin` and the current branch) |
 | `hxhub mirror add acme/app --url https://github.com/acme/app.git [--branch main] [--token-file F \| --ssh-key K] [--full] [--auto daily]` | hub admin | Connects a hub repository to a GitHub repository (deploy key, or fine-grained token with *contents: write* on that one repository) |
 | `hxhub mirror keygen acme/app` / `test acme/app` | hub admin | Make an SSH deploy key and print the public half to register; check access (§8) |
+| `hxhub mirror webhook acme/app [--rotate]` | hub admin | Print the webhook URL path (`/hooks/acme/app`) and secret to enter on GitHub/GitLab, so the hub reacts at once instead of at the next poll (§5) |
+| `hxhub mirror api-token acme/app FILE` | hub admin | A token for the GitHub/GitLab API, so the hub can comment on and close the pull/merge requests it published (§5) |
+| `hxhub mirror restore acme/app` | hub admin | Rebuild an empty hub repository from the remote: the branch and the checkpoint record (§9) |
 | `hxhub mirror set acme/app --auto daily` / `list` / `rm` | hub admin | Optional automatic checkpoint (`daily`, `hourly`, or `off`), published only when the branch moved |
 | `hxhub user add NAME --publisher` / `hxhub user publisher NAME on\|off` | hub admin | Who may publish. Everyone else can still push, pull and preview. |
 
@@ -77,7 +80,7 @@ In Studio: a **Checkpoints** timeline per branch, a **Publish checkpoint** butto
 
 Branch rules should stop direct pushes, but work still reaches GitHub another way: a pull request merged in the web UI, a Dependabot update, an edit in the browser.
 
-1. The hub looks at the GitHub branch every 5 minutes (`HXHUB_MIRROR_POLL` seconds), and again before every checkpoint.
+1. The hub looks at the GitHub branch every 5 minutes (`HXHUB_MIRROR_POLL` seconds), right away when a webhook says something happened, and again before every checkpoint.
 2. New commits not made by the hub are imported into the hub as branch `github/main`, with authors and messages kept.
 3. Studio and `hx checkpoint list` say so, and a refused `hx checkpoint` prints the command: `hx merge origin/github/main` (clients see the hub's branch under their remote's name; it is fetched for them).
 4. Someone merges it, with the usual per-function merge, and pushes to the hub.
@@ -85,7 +88,17 @@ Branch rules should stop direct pushes, but work still reaches GitHub another wa
 
 Until it is merged, checkpoints for that branch are refused with that message. No force pushes, ever.
 
-**Pull requests from outsiders** merged on GitHub arrive the same way, as drift. *Not implemented yet:* fetching open PRs as `github/pr/<n>` so they can be merged on the hub first, then commenting on and closing them after the checkpoint that contains them (with squashed history GitHub cannot detect that merge by itself).
+**Pull requests (GitHub) and merge requests (GitLab) from outsiders** are merged on the hub, not on the service:
+
+1. The hub lists the open requests through the service's API (public repositories need no token) at every look, and imports each one's head as a hub branch: `github/pr/<n>` or `gitlab/mr/<n>` (clients see `origin/github/pr/<n>`). A request that gets new commits is imported again; one closed on the service has its branch removed (and `hx fetch` removes the client's copy).
+2. `hx checkpoint list` and Studio show them with the command to merge each: `hx merge origin/github/pr/12`.
+3. After the next checkpoint, every request whose head it contains was merged. With squashed history the service can't see that, so the hub comments on the request with the checkpoint (and its link) and closes it. That needs an API token: the HTTPS push token, or one given with `hxhub mirror api-token` (GitHub: *Pull requests: write*; GitLab: *api* scope). Without one, the request is marked "published in #n: close it by hand".
+
+A request merged on the service directly arrives as drift like any other outside commit.
+
+**Webhooks** (`hxhub mirror webhook acme/app`) make the hub react within seconds to pushes and requests. The endpoint `/hooks/<org>/<repo>` takes no hub token; each delivery must prove it knows the mirror's secret: GitHub's `X-Hub-Signature-256` HMAC of the body, checked in constant time, or GitLab's `X-Gitlab-Token`. A valid delivery only makes the hub look sooner; it never publishes or changes anything by itself. Polling continues as a fallback. The hub must be reachable from the service over HTTPS.
+
+**Automatic checkpoints** (`hxhub mirror set acme/app --auto hourly|daily`) publish "Automatic checkpoint" when the branch moved since the last checkpoint and that one is at least an hour (a day) old.
 
 ## 6. Without a hub (one person, like this repository today)
 
@@ -136,9 +149,11 @@ Implemented (December 2026):
 | Checkpoint export (squashed or full), record book, lock, drift detection and import, tags, GitHub/GitLab links and tokens, SSH options, URL checks, redaction | `crates/hx-git/src/checkpoint.rs` |
 | Choosing hub or local publishing, local previews, client side of the hub API | `crates/hx-remote/src/checkpoint.rs` |
 | `hx checkpoint` and its `list`, `show`, `config` | `crates/hx-cli/src/checkpoint.rs` |
-| Mirrors, deploy-key generation, host-key pinning, `mirror test`, publisher role, `GET /api/checkpoints`, `POST /api/checkpoint`, the watcher and automatic checkpoints | `crates/hx-hub/src/mirror.rs` |
+| Mirrors, deploy-key generation, host-key pinning, `mirror test`, webhooks, pull/merge requests, restore, publisher role, `GET /api/checkpoints`, `POST /api/checkpoint`, the watcher and automatic checkpoints | `crates/hx-hub/src/mirror.rs` |
 | History › Checkpoints in Studio (through hxd's `/api/checkpoint(s)`) | `studio/src/components/CheckpointsView.tsx` |
 
-Tests: `crates/hx-git/tests/checkpoint.rs` (append-only history, nothing new, tags, a direct push to the remote being detected and merged rather than overwritten, the publish lock, adopting a branch already exported in full, full-history mode).
+Tests: `crates/hx-git/tests/checkpoint.rs` (append-only history, nothing new, tags, a direct push to the remote being detected and merged rather than overwritten, the publish lock, adopting a branch already exported in full, full-history mode), unit tests for links, URL checks, redaction, webhook signatures, API endpoints and when automatic checkpoints are due. End to end (by hand, against a stand-in API with `HXHUB_API_BASE`): GitHub pull requests and GitLab merge requests imported through a webhook, merged, published, commented on and closed; marked when there is no token; removed when closed elsewhere; automatic checkpoints; restoring a hub.
 
-Not done yet: open pull requests fetched as `github/pr/<n>` and closed after publishing (§5), GitHub webhooks instead of polling, and rebuilding a hub from a full-history mirror.
+**Rebuilding a hub from the remote:** `hxhub mirror add` on a new hub, then `hxhub mirror restore`. It imports the published branch and recovers the checkpoint record from the commits' `Hacx-Checkpoint` trailers, so numbering continues. With squashed history the hub gets one change per checkpoint (the work in between was never published); with full history it gets every change, but checkpoint numbers restart at 1 since full-history commits carry no checkpoint trailer. Tags are not recovered into the record.
+
+Testing knobs: `HXHUB_MIRROR_POLL` (seconds between looks), `HXHUB_AUTO_EVERY` (seconds, instead of hourly/daily), `HXHUB_API_BASE` (a stand-in for the GitHub/GitLab API).

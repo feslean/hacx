@@ -73,6 +73,29 @@ export default function CheckpointsView({ client, revision, onState }: { client:
         </div>
       )}
 
+      {(state?.requests?.length ?? 0) > 0 && (
+        <div className="cp-requests">
+          <div className="cp-requests-h">
+            Open pull/merge requests
+            <span className="faint">
+              {state?.closes_requests ? " · merge one and publish; the hub then closes it" : " · merge one and publish, then close it there"}
+            </span>
+          </div>
+          {state!.requests!.map((r) => (
+            <div key={r.n} className="cp-request">
+              <a href={r.url} target="_blank" rel="noreferrer" className="mono">#{r.n}</a>
+              <span className="msg">{r.title}</span>
+              <span className="faint">{r.author}</span>
+              {r.merged_in ? (
+                <span className="tagchip">published in #{r.merged_in}: close it by hand</span>
+              ) : (
+                <code className="cmd">hx merge {r.branch}</code>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="new-tag cp-publish">
         <input
           placeholder={canPublish ? "What this checkpoint is" : "You may not publish on this hub (preview only)"}

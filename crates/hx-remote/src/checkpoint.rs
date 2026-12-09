@@ -112,8 +112,21 @@ pub fn list(repo: &Repo, name: &str) -> Result<Value> {
         Via::Hub(hub) => {
             let mut v = hub.checkpoints()?;
             v["via"] = json!(hub.remote.display_url());
+            let has_requests = v["requests"].as_array().is_some_and(|a| !a.is_empty());
             if v["drift"].is_object() {
                 local_drift(repo, &hub, &mut v["drift"]);
+            } else if has_requests {
+                // So the suggested `hx merge <remote>/…` works right away.
+                let _ = crate::fetch(repo, hub.remote.clone());
+            }
+            // Pull/merge requests live on hub branches: here `<remote>/<branch>`.
+            let name = hub.remote.name.clone();
+            if let Some(reqs) = v["requests"].as_array_mut() {
+                for r in reqs {
+                    if let Some(b) = r["branch"].as_str() {
+                        r["branch"] = json!(format!("{name}/{b}"));
+                    }
+                }
             }
             Ok(v)
         }

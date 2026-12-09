@@ -163,6 +163,21 @@ export interface Checkpoints {
   drift?: { branch: string; imported: number } | null;
   /** Whether you may publish (hub only). */
   publisher?: boolean;
+  /** Open pull/merge requests the hub follows, each on a branch to merge. */
+  requests?: CheckpointRequest[];
+  /** Whether the hub closes requests it published (it has an API token). */
+  closes_requests?: boolean;
+}
+
+export interface CheckpointRequest {
+  n: number;
+  title: string;
+  author: string;
+  url: string;
+  /** Branch to merge, e.g. origin/github/pr/12. */
+  branch: string;
+  /** Published in this checkpoint but not closed (no API token). */
+  merged_in?: number;
 }
 
 export type CheckpointOut =

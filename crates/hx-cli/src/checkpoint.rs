@@ -104,6 +104,24 @@ pub fn list(repo: &Repo, target: &str, json: bool) -> Result<()> {
         if let Some(d) = v["drift"].as_object() {
             s.push_str(&format!("\nGitHub has work not merged yet: hx merge {}", d.get("branch").and_then(Value::as_str).unwrap_or("github/main")));
         }
+        let reqs = v["requests"].as_array().cloned().unwrap_or_default();
+        if !reqs.is_empty() {
+            s.push_str(if v["closes_requests"] == true {
+                "\nopen pull/merge requests (merge one and checkpoint; the hub then closes it):"
+            } else {
+                "\nopen pull/merge requests (merge one and checkpoint, then close it there; or give the hub an API token: hxhub mirror api-token):"
+            });
+            for r in &reqs {
+                let merged = r["merged_in"].as_u64().map(|n| format!("  [published in #{n}; close it by hand]")).unwrap_or_default();
+                s.push_str(&format!(
+                    "\n  #{} {} ({})  hx merge {}{merged}",
+                    r["n"],
+                    r["title"].as_str().unwrap_or(""),
+                    r["author"].as_str().unwrap_or(""),
+                    r["branch"].as_str().unwrap_or("")
+                ));
+            }
+        }
         if recs.is_empty() {
             s.push_str("\nno checkpoints yet");
         }
