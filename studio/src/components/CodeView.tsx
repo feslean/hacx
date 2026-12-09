@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { monaco, languageFor } from "../monaco";
-import { symbolClass, type Client, type FileNode, type Graph } from "../api";
+import { authorName, symbolClass, type Client, type FileNode, type Graph } from "../api";
+import { diffLines, mapLine, type Hunk } from "../lineDiff";
 import type { Nav } from "../App";
 import Banner from "./Banner";
 import OriginPanel from "./OriginPanel";
@@ -16,6 +17,10 @@ interface Props {
   /** Bumps on every live event; re-fetch when our file was edited. */
   revision: number;
   liveAt?: number;
+  /** Agent behind the last live edit of this file, if known. */
+  liveAgent?: string;
+  /** HEAD change id: the base for the uncommitted-change marks. */
+  head?: string | null;
   onNavigate: (n: Nav) => void;
   onClearSymbol: () => void;
   /** In a side-by-side pair: close this pane. */
@@ -23,24 +28,51 @@ interface Props {
   side?: "caller" | "callee";
 }
 
-/** Lines of `next` that differ from `prev` (cheap positional compare + tail anchoring). */
-function changedLines(prev: string, next: string): number[] {
-  const a = prev.split("\n");
-  const b = next.split("\n");
-  let head = 0;
-  while (head < a.length && head < b.length && a[head] === b[head]) head++;
-  let ta = a.length - 1;
-  let tb = b.length - 1;
-  while (ta >= head && tb >= head && a[ta] === b[tb]) {
-    ta--;
-    tb--;
-  }
-  const out: number[] = [];
-  for (let i = head; i <= tb; i++) out.push(i + 1);
-  return out;
+/** Live edits stay marked this long (matches the live feed). */
+const RECENT_MS = 5 * 60_000;
+
+interface RecentMark {
+  line: number;
+  at: number;
+  by?: string;
+  /** Lines were removed just below this one. */
+  del?: boolean;
 }
 
-export default function CodeView({ client, nav, file, graph, revision, liveAt, onNavigate, onClearSymbol, onClose, side }: Props) {
+/** Recent live edits per file, kept across visits; `text` is what the marks' lines refer to. */
+const recentStore = new Map<string, { text: string; marks: RecentMark[] }>();
+
+/** Carry a file's recent marks onto `next`; with `by`, mark what changed as a new edit. */
+function noteRecent(path: string, next: string, edit?: { prev: string; by?: string }) {
+  const s = recentStore.get(path);
+  const prev = edit?.prev ?? s?.text;
+  if (prev === undefined || prev === next) return;
+  const hunks = diffLines(prev.split("\n"), next.split("\n"));
+  const at = Date.now();
+  const marks = (s?.marks ?? []).flatMap((m) => {
+    const l = mapLine(hunks, m.line);
+    return l === null || at - m.at > RECENT_MS ? [] : [{ ...m, line: l }];
+  });
+  if (edit) {
+    for (const h of hunks) {
+      if (h.bEnd > h.bStart) for (let i = h.bStart; i < h.bEnd; i++) marks.push({ line: i + 1, at, by: edit.by });
+      else marks.push({ line: Math.max(1, h.bStart), at, by: edit.by, del: true });
+    }
+  }
+  recentStore.set(path, { text: next, marks });
+}
+
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+const fence = (lines: string[]) => "```\n" + (lines.length > 14 ? [...lines.slice(0, 14), "…"] : lines).join("\n") + "\n```";
+
+export default function CodeView({ client, nav, file, graph, revision, liveAt, liveAgent, head, onNavigate, onClearSymbol, onClose, side }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const text = useRef<string>("");
@@ -50,9 +82,21 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
   const condDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const ageDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const markDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const dirtyDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const lastDecor = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  // The file at HEAD (null: not in HEAD), for the uncommitted-change marks.
+  const [base, setBase] = useState<{ path: string; text: string | null } | null>(null);
+  const [hunks, setHunks] = useState<Hunk[]>([]);
+  const [showDiff, setShowDiff] = useState(false);
+  // Bumps whenever the editor's text changes (load, live edit, typing).
+  const [textRev, setTextRev] = useState(0);
+  const typing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [lastChange, setLastChange] = useState<{ summary: string; author: string; timestamp: number; lines: number[]; tip: string } | null>(null);
   // Hash of the file as loaded/saved: saves refuse if it changed on disk since.
   const hash = useRef<string>("");
   const path = useRef(nav.path);
+  // Path whose text is in the editor right now.
+  const shown = useRef<string | null>(null);
   path.current = nav.path;
   const saveRef = useRef<() => void>(() => {});
   const [editing, setEditing] = useState(false);
@@ -88,7 +132,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       scrollBeyondLastLine: false,
       renderLineHighlight: "all",
       glyphMargin: false,
-      lineDecorationsWidth: 10,
+      lineDecorationsWidth: 14,
       smoothScrolling: true,
       stickyScroll: { enabled: true },
     });
@@ -103,15 +147,20 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
     ed.onDidChangeModelContent(() => {
       const v = ed.getModel()?.getValue();
       setDirty(v !== undefined && v !== text.current);
+      clearTimeout(typing.current);
+      typing.current = setTimeout(() => setTextRev((n) => n + 1), 250);
     });
     ageDecor.current = ed.createDecorationsCollection();
     markDecor.current = ed.createDecorationsCollection();
+    dirtyDecor.current = ed.createDecorationsCollection();
+    lastDecor.current = ed.createDecorationsCollection();
     symDecor.current = ed.createDecorationsCollection();
     liveDecor.current = ed.createDecorationsCollection();
     selDecor.current = ed.createDecorationsCollection();
     condDecor.current = ed.createDecorationsCollection();
     editor.current = ed;
     return () => {
+      clearTimeout(typing.current);
       ed.getModel()?.dispose();
       ed.dispose();
       editor.current = null;
@@ -137,7 +186,10 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
         const old = editor.current.getModel();
         editor.current.setModel(monaco.editor.createModel(t, languageFor(nav.path)));
         old?.dispose();
+        shown.current = nav.path;
+        noteRecent(nav.path, t);
         setLoaded((n) => n + 1);
+        setTextRev((n) => n + 1);
       })
       .catch((e) => !cancelled && setError(String(e)));
     return () => {
@@ -159,22 +211,159 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
         setStale(true);
         return;
       }
-      const lines = changedLines(text.current, r.text);
+      noteRecent(nav.path, r.text, { prev: text.current, by: liveAgent });
       text.current = r.text;
       hash.current = r.hash;
       const view = ed.saveViewState();
       model.setValue(r.text);
       if (view) ed.restoreViewState(view);
-      liveDecor.current?.set(
-        lines.map((l) => ({ range: new monaco.Range(l, 1, l, 1), options: { isWholeLine: true, className: "live-line" } })),
-      );
-      setTimeout(() => liveDecor.current?.clear(), 2500);
+      setTextRev((n) => n + 1);
     });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revision]);
+
+  // The file as HEAD has it; again whenever HEAD moves (a commit clears the marks).
+  useEffect(() => {
+    let cancelled = false;
+    client
+      .file(nav.path, "@")
+      .then((r) => !cancelled && setBase({ path: nav.path, text: r.binary ? null : (r.text ?? null) }))
+      .catch(() => !cancelled && setBase({ path: nav.path, text: null }));
+    return () => {
+      cancelled = true;
+    };
+  }, [client, nav.path, head]);
+
+  // Uncommitted changes: gutter, ruler and minimap marks against HEAD.
+  useEffect(() => {
+    const model = editor.current?.getModel();
+    if (!model || binary || !base || base.path !== path.current || shown.current !== base.path) {
+      dirtyDecor.current?.clear();
+      setHunks([]);
+      return;
+    }
+    const old = (base.text ?? "").split("\n");
+    const cur = model.getValue().split("\n");
+    const hs = base.text === null ? [{ aStart: 0, aEnd: 0, bStart: 0, bEnd: cur.length }] : diffLines(old, cur);
+    const decos: monaco.editor.IModelDeltaDecoration[] = [];
+    const mark = (kind: "add" | "mod" | "del", from: number, to: number, hover: string, color: string) =>
+      decos.push({
+        range: new monaco.Range(from, 1, to, 1),
+        options: {
+          isWholeLine: true,
+          linesDecorationsClassName: `dd dd-${kind}`,
+          linesDecorationsTooltip: hover,
+          overviewRuler: { color, position: monaco.editor.OverviewRulerLane.Left },
+          minimap: { color, position: monaco.editor.MinimapPosition.Gutter },
+        },
+      });
+    for (const h of hs) {
+      const was = old.slice(h.aStart, h.aEnd);
+      if (h.bEnd === h.bStart) {
+        const at = Math.max(1, h.bStart);
+        decos.push({
+          range: new monaco.Range(at, 1, at, 1),
+          options: {
+            isWholeLine: true,
+            linesDecorationsClassName: `dd dd-del${h.bStart === 0 ? " top" : ""}`,
+            hoverMessage: { value: `**${was.length} line(s) removed** since HEAD:\n\n${fence(was)}` },
+            overviewRuler: { color: "#f87171", position: monaco.editor.OverviewRulerLane.Left },
+            minimap: { color: "#f87171", position: monaco.editor.MinimapPosition.Gutter },
+          },
+        });
+      } else if (h.aEnd === h.aStart) {
+        mark("add", h.bStart + 1, h.bEnd, base.text === null ? "New file: not in HEAD" : "Added since HEAD", "#4ade80");
+      } else {
+        mark("mod", h.bStart + 1, h.bEnd, `Changed since HEAD (${was.length} line(s) before)`, "#fbbf24");
+        decos.push({ range: new monaco.Range(h.bStart + 1, 1, h.bStart + 1, 1), options: { hoverMessage: { value: `**HEAD had:**\n\n${fence(was)}` } } });
+      }
+    }
+    dirtyDecor.current?.set(decos);
+    setHunks(hs);
+  }, [base, textRev, binary]);
+
+  // Recent live edits: tinted lines fading over five minutes, with who and when.
+  const tick = Math.floor(now / 5000);
+  const recent = recentStore.get(nav.path)?.marks.filter((m) => now - m.at < RECENT_MS) ?? [];
+  const newest = recent.reduce<RecentMark | null>((a, m) => (!a || m.at > a.at ? m : a), null);
+  useEffect(() => {
+    const t = Date.now();
+    const marks = recentStore.get(nav.path)?.marks.filter((m) => t - m.at < RECENT_MS) ?? [];
+    liveDecor.current?.set(
+      marks.map((m) => {
+        const age = t - m.at;
+        const cls = age < 10_000 ? "live-line" : age < 60_000 ? "recent-1" : "recent-2";
+        return {
+          range: new monaco.Range(m.line, 1, m.line, 1),
+          options: {
+            isWholeLine: true,
+            className: m.del ? `${cls} recent-del` : cls,
+            hoverMessage: { value: `${m.del ? "lines removed below" : "edited"} live ${ago(age)}${m.by ? ` by **${m.by}**` : ""}` },
+            overviewRuler: { color: "#fb923c", position: monaco.editor.OverviewRulerLane.Center },
+          },
+        };
+      }),
+    );
+  }, [nav.path, textRev, tick]);
+
+  // The newest commit that wrote lines of this file, marked in the gutter.
+  useEffect(() => {
+    let cancelled = false;
+    client
+      .origin(nav.path)
+      .then((o) => {
+        if (cancelled) return;
+        let id: string | null = null;
+        for (const l of o.lines) if (l.change && (!id || o.changes[l.change].timestamp > o.changes[id].timestamp)) id = l.change;
+        if (!id) {
+          setLastChange(null);
+          return;
+        }
+        const c = o.changes[id];
+        const lines = o.lines.filter((l) => l.change === id);
+        const tip = `Last change to this file: ${c.summary} · ${authorName(c.author)} · ${new Date(c.timestamp * 1000).toISOString().slice(0, 16).replace("T", " ")}`;
+        setLastChange({ summary: c.summary, author: c.author, timestamp: c.timestamp, lines: lines.map((l) => l.line), tip });
+      })
+      .catch(() => !cancelled && setLastChange(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [client, nav.path, head, loaded, revision]);
+  // Its lines are marked only while the file has no uncommitted change (and the heat lens is off).
+  useEffect(() => {
+    if (!lastChange || hunks.length || heatOn) {
+      lastDecor.current?.clear();
+      return;
+    }
+    lastDecor.current?.set(
+      lastChange.lines.map((l) => ({
+        range: new monaco.Range(l, 1, l, 1),
+        options: { linesDecorationsClassName: "dd dd-last", linesDecorationsTooltip: lastChange.tip, overviewRuler: { color: "#a78bfa", position: monaco.editor.OverviewRulerLane.Left } },
+      })),
+    );
+  }, [lastChange, hunks.length, heatOn]);
+
+  /** Move to the next (1) or previous (-1) uncommitted change, wrapping around. */
+  const jump = (dir: 1 | -1) => {
+    const ed = editor.current;
+    if (!ed || !hunks.length) return;
+    const starts = hunks.map((h) => Math.max(1, h.bStart + 1));
+    const cur = ed.getPosition()?.lineNumber ?? 0;
+    const to = dir > 0 ? (starts.find((l) => l > cur) ?? starts[0]) : ([...starts].reverse().find((l) => l < cur) ?? starts[starts.length - 1]);
+    ed.setPosition({ lineNumber: to, column: 1 });
+    ed.revealLineInCenter(to, monaco.editor.ScrollType.Smooth);
+  };
+  const reveal = (line: number) => {
+    const ed = editor.current;
+    if (!ed) return;
+    ed.setPosition({ lineNumber: line, column: 1 });
+    ed.revealLineInCenter(line, monaco.editor.ScrollType.Smooth);
+  };
+  const added = hunks.reduce((n, h) => n + (h.bEnd - h.bStart), 0);
+  const removed = base?.text == null ? 0 : hunks.reduce((n, h) => n + (h.aEnd - h.aStart), 0);
 
   // Editing: read-only unless switched on.
   useEffect(() => {
@@ -193,6 +382,7 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
       setDirty(false);
       setStale(false);
       setSaveMsg("saved");
+      setTextRev((n) => n + 1);
       setTimeout(() => setSaveMsg(null), 2000);
     } catch (e) {
       const m = String(e).replace(/^Error: /, "");
@@ -385,6 +575,27 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
             ⚙ {regions.profile}: {regions.inactive.length} line(s) out · {regions.regions.filter((r) => r.active === null).length} unknown
           </span>
         )}
+        {hunks.length > 0 ? (
+          <span className="chg-sum">
+            <button className="btn small" onClick={() => setShowDiff(true)} title="Show this file's uncommitted diff against HEAD">
+              {base?.text == null ? "new file" : "uncommitted"} <span className="good">+{added}</span> {removed > 0 && <span className="bad">−{removed}</span>}
+            </button>
+            <button className="btn small" onClick={() => jump(-1)} title="Previous change">▲</button>
+            <button className="btn small" onClick={() => jump(1)} title="Next change">▼</button>
+          </span>
+        ) : (
+          lastChange && (
+            <span className="last-chg" title={`Lines written by the newest change to this file are marked in violet${heatOn ? " (hidden while the heat lens is on)" : ""}`}>
+              last: {lastChange.summary} · {authorName(lastChange.author)} · {ago(now - lastChange.timestamp * 1000)}
+            </span>
+          )
+        )}
+        {newest && (
+          <button className="btn small live-chip" onClick={() => reveal(newest.line)} title="Jump to the latest live edit">
+            ⚡ {recent.length} line(s) edited live · {ago(now - newest.at)}
+            {newest.by ? ` · ${newest.by}` : ""}
+          </button>
+        )}
         {editors.length > 0 && (
           <span className="ed-badges">
             {editors.map((e) => (
@@ -430,10 +641,68 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, o
         )}
         <div ref={box} className="editor" />
       </div>
+      {showDiff && base && (
+        <HeadDiff path={nav.path} base={base.text ?? ""} ours={editor.current?.getModel()?.getValue() ?? text.current} onClose={() => setShowDiff(false)} />
+      )}
       {liveCopy && <LiveCopy client={client} path={nav.path} editor={liveCopy} ours={editor.current?.getModel()?.getValue() ?? text.current} onClose={() => setLiveCopy(null)} />}
       {originLine !== null && (
         <OriginPanel client={client} path={nav.path} line={originLine} symbols={file?.symbols ?? []} onClose={() => setOriginLine(null)} onNavigate={onNavigate} />
       )}
+    </div>
+  );
+}
+
+/** This file's uncommitted diff against HEAD, inline or side by side. */
+function HeadDiff({ path, base, ours, onClose }: { path: string; base: string; ours: string; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [split, setSplit] = useState(false);
+  const diff = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
+  useEffect(() => {
+    if (!box.current) return;
+    const lang = languageFor(path);
+    const d = monaco.editor.createDiffEditor(box.current, {
+      theme: "hacx",
+      readOnly: true,
+      originalEditable: false,
+      automaticLayout: true,
+      renderSideBySide: false,
+      fontFamily: "JetBrains Mono, Cascadia Code, Consolas, monospace",
+      fontSize: 13,
+      minimap: { enabled: false },
+      scrollBeyondLastLine: false,
+      hideUnchangedRegions: { enabled: true },
+    });
+    d.setModel({ original: monaco.editor.createModel(base, lang), modified: monaco.editor.createModel(ours, lang) });
+    diff.current = d;
+    return () => {
+      const m = d.getModel();
+      d.dispose();
+      m?.original.dispose();
+      m?.modified.dispose();
+      diff.current = null;
+    };
+  }, [path, base, ours]);
+  useEffect(() => diff.current?.updateOptions({ renderSideBySide: split }), [split]);
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onClose]);
+  return (
+    <div className="live-copy" onClick={onClose}>
+      <div className="live-copy-card" onClick={(e) => e.stopPropagation()}>
+        <div className="live-copy-head">
+          <span>HEAD</span>
+          <span className="faint">vs</span>
+          <span>working copy</span>
+          <span className="faint">{path}</span>
+          <button className={`btn small ${split ? "on" : ""}`} style={{ marginLeft: "auto" }} onClick={() => setSplit((v) => !v)}>
+            {split ? "Inline" : "Side by side"}
+          </button>
+          <button className="btn small" onClick={onClose}>Close</button>
+        </div>
+        <div ref={box} className="live-copy-diff" />
+      </div>
     </div>
   );
 }

@@ -265,6 +265,8 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
                       graph={graph}
                       revision={revision}
                       liveAt={liveEdits.get(n.path)}
+                      liveAgent={localEdits.get(n.path)?.agent}
+                      head={info?.head}
                       onNavigate={navigate}
                       onClearSymbol={() => setNav(i === 0 ? { path: nav.path, line: nav.line, pair: nav.pair } : { ...nav, pair: { path: nav.pair!.path } })}
                       onClose={() => setNav(i === 0 ? nav.pair! : { ...nav, pair: undefined })}
@@ -273,7 +275,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
                   ))}
                 </div>
               ) : (
-                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} />
+                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} liveAgent={localEdits.get(nav.path)?.agent} head={info?.head} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} />
               )
             ) : (
               <div className="empty">Pick a file on the left or on the map.</div>

@@ -161,6 +161,21 @@ input { font: inherit; }
 .gut-type { border-left: 3px solid var(--c-type); margin-left: 3px; }
 .gut-macro { border-left: 3px solid var(--c-macro); margin-left: 3px; }
 .live-line { background: color-mix(in srgb, var(--c-live) 22%, transparent); }
+.recent-1 { background: color-mix(in srgb, var(--c-live) 11%, transparent); }
+.recent-2 { background: color-mix(in srgb, var(--c-live) 5%, transparent); }
+.recent-del { box-shadow: inset 0 -2px 0 color-mix(in srgb, #f87171 70%, transparent); }
+/* change marks against HEAD (right edge of the decorations gutter) */
+.dd { width: 4px !important; margin-left: 10px; }
+.dd-add { background: var(--c-added); }
+.dd-mod { background: var(--c-modified); }
+.dd-last { background: color-mix(in srgb, #a78bfa 75%, transparent); }
+.dd-del { width: 0 !important; height: 0 !important; margin-top: 16px; border-left: 6px solid #f87171; border-top: 4px solid transparent; border-bottom: 4px solid transparent; background: none; }
+.dd-del.top { margin-top: -4px; }
+.chg-sum { display: inline-flex; gap: 4px; align-items: center; }
+.chg-sum .good { color: var(--c-added); }
+.chg-sum .bad { color: #f87171; }
+.last-chg { font-size: 11.5px; color: #c4b5fd; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-chip { color: var(--c-live); border-color: color-mix(in srgb, var(--c-live) 50%, transparent); }
 .origin-line { background: color-mix(in srgb, var(--c-call) 14%, transparent); }
 
 /* ---- origin drawer ----------------------------------------------------- */
