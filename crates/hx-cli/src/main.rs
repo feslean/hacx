@@ -4,6 +4,7 @@
 //! default output is compact text meant to be cheap in tokens.
 
 mod agent;
+mod checkpoint;
 mod human;
 mod mcp;
 mod online;
@@ -378,6 +379,25 @@ enum Cmd {
         #[arg(long, short)]
         branch: Option<String>,
     },
+    /// Publish the current state to GitHub as the next checkpoint: one commit, fast-forward only,
+    /// never forced. Through the hub when it has a mirror (the hub is then the only writer).
+    #[command(args_conflicts_with_subcommands = true)]
+    Checkpoint {
+        #[command(subcommand)]
+        cmd: Option<CheckpointCmd>,
+        /// What this checkpoint is (its commit's first line).
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Also push this tag (e.g. v0.1.0); tags start release builds.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Show what would be published, publish nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Checkpoint target.
+        #[arg(long, default_value = "github")]
+        target: String,
+    },
     /// Copy a hub repository: `hx clone https://hub:7420/org/repo [dir] --token …`.
     Clone {
         url: String,
@@ -661,6 +681,50 @@ enum RemoteCmd {
     },
     List,
     Rm { name: String },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCmd {
+    /// The checkpoint timeline.
+    List {
+        #[arg(long, default_value = "github")]
+        target: String,
+    },
+    /// One checkpoint: its change, parent and GitHub link.
+    Show {
+        n: u64,
+        #[arg(long, default_value = "github")]
+        target: String,
+    },
+    /// Where checkpoints go when this machine publishes them (no hub).
+    Config {
+        /// Git URL or git remote name (default the first time: origin).
+        #[arg(long)]
+        url: Option<String>,
+        /// Branch on the remote (default: the hacx branch's name).
+        #[arg(long)]
+        branch: Option<String>,
+        /// hacx branch to publish (default: current).
+        #[arg(long)]
+        source: Option<String>,
+        /// Export every hacx change one to one instead of one commit per checkpoint.
+        #[arg(long, conflicts_with = "squash")]
+        full: bool,
+        /// One commit per checkpoint (the default).
+        #[arg(long)]
+        squash: bool,
+        /// github, gitlab or other (default: from the URL; set it for self-hosted GitLab).
+        #[arg(long, value_parser = ["github", "gitlab", "other"])]
+        forge: Option<String>,
+        /// Private SSH key to publish with (a deploy key), for ssh URLs.
+        #[arg(long, conflicts_with = "no_ssh_key")]
+        ssh_key: Option<PathBuf>,
+        /// Go back to your own ssh setup.
+        #[arg(long)]
+        no_ssh_key: bool,
+        #[arg(long, default_value = "github")]
+        target: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1323,6 +1387,27 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Pull { remote, branch } => online::pull(&mut open()?, remote.as_deref(), branch, json)?,
         Cmd::Clone { url, dir, token } => online::clone(&url, dir.as_deref(), token, json)?,
+        Cmd::Checkpoint { cmd, message, tag, dry_run, target } => match cmd {
+            None => checkpoint::publish(&open()?, &target, message, tag, dry_run, json)?,
+            Some(CheckpointCmd::List { target }) => checkpoint::list(&open()?, &target, json)?,
+            Some(CheckpointCmd::Show { n, target }) => checkpoint::show(&open()?, &target, n, json)?,
+            Some(CheckpointCmd::Config { url, branch, source, full, squash, forge, ssh_key, no_ssh_key, target }) => {
+                use hx_git::checkpoint::{Forge, History};
+                let history = match (full, squash) {
+                    (true, _) => Some(History::Full),
+                    (_, true) => Some(History::Squash),
+                    _ => None,
+                };
+                let forge = forge.map(|f| match f.as_str() {
+                    "github" => Forge::Github,
+                    "gitlab" => Forge::Gitlab,
+                    _ => Forge::Other,
+                });
+                let ssh_key = if no_ssh_key { Some(None) } else { ssh_key.map(Some) };
+                let c = hx_remote::checkpoint::Config { url, branch, source, history, forge, ssh_key };
+                checkpoint::config(&open()?, &target, c, json)?
+            }
+        },
         Cmd::Switch { branch, create } => agent::switch(&open()?, &branch, create, json)?,
         Cmd::Claim { target, ttl, note, force } => agent::claim(&open()?, &target, &ttl, note, force, json)?,
         Cmd::Release { target, all, force } => agent::release(&open()?, target.as_deref(), all, force, json)?,

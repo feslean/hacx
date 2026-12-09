@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { authorName, fmtDate, shortId, type Client, type LogEntry } from "../api";
+import { authorName, fmtDate, shortId, type Checkpoints, type Client, type LogEntry } from "../api";
+import CheckpointsView from "./CheckpointsView";
 import { heatColor, useLens, type Heat, type StackEntry, type Tag, type TagDiff } from "../lens";
 
 interface Props {
@@ -13,12 +14,13 @@ interface Props {
 
 const SIGIL = { added: "+", modified: "~", removed: "−", renamed: "›" } as const;
 
-type Tab = "changes" | "heat" | "tags";
+type Tab = "changes" | "heat" | "tags" | "checkpoints";
 
 /** History: the change log, a churn heatmap, and tags with their patch stacks. */
 export default function HistoryView({ client, revision, tagsRev, onOpen }: Props) {
   const [tab, setTab] = useState<Tab>("changes");
   const [tags, setTags] = useState<Tag[]>([]);
+  const [cp, setCp] = useState<Checkpoints | null>(null);
 
   useEffect(() => {
     client
@@ -27,18 +29,32 @@ export default function HistoryView({ client, revision, tagsRev, onOpen }: Props
       .catch(() => setTags([]));
   }, [client, tagsRev, revision]);
 
+  useEffect(() => {
+    client
+      .checkpoints()
+      .then(setCp)
+      .catch(() => setCp(null));
+  }, [client, revision]);
+
   return (
     <div className="history-wrap">
       <div className="subtabs">
-        {(["changes", "heat", "tags"] as Tab[]).map((t) => (
+        {(["changes", "heat", "tags", "checkpoints"] as Tab[]).map((t) => (
           <button key={t} className={`tab ${tab === t ? "on" : ""}`} onClick={() => setTab(t)}>
-            {t === "changes" ? "Changes" : t === "heat" ? "Heat" : `Tags${tags.length ? ` (${tags.length})` : ""}`}
+            {t === "changes"
+              ? "Changes"
+              : t === "heat"
+                ? "Heat"
+                : t === "tags"
+                  ? `Tags${tags.length ? ` (${tags.length})` : ""}`
+                  : `Checkpoints${cp?.records.length ? ` (${cp.records.length})` : ""}${cp?.drift ? " ⚠" : ""}`}
           </button>
         ))}
       </div>
       {tab === "changes" && <Changes client={client} revision={revision} tags={tags} onOpen={onOpen} />}
       {tab === "heat" && <HeatTable client={client} revision={revision} onOpen={onOpen} />}
       {tab === "tags" && <Tags client={client} tags={tags} />}
+      {tab === "checkpoints" && <CheckpointsView client={client} revision={revision} onState={setCp} />}
     </div>
   );
 }

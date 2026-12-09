@@ -20,6 +20,8 @@ use hx_core::tree::{self, EntryKind, TreeEntry};
 use hx_core::{Eol, ObjectId, ObjectKind, Repo, worktree};
 use serde::Serialize;
 
+pub mod checkpoint;
+
 const TRAILER_CHANGE: &str = "Hacx-Change-Id: ";
 const TRAILER_INTENT: &str = "Hacx-Intent: ";
 const TRAILER_MARKS: &str = "Hacx-Marks: ";
@@ -80,6 +82,18 @@ impl Map {
                 }
             }
         }
+        // Checkpoint commits (squashed, published elsewhere) stand for the
+        // change they were made from: importing one maps to that change. Only
+        // this direction: exports keep using each change's own commit.
+        if let Ok(s) = fs::read_to_string(checkpoint_map_path(repo)) {
+            for line in s.lines() {
+                if let Some((h, g)) = line.split_once(' ')
+                    && let Ok(h) = h.parse::<ObjectId>()
+                {
+                    m.to_hx.entry(g.to_string()).or_insert(h);
+                }
+            }
+        }
         Ok(m)
     }
 
@@ -97,6 +111,19 @@ impl Map {
         fs::rename(tmp, &self.path)?;
         Ok(())
     }
+}
+
+fn checkpoint_map_path(repo: &Repo) -> PathBuf {
+    repo.hacx_dir().join("git").join("checkpoint-map")
+}
+
+/// Record that git commit `sha` (a checkpoint) stands for hacx change `id`.
+fn add_checkpoint_map(repo: &Repo, id: ObjectId, sha: &str) -> Result<()> {
+    let path = checkpoint_map_path(repo);
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(f, "{id} {sha}")?;
+    Ok(())
 }
 
 /// The git commit a hacx change was imported from / exported to.
@@ -496,6 +523,12 @@ pub fn export(repo: &Repo, git_dir: &Path, tip: ObjectId, git_branch: &str) -> R
         fs::create_dir_all(git_dir)?;
         git_out(git_dir, &["init", "-q", "-b", git_branch])?;
     }
+    export_ref(repo, git_dir, tip, &format!("refs/heads/{git_branch}"), git_branch)
+}
+
+/// Like [`export`], to any ref (e.g. a hidden `refs/hacx/...` one) of an
+/// existing git repository, bare or not.
+fn export_ref(repo: &Repo, git_dir: &Path, tip: ObjectId, reference: &str, git_branch: &str) -> Result<ExportStats> {
     exclude_hacx_dir(repo, git_dir)?;
     let mut map = Map::load(repo)?;
     // Mapped shas may come from a different git repo; only trust ones that exist here.
@@ -518,8 +551,9 @@ pub fn export(repo: &Repo, git_dir: &Path, tip: ObjectId, git_branch: &str) -> R
         new.insert(id, c);
     }
 
-    let reference = format!("refs/heads/{git_branch}");
-    let marks_file = repo.hacx_dir().join("git").join("export-marks");
+    let reference = reference.to_string();
+    // Absolute: git runs in `git_dir`, which a relative path would resolve against.
+    let marks_file = std::path::absolute(repo.hacx_dir().join("git").join("export-marks"))?;
     fs::create_dir_all(marks_file.parent().unwrap())?;
     let mut child = git(git_dir)
         .args(["fast-import", "--quiet", "--force", "--done"])

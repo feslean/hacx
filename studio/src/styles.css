@@ -637,3 +637,16 @@ html:not(.tauri) { background: #000; }
 .code-split .code-title > .faint { display: none; }
 .code-title .btn { white-space: nowrap; }
 .code-split .code-title { flex-wrap: wrap; row-gap: 4px; }
+
+/* Checkpoints (History › Checkpoints) */
+.checkpoints { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.cp-target { padding: 8px 10px; font-size: 12px; border-bottom: 1px solid var(--line-2); overflow-wrap: anywhere; }
+.cp-target .mono, .checkpoints .mono { font-family: var(--mono); }
+.cp-drift { margin: 8px; padding: 9px 11px; border-radius: 7px; font-size: 12.5px; line-height: 1.5; color: #fde68a; background: rgba(217, 119, 6, 0.12); border: 1px solid rgba(217, 119, 6, 0.5); }
+.cp-drift code.cmd { display: block; margin: 6px 0; padding: 5px 8px; border-radius: 5px; background: var(--bg); color: #cfe9ff; font-family: var(--mono); }
+.cp-publish .cp-tag { flex: 0 1 150px; }
+.cp-result { padding: 8px 12px; font-size: 12.5px; border-bottom: 1px solid var(--line-2); }
+.cp-result ul { margin: 6px 0 0 18px; padding: 0; }
+.cp-list { flex: 1; min-height: 0; overflow: auto; padding: 6px 8px; }
+.cp-entry .cp-n { font-family: var(--mono); color: var(--muted); }
+.cp-entry a { color: var(--c-call); text-decoration: none; }

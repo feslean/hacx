@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 hx-core.workspace = true
 hx-remote.workspace = true
+hx-git.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

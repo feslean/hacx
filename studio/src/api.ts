@@ -137,6 +137,40 @@ export interface MergeInfo {
   unresolved?: string[];
 }
 
+/** One checkpoint published to GitHub. */
+export interface CheckpointRecord {
+  n: number;
+  change: string;
+  change_id: string;
+  sha: string;
+  parent?: string;
+  by: string;
+  /** Unix seconds. */
+  at: number;
+  message: string;
+  changes: number;
+  tag?: string;
+  /** The commit's page on GitHub or GitLab. */
+  web?: string;
+}
+
+export interface Checkpoints {
+  /** "this machine", or the hub that publishes. */
+  via: string;
+  mirror: { url: string; branch: string; source: string; history: "squash" | "full"; forge?: "github" | "gitlab" | "other" } | null;
+  records: CheckpointRecord[];
+  /** Work that reached GitHub another way, waiting on this branch. */
+  drift?: { branch: string; imported: number } | null;
+  /** Whether you may publish (hub only). */
+  publisher?: boolean;
+}
+
+export type CheckpointOut =
+  | { status: "published"; record: CheckpointRecord; url: string; web?: string; via: string }
+  | { status: "nothing_new"; last?: CheckpointRecord; via: string }
+  | { status: "drift"; branch: string; imported: number; via: string }
+  | { status: "dry_run"; n: number; changes: string[]; parent?: string; url: string; via: string };
+
 export interface CallSite {
   name: string;
   path: string;
@@ -252,6 +286,7 @@ export class Client {
   regions = (path: string, profile: string) => this.get<import("./lens").Regions>("/api/regions", { path, profile });
   tags = () => this.get<{ tags: import("./lens").Tag[] }>("/api/tags");
   tagdiff = (a: string, b: string) => this.get<import("./lens").TagDiff>("/api/tagdiff", { a, b });
+  checkpoints = () => this.get<Checkpoints>("/api/checkpoints");
   calls = (path: string, symbol: string, names = false) =>
     this.get<{ calls: Calls; note: string | null }>("/api/calls", { path, symbol, names: names ? 1 : undefined });
   merge = () => this.get<MergeInfo>("/api/merge");
@@ -270,6 +305,9 @@ export class Client {
   tagNew = (name: string, opts: { at?: string; message?: string; profile?: string; force?: boolean } = {}) =>
     this.post<import("./lens").Tag>("/api/tag", { name, ...opts });
   mergeAbort = () => this.post<{ restored: string[] }>("/api/merge/abort");
+  /** Publish the next checkpoint to GitHub (through the hub when it has a mirror). */
+  checkpoint = (message: string, opts: { tag?: string; dry_run?: boolean } = {}) =>
+    this.post<CheckpointOut>("/api/checkpoint", { message, ...opts });
 
   /** Live events; reconnects automatically. Returns a disposer. */
   events(onEvent: (e: HxEvent) => void, onState: (live: boolean) => void): () => void {

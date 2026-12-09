@@ -24,8 +24,11 @@
 //! | POST /api/live/leave {session}         | end a session                               |
 //! | GET  /api/live?since=&wait=            | all sessions + edit events (long-poll)      |
 //! | GET  /api/live/file?session=&path=     | a session's current text of a file          |
+//! | GET  /api/checkpoints?repo=            | the GitHub mirror, its checkpoints, drift   |
+//! | POST /api/checkpoint?repo= {message,tag?,dry_run?} | publish a checkpoint (publishers) |
 
 mod live;
+mod mirror;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -73,12 +76,85 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UserCmd,
     },
+    /// Publish a repository's checkpoints to GitHub (or any git remote).
+    Mirror {
+        #[command(subcommand)]
+        cmd: MirrorCmd,
+    },
+}
+
+// Parsed once at startup: the size difference doesn't matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum MirrorCmd {
+    /// Connect a hub repository to a git remote; the hub becomes its only writer.
+    Add {
+        /// Hub repository, `org/name`.
+        repo: String,
+        /// Git URL, e.g. https://github.com/acme/app.git or git@github.com:acme/app.git.
+        #[arg(long)]
+        url: String,
+        /// Branch on the remote.
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Hub branch to publish.
+        #[arg(long, default_value = "main")]
+        source: String,
+        /// Export every change one to one instead of one commit per checkpoint.
+        #[arg(long)]
+        full: bool,
+        /// github, gitlab or other (default: from the URL; set it for self-hosted GitLab).
+        #[arg(long, value_parser = ["github", "gitlab", "other"])]
+        forge: Option<String>,
+        /// File holding a token for HTTPS: GitHub fine-grained (contents: write on that repository only),
+        /// GitLab project access token (write_repository) or deploy token.
+        #[arg(long, conflicts_with = "ssh_key")]
+        token_file: Option<PathBuf>,
+        /// User name for the token (GitLab deploy tokens; others need none).
+        #[arg(long, requires = "token_file")]
+        token_user: Option<String>,
+        /// SSH deploy key (with write access) to push with; or generate one with `hxhub mirror keygen`.
+        #[arg(long)]
+        ssh_key: Option<PathBuf>,
+        /// known_hosts file with the server's host key, to pin it up front (else pinned on first contact).
+        #[arg(long)]
+        known_hosts: Option<PathBuf>,
+        /// Publish automatically when the branch moved.
+        #[arg(long, value_enum, default_value = "off")]
+        auto: mirror::Auto,
+    },
+    /// Make an SSH deploy key for a mirror and print the public half to register
+    /// (GitHub: Settings › Deploy keys, allow write; GitLab: Settings › Repository › Deploy keys, grant write).
+    Keygen { repo: String },
+    /// Check that the hub can reach the remote with its credentials.
+    Test { repo: String },
+    /// Mirrors and their checkpoint counts.
+    List,
+    /// Change when automatic checkpoints happen.
+    Set {
+        repo: String,
+        #[arg(long, value_enum)]
+        auto: mirror::Auto,
+    },
+    /// Disconnect (the checkpoint record stays in the repository).
+    Rm { repo: String },
 }
 
 #[derive(Subcommand)]
 enum UserCmd {
     /// Create a user (or issue a new token for one) and print the token.
-    Add { name: String },
+    Add {
+        name: String,
+        /// May publish checkpoints to GitHub.
+        #[arg(long)]
+        publisher: bool,
+    },
+    /// Allow or stop a user publishing checkpoints.
+    Publisher {
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     List,
     Rm { name: String },
 }
@@ -91,13 +167,16 @@ struct User {
     /// BLAKE3 of the token, hex.
     hash: String,
     created: i64,
+    /// May publish checkpoints (`POST /api/checkpoint`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    publisher: bool,
 }
 
-fn users_path(data: &Path) -> PathBuf {
+pub(crate) fn users_path(data: &Path) -> PathBuf {
     data.join("users.json")
 }
 
-fn load_users(data: &Path) -> Result<Vec<User>> {
+pub(crate) fn load_users(data: &Path) -> Result<Vec<User>> {
     match std::fs::read(users_path(data)) {
         Ok(b) => Ok(serde_json::from_slice(&b).context("reading users.json")?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -136,6 +215,7 @@ pub struct Hub {
     /// Serializes branch updates.
     refs: std::sync::Mutex<()>,
     pub live: live::Live,
+    pub mirrors: mirror::Watch,
 }
 
 #[derive(Clone)]
@@ -147,7 +227,7 @@ impl Hub {
     }
 
     /// Open a hub repository; `create` makes it on first use.
-    fn repo(&self, name: &str, create: bool) -> Result<Option<Repo>, ApiError> {
+    pub(crate) fn repo(&self, name: &str, create: bool) -> Result<Option<Repo>, ApiError> {
         if !hx_remote::valid_repo_name(name) {
             return Err(ApiError(StatusCode::BAD_REQUEST, format!("invalid repository name {name:?}")));
         }
@@ -206,13 +286,13 @@ impl From<hx_core::Error> for ApiError {
 }
 
 type Q = Query<HashMap<String, String>>;
-type ApiResult = Result<Json<Value>, ApiError>;
+pub(crate) type ApiResult = Result<Json<Value>, ApiError>;
 
-fn repo_param(q: &HashMap<String, String>) -> Result<String, ApiError> {
+pub(crate) fn repo_param(q: &HashMap<String, String>) -> Result<String, ApiError> {
     q.get("repo").cloned().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "missing parameter: repo".into()))
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
@@ -375,6 +455,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/live/state", post(live::state))
         .route("/api/live/leave", post(live::leave))
         .route("/api/live/file", get(live::file))
+        .route("/api/checkpoints", get(mirror::list))
+        .route("/api/checkpoint", post(mirror::post))
         .layer(DefaultBodyLimit::max(1 << 30))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .with_state(hub)
@@ -385,8 +467,9 @@ async fn serve(data: PathBuf, listen: SocketAddr, tls: Option<(PathBuf, PathBuf)
     if load_users(&data)?.is_empty() {
         eprintln!("hxhub: no users yet — add one with `hxhub --data {} user add <name>`", data.display());
     }
-    let hub = Arc::new(Hub { data: data.clone(), refs: Default::default(), live: live::Live::default() });
+    let hub = Arc::new(Hub { data: data.clone(), refs: Default::default(), live: live::Live::default(), mirrors: Default::default() });
     tokio::spawn(live::reaper(hub.clone()));
+    tokio::spawn(mirror::watcher(hub.clone()));
     let app = router(hub);
     match tls {
         Some((cert, key)) => {
@@ -417,21 +500,30 @@ fn main() -> Result<()> {
             rt.block_on(serve(args.data, listen, tls_cert.zip(tls_key)))?;
         }
         Cmd::User { cmd } => match cmd {
-            UserCmd::Add { name } => {
+            UserCmd::Add { name, publisher } => {
                 if !valid_user(&name) {
                     bail!("invalid user name {name:?} (letters, digits, . _ -; at most 40)");
                 }
                 let mut users = load_users(&args.data)?;
                 let token = new_token()?;
+                // A new token keeps the publisher right; --publisher grants it.
+                let publisher = publisher || users.iter().any(|u| u.name == name && u.publisher);
                 users.retain(|u| u.name != name);
-                users.push(User { name: name.clone(), hash: token_hash(&token), created: now_ms() / 1000 });
+                users.push(User { name: name.clone(), hash: token_hash(&token), created: now_ms() / 1000, publisher });
                 save_users(&args.data, &users)?;
                 println!("{token}");
                 eprintln!("hxhub: token for {name} (shown once; a new `user add` replaces it)");
             }
+            UserCmd::Publisher { name, state } => {
+                let mut users = load_users(&args.data)?;
+                let u = users.iter_mut().find(|u| u.name == name).ok_or_else(|| anyhow::anyhow!("no user {name}"))?;
+                u.publisher = state == "on";
+                save_users(&args.data, &users)?;
+                println!("{name} {} publish checkpoints", if state == "on" { "may" } else { "may not" });
+            }
             UserCmd::List => {
                 for u in load_users(&args.data)? {
-                    println!("{}", u.name);
+                    println!("{}{}", u.name, if u.publisher { "  (publisher)" } else { "" });
                 }
             }
             UserCmd::Rm { name } => {
@@ -443,6 +535,53 @@ fn main() -> Result<()> {
                 }
                 save_users(&args.data, &users)?;
                 println!("removed {name}");
+            }
+        },
+        Cmd::Mirror { cmd } => match cmd {
+            MirrorCmd::Add { repo, url, branch, source, full, forge, token_file, token_user, ssh_key, known_hosts, auto } => {
+                let shown = url.clone();
+                let forge = forge.map(|f| match f.as_str() {
+                    "github" => hx_git::checkpoint::Forge::Github,
+                    "gitlab" => hx_git::checkpoint::Forge::Gitlab,
+                    _ => hx_git::checkpoint::Forge::Other,
+                });
+                let a = mirror::AddArgs { url, branch: branch.clone(), source: source.clone(), full, forge, token_file, token_user, ssh_key, known_hosts, auto };
+                mirror::add(&args.data, &repo, a)?;
+                println!("{repo}: hub {source} → {shown} {branch} ({}); publish with `hx checkpoint -m …`", if full { "full history" } else { "one commit per checkpoint" });
+                if !load_users(&args.data)?.iter().any(|u| u.publisher) {
+                    eprintln!("hxhub: nobody may publish yet: hxhub user publisher <name> on");
+                }
+            }
+            MirrorCmd::Keygen { repo } => {
+                let public = mirror::keygen(&args.data, &repo)?;
+                println!("{public}");
+                eprintln!("hxhub: register this as a deploy key WITH WRITE ACCESS on that repository only:");
+                eprintln!("  GitHub: Settings › Deploy keys › Add deploy key (tick \"Allow write access\")");
+                eprintln!("  GitLab: Settings › Repository › Deploy keys (tick \"Grant write permissions\")");
+                eprintln!("then: hxhub mirror test {repo}");
+            }
+            MirrorCmd::Test { repo } => println!("{repo}: {}", mirror::test(&args.data, &repo)?),
+            MirrorCmd::List => {
+                for repo in mirror::mirrored(&args.data) {
+                    let d = mirror::describe(&args.data, &repo)?;
+                    println!(
+                        "{repo}  →  {} {} ({})  auto={}  credential={}  checkpoints={}",
+                        d["mirror"]["url"].as_str().unwrap_or("?"),
+                        d["mirror"]["branch"].as_str().unwrap_or("?"),
+                        d["forge"].as_str().unwrap_or("?"),
+                        d["auto"].as_str().unwrap_or("off"),
+                        d["credential"].as_str().unwrap_or("?"),
+                        d["checkpoints"]
+                    );
+                }
+            }
+            MirrorCmd::Set { repo, auto } => {
+                mirror::set_auto(&args.data, &repo, auto)?;
+                println!("{repo}: automatic checkpoints {auto:?}");
+            }
+            MirrorCmd::Rm { repo } => {
+                mirror::remove(&args.data, &repo)?;
+                println!("{repo}: mirror removed (its checkpoint record stays in the repository)");
             }
         },
     }

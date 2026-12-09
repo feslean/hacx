@@ -110,6 +110,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/regions", get(regions))
         .route("/api/tags", get(tags))
         .route("/api/tagdiff", get(tagdiff))
+        .route("/api/checkpoints", get(checkpoints))
+        .route("/api/checkpoint", post(checkpoint_new))
         .route("/api/events", get(events))
         .route("/api/changes", get(changes))
         .route("/api/merge", get(merge_state))
@@ -428,6 +430,26 @@ async fn regions(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
 
 async fn tags(State(s): State<Arc<AppState>>) -> ApiResult {
     blocking(s, move |repo| Ok(json!({ "tags": hx_engine::tags::list(repo)? }))).await
+}
+
+/// Checkpoints published to GitHub (from the hub when it publishes them).
+async fn checkpoints(State(s): State<Arc<AppState>>) -> ApiResult {
+    blocking(s, move |repo| Ok(hx_remote::checkpoint::list(repo, hx_remote::checkpoint::DEFAULT)?)).await
+}
+
+/// Publish (or with dry_run, preview) the next checkpoint.
+async fn checkpoint_new(State(s): State<Arc<AppState>>, Json(b): Json<Value>) -> ApiResult {
+    blocking(s, move |repo| {
+        let dry_run = b.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let message = body_str(&b, "message").unwrap_or_default();
+        if !dry_run && message.is_empty() {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "a checkpoint needs a message".into()));
+        }
+        let by = hx_engine::resolve_author(repo, None);
+        let tag = body_str(&b, "tag");
+        Ok(hx_remote::checkpoint::publish(repo, hx_remote::checkpoint::DEFAULT, &message, tag.as_deref(), &by, dry_run)?)
+    })
+    .await
 }
 
 async fn tagdiff(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {

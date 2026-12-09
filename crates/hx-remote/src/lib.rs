@@ -13,6 +13,8 @@ use hx_core::{ObjectId, Repo, sync};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod checkpoint;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Remote {
     #[serde(skip)]

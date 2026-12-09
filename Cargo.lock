@@ -1741,6 +1741,7 @@ dependencies = [
  "anyhow",
  "hx-core",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1755,6 +1756,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "hx-core",
+ "hx-git",
  "hx-remote",
  "rustls",
  "serde",
@@ -1769,6 +1771,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "hx-core",
+ "hx-git",
  "serde",
  "serde_json",
  "ureq",
