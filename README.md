@@ -177,6 +177,8 @@ Give it to an agent through MCP by adding this to your agent's MCP config (for C
 
 Or tell the agent to use the CLI. `hx --help` opens with a five-step workflow written for agents.
 
+For Claude and ChatGPT: each release has a **Claude Desktop extension** (`.mcpb`, one click, works on the folders you pick), and a self-hosted hub serves the same tools as a **custom connector** for claude.ai and ChatGPT, with OAuth sign-in and one branch per conversation. See [docs/CONNECTOR.md](docs/CONNECTOR.md).
+
 To put a stable project brief (layout, rules, memory) where agents load it once and cache it:
 
 ```sh

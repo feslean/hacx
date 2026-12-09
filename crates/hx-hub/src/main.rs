@@ -26,7 +26,9 @@
 //! | GET  /api/live/file?session=&path=     | a session's current text of a file          |
 //! | GET  /api/checkpoints?repo=            | the GitHub mirror, its checkpoints, drift   |
 //! | POST /api/checkpoint?repo= {message,tag?,dry_run?} | publish a checkpoint (publishers) |
+//! | POST /mcp, /oauth/*, /.well-known/oauth-* | MCP connector for Claude/ChatGPT with its own OAuth sign-in (`--public-url`; see docs/CONNECTOR.md) |
 
+mod connector;
 mod forge;
 mod live;
 mod mirror;
@@ -71,6 +73,10 @@ enum Cmd {
         tls_cert: Option<PathBuf>,
         #[arg(long, requires = "tls_cert")]
         tls_key: Option<PathBuf>,
+        /// The HTTPS address people and Claude/ChatGPT reach this hub at,
+        /// e.g. https://hub.example.com (or HXHUB_PUBLIC_URL). Turns on the MCP connector (/mcp).
+        #[arg(long)]
+        public_url: Option<String>,
     },
     /// Manage users and their tokens.
     User {
@@ -234,6 +240,9 @@ pub struct Hub {
     refs: std::sync::Mutex<()>,
     pub live: live::Live,
     pub mirrors: mirror::Watch,
+    pub connector: connector::Connector,
+    /// Set by --public-url: the connector is on.
+    pub public_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -479,17 +488,42 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/checkpoint", post(mirror::post))
         .layer(DefaultBodyLimit::max(1 << 30))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
-        .with_state(hub)
+        .with_state(hub.clone())
         .merge(hooks)
+        .merge(connector_routes(hub))
 }
 
-async fn serve(data: PathBuf, listen: SocketAddr, tls: Option<(PathBuf, PathBuf)>) -> Result<()> {
+/// The MCP connector and its OAuth endpoints carry their own auth.
+fn connector_routes(hub: Arc<Hub>) -> Router {
+    Router::new()
+        .route("/.well-known/oauth-protected-resource", get(connector::protected_resource))
+        .route("/.well-known/oauth-protected-resource/mcp", get(connector::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(connector::auth_server))
+        .route("/.well-known/oauth-authorization-server/mcp", get(connector::auth_server))
+        .route("/oauth/register", post(connector::register))
+        .route("/oauth/authorize", get(connector::authorize_get).post(connector::authorize_post))
+        .route("/oauth/token", post(connector::token))
+        .route("/mcp", post(connector::mcp_post).get(connector::mcp_get).delete(connector::mcp_delete))
+        .layer(DefaultBodyLimit::max(8 << 20))
+        .with_state(hub)
+}
+
+async fn serve(data: PathBuf, listen: SocketAddr, tls: Option<(PathBuf, PathBuf)>, public_url: Option<String>) -> Result<()> {
+    let public_url = match public_url.or_else(|| std::env::var("HXHUB_PUBLIC_URL").ok()).map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()) {
+        Some(u) if u.starts_with("https://") || u.starts_with("http://localhost") || u.starts_with("http://127.0.0.1") => Some(u),
+        Some(u) => bail!("--public-url must be https:// (got {u}); Claude and ChatGPT only connect over HTTPS"),
+        None => None,
+    };
     std::fs::create_dir_all(data.join("repos"))?;
     if load_users(&data)?.is_empty() {
         eprintln!("hxhub: no users yet — add one with `hxhub --data {} user add <name>`", data.display());
     }
-    let hub = Arc::new(Hub { data: data.clone(), refs: Default::default(), live: live::Live::default(), mirrors: Default::default() });
+    if let Some(u) = &public_url {
+        println!("hxhub: MCP connector at {u}/mcp (add it in Claude or ChatGPT as a custom connector)");
+    }
+    let hub = Arc::new(Hub { data: data.clone(), refs: Default::default(), live: live::Live::default(), mirrors: Default::default(), connector: Default::default(), public_url });
     tokio::spawn(live::reaper(hub.clone()));
+    tokio::spawn(connector::reaper(hub.clone()));
     tokio::spawn(mirror::watcher(hub.clone()));
     let app = router(hub);
     match tls {
@@ -516,9 +550,9 @@ async fn serve(data: PathBuf, listen: SocketAddr, tls: Option<(PathBuf, PathBuf)
 fn main() -> Result<()> {
     let args = Args::parse();
     match args.cmd {
-        Cmd::Serve { listen, tls_cert, tls_key } => {
+        Cmd::Serve { listen, tls_cert, tls_key, public_url } => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(serve(args.data, listen, tls_cert.zip(tls_key)))?;
+            rt.block_on(serve(args.data, listen, tls_cert.zip(tls_key), public_url))?;
         }
         Cmd::User { cmd } => match cmd {
             UserCmd::Add { name, publisher } => {

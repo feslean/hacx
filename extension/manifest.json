@@ -1,0 +1,33 @@
+{
+  "manifest_version": "0.3",
+  "name": "hacx",
+  "display_name": "hacx",
+  "version": "0.0.0",
+  "description": "Symbol-aware version control for AI agents: explore, edit, commit and remember across your projects with fewer, smaller calls.",
+  "long_description": "Gives Claude the hacx (hx) tools on the folders you choose. Each folder is a project (a hacx or git repository) or a folder of projects. Claude reads code by definition instead of whole files, finds the past change that did the same kind of thing, edits by definition name in one call, commits, and leaves notes for the next session. Git repositories are followed automatically; nothing is uploaded anywhere.",
+  "author": { "name": "hacx" },
+  "icon": "icon.png",
+  "keywords": ["version control", "git", "code", "agents", "refactoring"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/hx",
+    "mcp_config": {
+      "command": "${__dirname}/server/hx",
+      "args": ["mcp", "--project", "${user_config.projects}"],
+      "env": {}
+    }
+  },
+  "tools_generated": true,
+  "user_config": {
+    "projects": {
+      "type": "directory",
+      "title": "Projects",
+      "description": "Repositories to work on, or folders that contain them (one level deep).",
+      "multiple": true,
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"]
+  }
+}

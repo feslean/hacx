@@ -9,8 +9,18 @@
 //! Identity: `HX_AGENT` from the environment if set, otherwise the MCP
 //! client's name plus this server's pid — stable for one session, distinct
 //! between parallel sessions, which is what leases need.
+//!
+//! Projects: by default the server works on the repository it is started in.
+//! `--project DIR` (repeatable) serves several: each DIR is a repository, or
+//! a folder whose subfolders are (hacx or git). With more than one, every tool
+//! takes a `project` argument (the Claude Desktop extension uses this).
+//!
+//! The hub's remote connector reuses this tool surface one call at a time:
+//! `hx mcp tools` prints the tool list, `hx mcp call NAME` runs one tool with
+//! JSON arguments on stdin, and `hx mcp instructions` prints the guidance.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
@@ -36,10 +46,14 @@ For a coding task, use 4-5 calls in all. Each call re-reads your whole context, 
 
 /// Everything the server tells the agent up front: it lands in the cached
 /// part of the prompt, the same for every agent on this repository state.
-fn instructions() -> String {
+fn instructions(dir: Option<&Path>) -> String {
     let mut text = format!("{INSTRUCTIONS}\n\n{WORKFLOW}");
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(o) = Command::new(exe).arg("brief").stdin(std::process::Stdio::null()).output()
+    let mut brief = Command::new(std::env::current_exe().unwrap_or_else(|_| "hx".into()));
+    brief.arg("brief").stdin(std::process::Stdio::null());
+    if let Some(d) = dir {
+        brief.current_dir(d);
+    }
+    if let Ok(o) = brief.output()
         && o.status.success()
     {
         let brief = String::from_utf8_lossy(&o.stdout);
@@ -504,14 +518,85 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
-fn tool_json(t: &Tool) -> Value {
-    let mut props = t.props.as_object().cloned().unwrap_or_default();
-    props.insert("workspace".into(), json!({ "type": "string", "description": "Directory to run in (a lane's path); default: the server's directory" }));
-    props.insert("json".into(), json!({ "type": "boolean", "description": "Structured JSON output instead of compact text" }));
-    json!({ "name": t.name, "description": t.description, "inputSchema": { "type": "object", "properties": props, "required": t.required } })
+/// A repository the server works on.
+struct Project {
+    name: String,
+    path: PathBuf,
 }
 
-fn call(t: &Tool, args: &Value, agent: &str) -> (String, bool) {
+fn is_repo(p: &Path) -> bool {
+    p.join(".hacx").is_dir() || p.join(".git").exists()
+}
+
+/// Each directory is a repository, or a folder of repositories (one level).
+fn find_projects(dirs: &[PathBuf]) -> Vec<Project> {
+    let mut paths = Vec::new();
+    for d in dirs {
+        let d = std::path::absolute(d).unwrap_or_else(|_| d.clone());
+        if is_repo(&d) {
+            paths.push(d);
+        } else if let Ok(rd) = std::fs::read_dir(&d) {
+            let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && is_repo(p)).collect();
+            subs.sort();
+            paths.extend(subs);
+        }
+    }
+    paths.dedup();
+    let mut out: Vec<Project> = Vec::new();
+    for p in paths {
+        let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+        let mut name = base.clone();
+        let mut i = 2;
+        while out.iter().any(|o| o.name == name) {
+            name = format!("{base}-{i}");
+            i += 1;
+        }
+        out.push(Project { name, path: p });
+    }
+    out
+}
+
+fn tool_json(t: &Tool, projects: &[Project]) -> Value {
+    let mut props = t.props.as_object().cloned().unwrap_or_default();
+    let mut required: Vec<&str> = t.required.to_vec();
+    if projects.len() > 1 {
+        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        props.insert("project".into(), json!({ "type": "string", "enum": names, "description": "Which project (see hx_projects)" }));
+        required.push("project");
+    }
+    props.insert("workspace".into(), json!({ "type": "string", "description": "Directory to run in (a lane's path); default: the project's directory" }));
+    props.insert("json".into(), json!({ "type": "boolean", "description": "Structured JSON output instead of compact text" }));
+    json!({ "name": t.name, "description": t.description, "inputSchema": { "type": "object", "properties": props, "required": required } })
+}
+
+const PROJECTS_TOOL: &str = "hx_projects";
+
+fn projects_tool() -> Value {
+    json!({
+        "name": PROJECTS_TOOL,
+        "description": "The projects this server works on: name and folder. Pass the name as `project` to every other tool.",
+        "inputSchema": { "type": "object", "properties": {} }
+    })
+}
+
+/// The directory a tool call runs in: its `workspace`, else its project.
+fn call_dir(args: &Value, projects: &[Project]) -> Result<Option<PathBuf>, String> {
+    if let Some(ws) = s(args, "workspace") {
+        return Ok(Some(PathBuf::from(ws)));
+    }
+    match (projects.len(), s(args, "project")) {
+        (0, _) => Ok(None),
+        (1, _) => Ok(Some(projects[0].path.clone())),
+        (_, Some(name)) => projects
+            .iter()
+            .find(|p| p.name == name || p.path == Path::new(&name))
+            .map(|p| Some(p.path.clone()))
+            .ok_or_else(|| format!("unknown project {name:?}; see hx_projects")),
+        (_, None) => Err("several projects are open: pass `project` (see hx_projects)".into()),
+    }
+}
+
+fn call(t: &Tool, args: &Value, agent: &str, dir: Option<&Path>) -> (String, bool) {
     let mut argv = (t.argv)(args);
     if b(args, "json") {
         argv.push("--json".into());
@@ -523,8 +608,8 @@ fn call(t: &Tool, args: &Value, agent: &str) -> (String, bool) {
     let mut cmd = Command::new(exe);
     // HX_SESSION: what this session was shown (hx code names repeats).
     cmd.args(&argv).env("HX_AGENT", agent).env("HX_SESSION", agent);
-    if let Some(ws) = s(args, "workspace") {
-        cmd.current_dir(ws);
+    if let Some(d) = dir {
+        cmd.current_dir(d);
     }
     let script = if t.name == "hx_edit" { s(args, "script") } else { None };
     cmd.stdin(if script.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
@@ -563,8 +648,39 @@ fn reply(out: &mut impl Write, id: &Value, result: Result<Value, (i64, String)>)
     out.flush()
 }
 
-pub fn serve() -> Result<()> {
+/// One-shot modes for the hub's remote connector (see the module doc).
+pub enum Once {
+    Tools,
+    Call(String),
+    Instructions,
+}
+
+pub fn once(mode: Once) -> Result<()> {
     let tools = tools();
+    match mode {
+        Once::Tools => println!("{}", json!(tools.iter().map(|t| tool_json(t, &[])).collect::<Vec<_>>())),
+        Once::Instructions => println!("{}", instructions(None)),
+        Once::Call(name) => {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            let args: Value = if input.trim().is_empty() { json!({}) } else { serde_json::from_str(&input)? };
+            let agent = std::env::var("HX_AGENT").unwrap_or_else(|_| format!("agent#{}", std::process::id()));
+            let (text, is_error) = match tools.iter().find(|t| t.name == name) {
+                Some(t) => call(t, &args, &agent, None),
+                None => (format!("unknown tool {name}"), true),
+            };
+            println!("{}", json!({ "text": text, "isError": is_error }));
+        }
+    }
+    Ok(())
+}
+
+pub fn serve(dirs: &[PathBuf]) -> Result<()> {
+    let tools = tools();
+    let projects = find_projects(dirs);
+    if !dirs.is_empty() && projects.is_empty() {
+        anyhow::bail!("no repositories in {} (a project folder has .hacx or .git)", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
+    }
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut agent = std::env::var("HX_AGENT").ok().filter(|a| !a.trim().is_empty());
@@ -591,25 +707,45 @@ pub fn serve() -> Result<()> {
                     let client = params.pointer("/clientInfo/name").and_then(Value::as_str).unwrap_or("agent");
                     agent = Some(format!("{client}#{}", std::process::id()));
                 }
+                let text = match projects.len() {
+                    0 => instructions(None),
+                    1 => instructions(Some(&projects[0].path)),
+                    _ => format!(
+                        "{INSTRUCTIONS}\n\n{WORKFLOW}\n\nProjects (pass one as `project` to every tool): {}.",
+                        projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                };
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "hacx", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": instructions(),
+                    "instructions": text,
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools.iter().map(tool_json).collect::<Vec<_>>() })),
+            "tools/list" => {
+                let mut list: Vec<Value> = tools.iter().map(|t| tool_json(t, &projects)).collect();
+                if projects.len() > 1 {
+                    list.insert(0, projects_tool());
+                }
+                Ok(json!({ "tools": list }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match tools.iter().find(|t| t.name == name) {
-                    Some(t) => {
-                        let who = agent.clone().unwrap_or_else(|| format!("agent#{}", std::process::id()));
-                        let (text, is_error) = call(t, &args, &who);
-                        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                if name == PROJECTS_TOOL {
+                    let text = projects.iter().map(|p| format!("{}  {}", p.name, p.path.display())).collect::<Vec<_>>().join("\n");
+                    Ok(json!({ "content": [{ "type": "text", "text": if text.is_empty() { "the server's own directory".into() } else { text } }], "isError": false }))
+                } else {
+                    match (tools.iter().find(|t| t.name == name), call_dir(&args, &projects)) {
+                        (Some(t), Ok(dir)) => {
+                            let who = agent.clone().unwrap_or_else(|| format!("agent#{}", std::process::id()));
+                            let (text, is_error) = call(t, &args, &who, dir.as_deref());
+                            Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                        }
+                        (Some(_), Err(e)) => Ok(json!({ "content": [{ "type": "text", "text": e }], "isError": true })),
+                        (None, _) => Err((-32602, format!("unknown tool {name}"))),
                     }
-                    None => Err((-32602, format!("unknown tool {name}"))),
                 }
             }
             _ => Err((-32601, format!("method not found: {method}"))),

@@ -597,6 +597,50 @@ pub async fn post(State(hub): State<Arc<Hub>>, Extension(c): Extension<Caller>, 
     Ok(Json(v))
 }
 
+/// The checkpoint timeline as text (for the MCP connector).
+pub fn describe_text(hub: &Hub, repo: &str) -> Result<String> {
+    let Some(_) = load_settings(&hub.data, repo)? else {
+        return Ok(format!("{repo} is not published anywhere yet (a hub admin runs: hxhub mirror add {repo} --url …)"));
+    };
+    let r = open_repo(&hub.data, repo)?;
+    let book = checkpoint::load(&r, NAME)?;
+    let mut out = String::new();
+    if let Some(b) = &book {
+        out.push_str(&format!("{repo} → {} ({})\n", b.target.url, b.target.branch));
+        for rec in b.records.iter().rev().take(20) {
+            out.push_str(&format!("#{} {} {}  {}{}\n", rec.n, &rec.sha[..rec.sha.len().min(10)], rec.by, rec.message.lines().next().unwrap_or(""), rec.tag.as_deref().map(|t| format!(" [{t}]")).unwrap_or_default()));
+        }
+        if b.records.is_empty() {
+            out.push_str("no checkpoints yet\n");
+        }
+    }
+    if let Some(d) = hub.mirrors.drift.lock().unwrap_or_else(|e| e.into_inner()).get(repo) {
+        out.push_str(&format!("work arrived on the remote another way: merge branch {} first\n", d["branch"].as_str().unwrap_or("?")));
+    }
+    for t in load_requests(&hub.data, repo).open.values() {
+        let note = t.merged_in.map(|n| format!(" (published in #{n}; close it by hand)")).unwrap_or_default();
+        out.push_str(&format!("open request #{} {} by {}: merge with hx_merge {{branch: \"{}\"}}{note}\n", t.request.n, t.request.title, t.request.author, t.branch));
+    }
+    Ok(out)
+}
+
+/// Publish (or preview) for the MCP connector, as text.
+pub fn publish_for(hub: &Hub, repo: &str, message: &str, tag: Option<&str>, by: &str, dry_run: bool) -> Result<String> {
+    let out = publish_now(hub, repo, message, tag, by, dry_run)?;
+    Ok(match &out {
+        Outcome::Published { record, web, .. } => {
+            hub.live.emit(json!({ "type": "checkpoint", "repo": repo, "n": record.n, "sha": record.sha, "web": web, "user": by, "at": now_ms() }));
+            format!("published checkpoint #{} ({} change(s)) {}", record.n, record.changes, web.clone().unwrap_or_else(|| record.sha.clone()))
+        }
+        Outcome::NothingNew { .. } => "nothing new to publish: the remote already has this branch".into(),
+        Outcome::Drift { branch, imported, .. } => {
+            let what = if *imported == 0 { "the remote has commits this hub has not merged".to_string() } else { format!("{imported} change(s) reached the remote another way") };
+            format!("not published: {what}; they are on branch {branch}. hx_merge {{rev: \"{branch}\"}}, hx_land, then publish again.")
+        }
+        Outcome::DryRun { n, changes, url, .. } => format!("would publish checkpoint #{n} to {url} with {} change(s):\n{}", changes.len(), changes.join("\n")),
+    })
+}
+
 /// GET /api/checkpoints?repo=: the mirror, its checkpoints and any drift.
 pub async fn list(State(hub): State<Arc<Hub>>, Extension(c): Extension<Caller>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let repo = repo_param(&q)?;

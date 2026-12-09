@@ -537,7 +537,14 @@ enum Cmd {
         no_commit: bool,
     },
     /// Serve the hx tools to an agent over MCP (stdio).
-    Mcp,
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<McpCmd>,
+        /// Serve these projects (each a repository, or a folder of repositories);
+        /// default: the current repository.
+        #[arg(long = "project", num_args = 1..)]
+        projects: Vec<PathBuf>,
+    },
     /// Churn heatmap: which files and symbols change most, most recently.
     Heat {
         /// Look at the last N changes.
@@ -681,6 +688,20 @@ enum RemoteCmd {
     },
     List,
     Rm { name: String },
+}
+
+/// One-shot modes used by the hub's remote connector.
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Print the tool list as JSON.
+    #[command(hide = true)]
+    Tools,
+    /// Run one tool: JSON arguments on stdin, `{text, isError}` on stdout.
+    #[command(hide = true)]
+    Call { name: String },
+    /// Print the agent guidance for this repository.
+    #[command(hide = true)]
+    Instructions,
 }
 
 #[derive(Subcommand)]
@@ -1485,7 +1506,12 @@ fn run(cli: Cli) -> Result<()> {
             let p = hx_engine::patch::create(&repo, rev::resolve(&repo, &spec)?)?;
             ops::apply_print(&mut repo, &p, false, !no_commit, false, json)?;
         }
-        Cmd::Mcp => mcp::serve()?,
+        Cmd::Mcp { cmd, projects } => match cmd {
+            None => mcp::serve(&projects)?,
+            Some(McpCmd::Tools) => mcp::once(mcp::Once::Tools)?,
+            Some(McpCmd::Call { name }) => mcp::once(mcp::Once::Call(name))?,
+            Some(McpCmd::Instructions) => mcp::once(mcp::Once::Instructions)?,
+        },
         Cmd::Heat { limit, since, path, top, rev: spec } => human::heat(&open()?, &spec, limit, since, path, top, json)?,
         Cmd::Builds => human::builds(&open()?, json)?,
         Cmd::Cond { file, profile, macros } => human::cond(&open()?, file, profile, macros, json)?,

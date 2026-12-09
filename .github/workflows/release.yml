@@ -139,3 +139,8 @@ jobs:
           if [[ -n "$ext" ]]; then 7z a "$name.zip" "$name" >/dev/null; file="$name.zip"
           else tar czf "$name.tar.gz" "$name"; file="$name.tar.gz"; fi
           gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY" --clobber
+          # Claude Desktop extension: hx as a one-click MCP server.
+          case "${{ matrix.target }}" in *windows*) plat=win32;; *apple*) plat=darwin;; *) plat=linux;; esac
+          py=$(command -v python3 || command -v python)
+          "$py" scripts/mcpb.py "target/${{ matrix.target }}/release" "$TAG" "hacx-$TAG-${{ matrix.target }}.mcpb" "$plat"
+          gh release upload "$TAG" "hacx-$TAG-${{ matrix.target }}.mcpb" --repo "$GITHUB_REPOSITORY" --clobber
