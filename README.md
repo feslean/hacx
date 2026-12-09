@@ -281,3 +281,7 @@ Structural support (symbols, outlines, symbol-anchored edits and merges) via tre
 - **Time** is the wall-clock time of the agent process, and **$** is the cost the agent harness reported for that run.
 
 Results vary with the task and the model. Tasks that need more reading and touch more files gain more.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you state otherwise, any contribution you submit for inclusion in hacx is dual licensed as above, without additional terms or conditions.
