@@ -391,7 +391,7 @@ hx push        # share yours
 What to expect:
 
 - `hx push` only fast-forwards. If a teammate pushed first you get `fetch and merge first`: run `hx pull` (merges by function, so edits to different functions never conflict), then push again.
-- `hx fetch` alone downloads without merging: the hub's branches appear as `origin/main`, `origin/feature-x`; merge one with `hx merge origin/feature-x`. With Studio (or `hxd`) running, `main` and your branch are fetched for you as soon as someone pushes ([§10.3](#103-live-presence-and-background-fetch)); you only `hx pull` to merge.
+- `hx fetch` alone downloads without merging: the hub's branches appear as `origin/main`, `origin/feature-x`; merge one with `hx merge origin/feature-x`. With Studio (or `hxd`) running, `main` and your branch are fetched for you as soon as someone pushes and pulled when that can't disturb anything ([§10.3](#103-live-presence-background-fetch-and-auto-pull)); otherwise `hx pull` merges.
 - Push another branch with `hx push -b feature-x`.
 - The token is stored in `.hacx/remotes.json` on your machine only (never committed, never exported to git). To keep it out of files entirely, skip `--token` and set `HX_HUB_TOKEN` in your environment.
 - Commits carry your own name: set it once with `hx config user "Bob <bob@example.com>"` (default: your git name and email).
@@ -401,14 +401,27 @@ What to expect:
 
 **With agents:** nothing changes. Claude Code and other agents keep using `hx mcp` on your machine; you push when the work is ready. To let claude.ai or ChatGPT work on the hub directly, see [§12](#12-claude-and-chatgpt).
 
-### 10.3 Live presence and background fetch
+### 10.3 Live presence, background fetch and auto-pull
 
 With a remote that has a token, `hxd` (started by Studio, or by hand) joins the hub's live channel automatically. Everything below happens within a second or two, with no polling:
 
 - **Presence:** it publishes which files and functions you and your agents are editing, and receives everyone else's. Studio's **Organization** view shows every repository, branch, machine and agent, with live edit badges; click one to see that person's current text of the file.
-- **Teammates' pushes arrive by themselves:** when someone pushes to `main` or to the branch you're on, hxd fetches it right away, so `origin/main` is always current. Studio shows *"bob pushed 2 changes to main: run `hx pull` to merge them"*, and `hx status` says the same.
+- **Teammates' pushes arrive by themselves:** when someone pushes to `main` or to the branch you're on, hxd fetches it right away, so `origin/main` is always current.
+- **And are pulled when that's safe:** if they're for the branch you're on, hxd then fast-forwards it, and Studio's history shows them at once (*"Pulled 2 changes by bob into main"*). When it can't do that safely, nothing moves: Studio shows *"bob pushed 2 changes to main: run `hx pull` to merge them"* with the reason, and `hx status` says the same.
 
-**Background fetch never merges.** It only downloads, and only updates the hub's copy of your followed branches (`origin/main`, `origin/<your branch>`). Your branches, your working copy and your uncommitted edits change only when you run `hx pull` or `hx merge`. The cautions it takes:
+**Auto-pull only fast-forwards, and only when nothing can be disturbed.** It skips the pull, and says why, when:
+
+| Situation | Why it waits for you |
+|---|---|
+| Your branch has changes the hub doesn't | That's a real merge, which may need you: `hx pull` |
+| A merge is in progress | Finish or abort it first |
+| You have uncommitted edits in a file the pull changes | Your edit is never overwritten (edits in other files are fine) |
+| Someone holds a lease (claim) on a file the pull changes | An agent is working there; the file won't change under it |
+| A fetch, pull or push is running | Yours wins; the next push tries again |
+
+Files a pull writes aren't announced to the team as your edits. `hx config auto_pull off` keeps the background fetch but never moves your branch.
+
+**Background fetch itself never merges.** It only downloads, and only updates the hub's copy of your followed branches (`origin/main`, `origin/<your branch>`). The cautions it takes:
 
 | Risk | Safeguard |
 |---|---|
@@ -417,7 +430,7 @@ With a remote that has a token, `hxd` (started by Studio, or by hand) joins the 
 | A branch vanishing under you | It never removes `origin/*` branches the hub deleted; only a fetch you run does |
 | Downloading everything | Only the branch you're on and `main`; other branches arrive when you `hx fetch` |
 | Every machine hitting the hub at once | A random 0.5–2.5 s delay, pushes batched into one fetch, failures back off |
-| Agents acting on it | The agent instructions say never to pull or merge `origin/*` unless asked |
+| Agents acting on it | The agent instructions say never to pull or merge `origin/*` unless asked (auto-pull is hxd's, under the rules above) |
 
 Turn it off per repository with `hx config auto_fetch off`. Without hxd running (command line only), fetch by hand as usual: `hx fetch` or `hx pull`.
 
@@ -521,7 +534,8 @@ hx cond -p release                   # a summary over the whole project
 | `eol` | `keep` (default), `lf` | Line endings on commit |
 | `leases` | `warn` (default), `block` | What committing over someone else's lease does |
 | `git_sync` | `on` (default), `off` | Follow a git repository in the same folder |
-| `auto_fetch` | `on` (default), `off` | Let hxd fetch teammates' pushes to `main` and your branch in the background (never merges; [§10.3](#103-live-presence-and-background-fetch)) |
+| `auto_fetch` | `on` (default), `off` | Let hxd fetch teammates' pushes to `main` and your branch in the background ([§10.3](#103-live-presence-background-fetch-and-auto-pull)) |
+| `auto_pull` | `on` (default), `off` | After a background fetch, fast-forward the branch you're on when nothing can be disturbed ([§10.3](#103-live-presence-background-fetch-and-auto-pull)) |
 
 **Environment** (`hx`):
 

@@ -236,15 +236,7 @@ export type HxEvent =
       presence?: import("./coord").Presence[];
     }
   | { type: "tags_changed" }
-  | {
-      /** hxd fetched teammates' pushes in the background; nothing was merged. */
-      type: "remote_updated";
-      remote: string;
-      updated: string[];
-      objects: number;
-      incoming: { branch: string; remote_branch: string; tip: string; count: number } | null;
-      by?: string[];
-    }
+  | RemoteUpdated
   | { type: "git_import"; done: number; total: number }
   | {
       type: "git_synced";
@@ -260,6 +252,20 @@ export type HxEvent =
   | (import("./org").Org & { type: "org"; events: import("./org").OrgEvent[] })
   | { type: "lagged"; missed: number }
   | { type: "error"; error: string };
+
+/** hxd fetched teammates' pushes in the background, and fast-forwarded the
+ * current branch to them when that was safe (`pulled`); otherwise `incoming`
+ * is still waiting and `held` says why it wasn't pulled (null: auto_pull off). */
+export interface RemoteUpdated {
+  type: "remote_updated";
+  remote: string;
+  updated: string[];
+  objects: number;
+  incoming: { branch: string; remote_branch: string; tip: string; count: number } | null;
+  pulled?: { branch: string; from: string | null; to: string; count: number; files: string[] } | null;
+  held?: string | null;
+  by?: string[];
+}
 
 export class Client {
   readonly base: string;

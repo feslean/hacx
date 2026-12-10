@@ -51,6 +51,8 @@ export interface Org {
   error: string | null;
   now: number;
   sessions: OrgSession[];
+  /** The last background fetch while the current branch is still behind the hub. */
+  behind?: import("./api").RemoteUpdated | null;
 }
 
 export const EMPTY_ORG: Org = { remote: null, user: null, session: "", connected: false, error: null, now: 0, sessions: [] };

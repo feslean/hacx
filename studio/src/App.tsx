@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Client, type FileReport, type Graph, type Info, type LeaseViolation, type MergeInfo, type Status } from "./api";
+import { Client, type FileReport, type Graph, type Info, type LeaseViolation, type MergeInfo, type RemoteUpdated, type Status } from "./api";
 import { inTauri, sessionFromUrl, type Session } from "./connect";
 import StartScreen from "./components/StartScreen";
 import TopBar, { type View } from "./components/TopBar";
@@ -70,8 +70,16 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   // Following git: import progress, and the last thing picked up from git.
   const [importing, setImporting] = useState<{ done: number; total: number } | null>(null);
   const [gitNote, setGitNote] = useState<{ text: string; warn: boolean; at: number } | null>(null);
-  // Teammates' pushes fetched in the background (never merged): shown until pulled or dismissed.
-  const [incoming, setIncoming] = useState<{ branch: string; remoteBranch: string; count: number; by: string[] } | null>(null);
+  // Teammates' pushes fetched in the background that couldn't be pulled
+  // automatically: shown until pulled or dismissed, with the reason.
+  const [incoming, setIncoming] = useState<{ branch: string; remoteBranch: string; count: number; by: string[]; held: string | null } | null>(null);
+  // The last automatic pull, shown for a few seconds.
+  const [pulled, setPulled] = useState<{ branch: string; count: number; by: string[]; at: number } | null>(null);
+  const onRemote = useCallback((e: RemoteUpdated) => {
+    const i = e.incoming;
+    setIncoming(i && i.count > 0 ? { branch: i.branch, remoteBranch: i.remote_branch, count: i.count, by: e.by ?? [], held: e.held ?? null } : null);
+    if (e.pulled) setPulled({ branch: e.pulled.branch, count: e.pulled.count, by: e.by ?? [], at: Date.now() });
+  }, []);
 
   const loadProfiles = useCallback(() => {
     client
@@ -127,9 +135,11 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
       .then((o) => {
         setOrg(o);
         if (o.now) setSkew(o.now - Date.now());
+        // Pushes fetched before this window connected, still not pulled.
+        if (o.behind) onRemote(o.behind);
       })
       .catch(() => {});
-  }, [refresh, client]);
+  }, [refresh, client, onRemote]);
 
   // Live events: debounce refreshes, remember which files were just edited.
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -153,10 +163,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           setRevision((r) => r + 1);
         }
         if (e.type === "tags_changed") setTagsRev((r) => r + 1);
-        if (e.type === "remote_updated") {
-          const i = e.incoming;
-          setIncoming(i && i.count > 0 ? { branch: i.branch, remoteBranch: i.remote_branch, count: i.count, by: e.by ?? [] } : null);
-        }
+        if (e.type === "remote_updated") onRemote(e);
         // After a pull (or any move of this branch) the notice may be stale.
         if (e.type === "head_changed") setIncoming(null);
         if (e.type === "git_import") setImporting(e.done < e.total ? { done: e.done, total: e.total } : null);
@@ -197,7 +204,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
       clearTimeout(timer.current);
       dispose();
     };
-  }, [client, refresh, loadProfiles]);
+  }, [client, refresh, loadProfiles, onRemote]);
 
   // Fade the "live" marker after a while.
   useEffect(() => {
@@ -212,6 +219,7 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         return keep.length === a.length ? a : keep;
       });
       setGitNote((g) => (g && !g.warn && Date.now() - g.at > 10000 ? null : g));
+      setPulled((p) => (p && Date.now() - p.at > 10000 ? null : p));
     }, 1000);
     return () => clearInterval(t);
   }, []);
@@ -307,13 +315,25 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
           </span>
         </div>
       )}
-      {(alerts.length > 0 || gitNote || incoming) && (
+      {(alerts.length > 0 || gitNote || incoming || pulled) && (
         <div className="toasts">
+          {pulled && (
+            <div className="toast" onClick={() => setPulled(null)} title="Fast-forwarded automatically (hx config auto_pull off to stop). Click to dismiss.">
+              <span className="hub-mark">hub</span> Pulled {pulled.count} change{pulled.count === 1 ? "" : "s"}
+              {pulled.by.length > 0 && (
+                <>
+                  {" "}by <b>{pulled.by.join(", ")}</b>
+                </>
+              )}{" "}
+              into <span className="mono">{pulled.branch}</span>
+            </div>
+          )}
           {incoming && (
-            <div className="toast" onClick={() => setIncoming(null)} title="Fetched in the background; nothing was merged. Click to dismiss.">
+            <div className={`toast ${incoming.held ? "warn" : ""}`} onClick={() => setIncoming(null)} title="Fetched in the background; nothing was merged. Click to dismiss.">
               <span className="hub-mark">hub</span>{" "}
               {incoming.by.length > 0 ? <b>{incoming.by.join(", ")}</b> : "Teammates"} pushed {incoming.count} change{incoming.count === 1 ? "" : "s"} to{" "}
               <span className="mono">{incoming.branch}</span>: run <span className="mono">hx pull</span> to merge {incoming.count === 1 ? "it" : "them"}
+              {incoming.held && <div className="toast-why">Not pulled automatically: {incoming.held}</div>}
             </div>
           )}
           {gitNote && (

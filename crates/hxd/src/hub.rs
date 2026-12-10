@@ -23,8 +23,20 @@
 //!   doesn't hit the hub at once; failures back off;
 //! - `hx config auto_fetch off` turns it off.
 //!
-//! It then emits `{ type: "remote_updated", updated, incoming, by }`, where
-//! `incoming` is what the current branch doesn't have yet. Nothing is merged.
+//! Auto-pull: when the hub has changes for the current branch, hxd then
+//! fast-forwards it, only when that can't disturb anyone — the branch has no
+//! changes of its own the hub lacks (a plain fast-forward, never a merge), no
+//! merge is in progress, no uncommitted edit sits on a file the pull changes,
+//! no lease claims one of those files, and no fetch, pull or push is running.
+//! Otherwise nothing moves and the reason is reported. `hx config auto_pull
+//! off` keeps fetching but never moves the branch.
+//!
+//! It then emits `{ type: "remote_updated", updated, incoming, pulled, held,
+//! by }`: `pulled` is `{ branch, from, to, count, files }` when the branch
+//! was fast-forwarded, else `incoming` is what the current branch doesn't
+//! have yet and `held` why it wasn't pulled. While the branch is behind, the
+//! event is also kept in the `org` state as `behind`, so a client that
+//! connects later still sees it; any move of HEAD clears it.
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -60,13 +72,16 @@ pub struct Org {
     pub sessions: Value,
     /// The last background fetch's error, if it failed.
     pub fetch_error: Option<String>,
+    /// The last `remote_updated` event while the current branch is behind
+    /// (cleared once it isn't), for clients that connect later.
+    pub behind: Option<Value>,
 }
 
 impl Org {
     pub fn to_json(&self) -> Value {
         json!({
             "remote": self.remote, "user": self.user, "session": self.session, "connected": self.connected,
-            "error": self.error, "fetch_error": self.fetch_error, "now": self.now, "sessions": if self.sessions.is_null() { json!([]) } else { self.sessions.clone() },
+            "error": self.error, "fetch_error": self.fetch_error, "behind": self.behind, "now": self.now, "sessions": if self.sessions.is_null() { json!([]) } else { self.sessions.clone() },
         })
     }
 }
@@ -92,6 +107,11 @@ pub fn text_for(bytes: Option<&[u8]>) -> Option<String> {
 
 fn set<F: FnOnce(&mut Org)>(state: &AppState, f: F) {
     f(&mut state.org.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// HEAD moved (a pull, commit or switch): what was waiting may be stale.
+pub fn head_moved(state: &AppState) {
+    set(state, |o| o.behind = None);
 }
 
 fn remote(state: &AppState) -> Option<Remote> {
@@ -150,6 +170,8 @@ fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
                 Ok(Some(ev)) => {
                     if let Some(mut ev) = ev {
                         ev["by"] = json!(by);
+                        let behind = ev["incoming"].is_object().then(|| ev.clone());
+                        set(&state, |o| o.behind = behind);
                         state.emit(ev);
                     }
                     set(&state, |o| o.fetch_error = None);
@@ -172,9 +194,10 @@ fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
     }
 }
 
-/// `Ok(None)`: the lock was busy. `Ok(Some(None))`: nothing new.
+/// `Ok(None)`: the lock was busy. `Ok(Some(None))`: nothing new, and the
+/// current branch isn't behind.
 fn fetch_once(state: &AppState) -> anyhow::Result<Option<Option<Value>>> {
-    let repo = state.repo()?;
+    let mut repo = state.repo()?;
     if !repo.config().auto_fetch {
         return Ok(Some(None));
     }
@@ -182,14 +205,98 @@ fn fetch_once(state: &AppState) -> anyhow::Result<Option<Option<Value>>> {
     let name = r.name.clone();
     let opts = hx_remote::FetchOpts { only: Some(followed(&repo)), prune: false, wait: false };
     let Some(out) = hx_remote::fetch_with(&repo, r, &opts)? else { return Ok(None) };
-    if out.updated.is_empty() {
-        return Ok(Some(None));
-    }
-    let incoming = match repo.head()?.branch {
+    let mut incoming = match repo.head()?.branch {
         Some(b) => hx_remote::incoming(&repo, &name, &b)?,
         None => None,
     };
-    Ok(Some(Some(json!({ "type": "remote_updated", "remote": name, "updated": out.updated, "objects": out.objects, "incoming": incoming }))))
+    // Also when nothing was new: what an earlier (manual) fetch brought may
+    // still be waiting.
+    if out.updated.is_empty() && incoming.is_none() {
+        return Ok(Some(None));
+    }
+    let (mut pulled, mut held) = (None, None);
+    if let Some(i) = &incoming {
+        match auto_pull(&mut repo, i) {
+            Pull::Off => {}
+            Pull::Held(why) => held = Some(why),
+            Pull::Done(p) => {
+                pulled = Some(p);
+                incoming = None;
+            }
+        }
+    }
+    Ok(Some(Some(json!({
+        "type": "remote_updated", "remote": name, "updated": out.updated, "objects": out.objects,
+        "incoming": incoming, "pulled": pulled, "held": held,
+    }))))
+}
+
+enum Pull {
+    /// `auto_pull` is off.
+    Off,
+    /// Not pulled, and why.
+    Held(String),
+    /// Fast-forwarded: `{ branch, from, to, count, files }`.
+    Done(Value),
+}
+
+/// Fast-forward the current branch to `inc` when that can't disturb anyone
+/// (see the module docs); otherwise say why not.
+fn auto_pull(repo: &mut Repo, inc: &hx_remote::Incoming) -> Pull {
+    if !repo.config().auto_pull {
+        return Pull::Off;
+    }
+    match try_pull(repo, inc) {
+        Ok(p) => p,
+        Err(e) => Pull::Held(format!("{e:#}")),
+    }
+}
+
+fn try_pull(repo: &mut Repo, inc: &hx_remote::Incoming) -> anyhow::Result<Pull> {
+    use hx_engine::{checkout, coord, integrate};
+    let held = |why: String| Ok(Pull::Held(why));
+    if integrate::state(repo)?.is_some() {
+        return held("a merge is in progress".into());
+    }
+    let head = repo.head()?;
+    if let Some(h) = head.id
+        && !integrate::is_ancestor(repo, h, inc.tip)?
+    {
+        return held(format!("{} has changes of its own that {} doesn't: `hx pull` merges them", inc.branch, inc.remote_branch));
+    }
+    let from = flat_at(repo, head.id)?;
+    let to = flat_at(repo, Some(inc.tip))?;
+    let touched = pull_touches(&from, &to);
+    let work = worktree::scan(repo, false)?;
+    let dirty: Vec<String> = worktree::compare(&from, &work).into_iter().map(|c| c.path).collect();
+    if let Some(p) = touched.iter().find(|p| dirty.contains(p)) {
+        return held(format!("uncommitted edits in {p}, which the pull changes"));
+    }
+    if let Some(l) = coord::leases(repo)?.into_iter().find(|l| claims_any(&l.target, &touched)) {
+        return held(format!("{} has claimed {}, which the pull changes", l.holder, l.target));
+    }
+    // One fetch, pull or push at a time; a manual one wins.
+    let Some(_lock) = hx_remote::FetchLock::take(repo, false)? else {
+        return held("another fetch, pull or push is running".into());
+    };
+    if repo.head()?.id != head.id {
+        return held(format!("{} moved meanwhile", inc.branch));
+    }
+    // Refuses before writing anything if a local edit appeared meanwhile.
+    let files = checkout::update(repo, &from, &to)?;
+    repo.update_head(inc.tip)?;
+    Ok(Pull::Done(json!({ "branch": inc.branch, "from": head.id, "to": inc.tip, "count": inc.count, "files": files })))
+}
+
+/// Paths a fast-forward from `from` to `to` writes.
+fn pull_touches(from: &hx_core::tree::FlatTree, to: &hx_core::tree::FlatTree) -> Vec<String> {
+    worktree::compare(from, to).into_iter().map(|c| c.path).collect()
+}
+
+/// Does a lease on `target` (`path` or `path::Symbol`) cover one of `paths`?
+fn claims_any(target: &str, paths: &[String]) -> bool {
+    let path = target.split("::").next().unwrap_or(target);
+    paths.iter().any(|p| p == path)
 }
 
 /// Files with uncommitted edits, as the hub wants them.
@@ -348,6 +455,15 @@ mod tests {
         assert!(!wants_fetch(&json!({ "type": "ref", "repo": "acme/other", "branch": "main" }), "acme/app", &f));
         assert!(!wants_fetch(&json!({ "type": "ref", "repo": "acme/app", "branch": "experiment" }), "acme/app", &f));
         assert!(!wants_fetch(&json!({ "type": "edit", "repo": "acme/app", "branch": "main" }), "acme/app", &f));
+    }
+
+    #[test]
+    fn leases_on_a_file_or_its_symbols_hold_the_pull() {
+        let paths = vec!["src/a.rs".to_string()];
+        assert!(claims_any("src/a.rs", &paths));
+        assert!(claims_any("src/a.rs::Parser::parse", &paths));
+        assert!(!claims_any("src/b.rs::x", &paths));
+        assert!(!claims_any("src/a.rs.bak", &paths));
     }
 
     #[test]

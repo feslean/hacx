@@ -455,6 +455,7 @@ input { font: inherit; }
 .toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
 .toast { background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px 12px; font-size: 12.5px; cursor: pointer; max-width: 420px; box-shadow: 0 6px 24px rgba(0,0,0,.35); }
 .toast.warn { border-color: rgba(248, 113, 113, .6); }
+.toast-why { margin-top: 4px; color: var(--muted, #9aa3ad); font-size: 11.5px; }
 .schip.renamed { color: var(--c-api); }
 
 /* ---- phase 8: organization presence ------------------------------------ */

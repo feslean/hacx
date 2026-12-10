@@ -349,7 +349,7 @@ enum Cmd {
         #[arg(long, default_value = "@")]
         at: String,
     },
-    /// Read or set repository config: eol (keep|lf), user, leases (warn|block), git_sync (on|off), auto_fetch (on|off).
+    /// Read or set repository config: eol (keep|lf), user, leases (warn|block), git_sync (on|off), auto_fetch (on|off), auto_pull (on|off).
     Config { key: Option<String>, value: Option<String> },
     /// Git interoperability.
     Git {
@@ -1353,12 +1353,19 @@ fn run(cli: Cli) -> Result<()> {
                         _ => bail!("auto_fetch must be on or off"),
                     }
                 }
-                (Some(k @ ("eol" | "user" | "leases" | "git_sync" | "auto_fetch")), None) => {
+                (Some("auto_pull"), Some(v)) => {
+                    cfg.auto_pull = match v.as_str() {
+                        "on" | "true" => true,
+                        "off" | "false" => false,
+                        _ => bail!("auto_pull must be on or off"),
+                    }
+                }
+                (Some(k @ ("eol" | "user" | "leases" | "git_sync" | "auto_fetch" | "auto_pull")), None) => {
                     let v = serde_json::to_value(&cfg)?[k].clone();
                     emit(json, json!({ k: v }), || v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
                     return Ok(());
                 }
-                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases, git_sync, auto_fetch)"),
+                (Some(k), _) => bail!("unknown config key {k} (known: eol, user, leases, git_sync, auto_fetch, auto_pull)"),
             }
             repo.save_config(cfg.clone())?;
             emit(json, json!({ "ok": true }), || "ok".into());

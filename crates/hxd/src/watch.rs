@@ -127,6 +127,7 @@ fn run(state: Arc<AppState>, rx: mpsc::Receiver<notify::Result<notify::Event>>) 
         if head
             && let Ok(h) = repo.head()
                 && Some(&h) != last_head.as_ref() {
+                    crate::hub::head_moved(&state);
                     state.emit(json!({ "type": "head_changed", "branch": h.branch, "head": h.id }));
                     last_head = Some(h);
                     // A commit changes every file's status vs HEAD: let clients refresh.
@@ -220,6 +221,11 @@ fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree, seen: &mut HashMap
             };
             let agent = hx_engine::coord::attribute(repo, &targets);
             let by = agent.clone().unwrap_or_else(|| me.clone());
+            // A file that now matches HEAD was written by a pull, switch or
+            // revert, not edited: nothing to tell the team or to check leases on.
+            if vs_head.is_none() {
+                return json!({ "path": e.path, "edit": e.status, "vs_head": vs_head, "delta": delta, "by": by, "agent": agent });
+            }
             crate::hub::send(
                 state,
                 crate::hub::Edit {

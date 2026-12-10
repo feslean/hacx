@@ -53,9 +53,13 @@ pub struct Config {
     #[serde(default = "yes")]
     pub git_sync: bool,
     /// Let hxd fetch the hub's pushes to followed branches in the background
-    /// (`<remote>/<branch>` only; never merges).
+    /// (`<remote>/<branch>` only; moving a local branch is `auto_pull`'s).
     #[serde(default = "yes")]
     pub auto_fetch: bool,
+    /// After a background fetch, let hxd fast-forward the current branch to
+    /// the hub's when nothing can be disturbed (see hxd's hub module).
+    #[serde(default = "yes")]
+    pub auto_pull: bool,
 }
 
 fn yes() -> bool {
@@ -115,7 +119,7 @@ impl Repo {
         for sub in SUBDIRS {
             fs::create_dir_all(dir.join(sub))?;
         }
-        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None, leases: LeasePolicy::Warn, git_sync: true, auto_fetch: true };
+        let config = Config { format_version: FORMAT_VERSION, eol: Eol::Keep, user: None, leases: LeasePolicy::Warn, git_sync: true, auto_fetch: true, auto_pull: true };
         fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&config)?)?;
         fs::write(dir.join("HEAD"), format!("ref: heads/{DEFAULT_BRANCH}\n"))?;
         Ok(Repo { root, store: dir.clone(), local: dir, lane: None, config })
