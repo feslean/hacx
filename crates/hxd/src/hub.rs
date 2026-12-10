@@ -154,6 +154,10 @@ fn jitter() -> Duration {
     Duration::from_millis(500 + (n % 2000) as u64)
 }
 
+/// Waits before retrying a background fetch that failed (then it waits for
+/// the next push or reconnect).
+const RETRY_BACKOFF: [Duration; 4] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300)];
+
 fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
     while let Ok(first) = rx.recv() {
         // Batch pushes that arrive while we wait.
@@ -164,7 +168,7 @@ fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
         }
         by.sort();
         by.dedup();
-        let mut tries = 0;
+        let (mut tries, mut failures) = (0, 0);
         loop {
             match fetch_once(&state) {
                 Ok(Some(ev)) => {
@@ -184,10 +188,15 @@ fn fetcher(state: Arc<AppState>, rx: mpsc::Receiver<Option<String>>) {
                     std::thread::sleep(Duration::from_secs(3));
                 }
                 Ok(None) => break,
+                // A network hiccup: try again, backing off, so a failed
+                // catch-up doesn't wait for the next push.
                 Err(e) => {
                     set(&state, |o| o.fetch_error = Some(format!("{e:#}")));
-                    std::thread::sleep(Duration::from_secs(30));
-                    break;
+                    if failures >= RETRY_BACKOFF.len() {
+                        break;
+                    }
+                    std::thread::sleep(RETRY_BACKOFF[failures]);
+                    failures += 1;
                 }
             }
         }
