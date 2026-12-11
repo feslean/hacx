@@ -5,3 +5,9 @@
 /scripts/demo/shop/
 /scripts/demo/explore.txt
 /scripts/demo/edit.txt
+/scripts/demo/studio/hacx/
+/scripts/demo/studio/video/
+/scripts/demo/studio/gif_frames/
+/scripts/demo/studio/node_modules/
+/scripts/demo/studio/package*.json
+/scripts/demo/studio/*.json

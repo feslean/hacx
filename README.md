@@ -151,6 +151,8 @@ Beyond cost:
 
 A desktop app for the humans supervising agents:
 
+![hacx Studio: a file's 3D planetary system, lineage replaying commits across it, and Claude, Codex and Gemini agents shown live on the files they are editing](docs/studio.gif)
+
 - **Project map, in 2D and 3D**: components, files and functions as a graph, with edges for imports and calls.
 - **Live agents**: see which files and functions each agent is editing as it happens, and click through to the code.
 - **Right-click any API or relation**: open the function **locked** to its definition, or the **caller and the callee side by side**, with the call line highlighted.
