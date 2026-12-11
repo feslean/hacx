@@ -1,8 +1,14 @@
 # hacx
 
+*human-agent collaborative experience*
+
 **Version control built for AI coding agents, with a visual cockpit for the humans working beside them.**
 
-On the same task with the same model, an agent working through hacx spent **55% fewer tokens** and finished **42% faster** than with a conventional versioning tool.
+| 🪙 Tokens | ⏱️ Time | 💵 Cost per task |
+|:---:|:---:|:---:|
+| **−55%** | **−42%** | **−48%** |
+
+On the same task with the same model, an agent working through hacx spent **55% fewer tokens** and finished **42% faster** than with a conventional versioning tool. Agents pay for every tool call by re-reading their whole context, so hacx answers in fewer, better-aimed calls: one call to understand the code, one to change it. See [the numbers](#the-numbers).
 
 ```
 hx explore login rate limit tests # one call: the code, its callers, its tests, the project's rules
