@@ -1,3 +1,7 @@
 /target
 .hacx/
 .claude/
+# demo GIF build outputs
+/scripts/demo/shop/
+/scripts/demo/explore.txt
+/scripts/demo/edit.txt

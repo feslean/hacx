@@ -10,6 +10,8 @@
 
 On the same task with the same model, an agent working through hacx spent **55% fewer tokens** and finished **42% faster** than with a conventional versioning tool. Agents pay for every tool call by re-reading their whole context, so hacx answers in fewer, better-aimed calls: one call to understand the code, one to change it. See [the numbers](#the-numbers).
 
+![hacx demo: hx explore gathers the rules, precedent, wiring, code and tests for a task in one call, then hx edit applies three edits across two files and commits in one call](docs/demo.gif)
+
 ```
 hx explore login rate limit tests # one call: the code, its callers, its tests, the project's rules
 hx code src/auth.rs::login        # any extra definitions, in one call
