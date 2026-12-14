@@ -212,10 +212,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![open_repo, recent_repos])
         .build(tauri::generate_context!())
         .expect("building hacx Studio")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
-                stop_daemons(app);
-            }
+        .run(|app, event| match event {
+            RunEvent::Exit => stop_daemons(app),
+            // Popped-out panels live only as long as the main window.
+            RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => app.exit(0),
+            _ => {}
         });
 }
 

@@ -11,7 +11,8 @@ interface Props {
   statusByPath: Map<string, FileReport>;
   selected: string | null;
   liveEdits: Map<string, number>;
-  onSelect: (path: string) => void;
+  /** `newTab`: Ctrl/Cmd+click or middle click. */
+  onSelect: (path: string, newTab: boolean) => void;
 }
 
 export default function FileList({ graph, statusByPath, selected, liveEdits, onSelect }: Props) {
@@ -64,7 +65,8 @@ export default function FileList({ graph, statusByPath, selected, liveEdits, onS
                   key={p}
                   className={`file ${p === selected ? "sel" : ""} ${liveEdits.has(p) ? "live" : ""} ${hot ? "being-edited" : ""}`}
                   style={hot ? ({ "--ed": editorColor(hot) } as React.CSSProperties) : undefined}
-                  onClick={() => onSelect(p)}
+                  onClick={(e) => onSelect(p, e.ctrlKey || e.metaKey)}
+                  onAuxClick={(e) => e.button === 1 && onSelect(p, true)}
                   title={(ls.length ? `${p}\n${lockTitle}` : p) + heatTitle}
                 >
                   <span className="name">{baseName(p)}</span>

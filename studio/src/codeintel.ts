@@ -111,6 +111,7 @@ export function symbolOf(graph: Graph | null, t: { path: string; symbol?: string
 let cacheRev = -1;
 const returnsCache = new Map<string, Promise<Exits | null>>();
 const whyCache = new Map<string, Promise<string | null>>();
+const textCache = new Map<string, Promise<string | null>>();
 
 /** Forget cached answers after an edit (`revision` from the live feed). */
 export function syncCaches(revision: number) {
@@ -118,6 +119,7 @@ export function syncCaches(revision: number) {
     cacheRev = revision;
     returnsCache.clear();
     whyCache.clear();
+    textCache.clear();
     for (const p of fileModels.keys()) staleModels.add(p);
   }
 }
@@ -130,6 +132,104 @@ export function returnsOf(client: Client, path: string, symbol: string): Promise
     returnsCache.set(k, p);
   }
   return p;
+}
+
+/** A file's text in the working copy (null when unreadable or binary). */
+export function textOf(client: Client, path: string): Promise<string | null> {
+  let p = textCache.get(path);
+  if (!p) {
+    p = client
+      .file(path)
+      .then((r) => (r.binary ? null : (r.text ?? null)))
+      .catch(() => null);
+    textCache.set(path, p);
+  }
+  return p;
+}
+
+/** A definition a function's body names. */
+export interface Use {
+  sym: Symbol;
+  path: string;
+  /** Not in this file nor one it imports: matched by name anywhere, may be ambiguous. */
+  guess: boolean;
+}
+
+/** Comments and string/char literals blanked out (C-like and #-comment languages), keeping line breaks. */
+function codeOnly(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`/g, (m) => m.replace(/[^\n]/g, " "));
+}
+
+/**
+ * Every repository definition the function's body names (macros, types,
+ * constants, globals, functions), each found in this file first, then in
+ * files it imports, then anywhere (when only one definition has the name).
+ */
+export function usesOf(graph: Graph, path: string, fn: Symbol, text: string): Use[] {
+  const lines = codeOnly(text).split("\n").slice(fn.start_line - 1, fn.end_line);
+  const words = new Set(lines.join("\n").match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []);
+  words.delete(fn.name);
+  const imported = new Set(graph.edges.filter((e) => e.kind === "import" && e.from === path).map((e) => e.to));
+  const inside = (d: { sym: Symbol; path: string }) => d.path === path && d.sym.start_line >= fn.start_line && d.sym.end_line <= fn.end_line;
+  const byName = new Map<string, { sym: Symbol; path: string }[]>();
+  for (const f of graph.files)
+    for (const s of f.symbols) {
+      if (!words.has(s.name) || s.kind === "field" || s.kind === "parameter") continue;
+      const d = { sym: s, path: f.path };
+      if (!inside(d)) byName.set(s.name, [...(byName.get(s.name) ?? []), d]);
+    }
+  // A definition beats its prototype or forward declaration.
+  const best = (ds: { sym: Symbol; path: string }[]) => ds.find((d) => d.sym.kind !== "prototype") ?? ds[0];
+  const out: Use[] = [];
+  for (const defs of byName.values()) {
+    const own = defs.filter((d) => d.path === path);
+    const imp = defs.filter((d) => imported.has(d.path));
+    let pick = best(own.length ? own : imp.length ? imp : defs);
+    const real = defs.filter((d) => d.sym.kind !== "prototype");
+    // A header's prototype: go to the one body it declares.
+    if (pick?.sym.kind === "prototype" && real.length === 1) pick = real[0];
+    if (pick) out.push({ ...pick, guess: !own.length && !imp.length && real.length > 1 });
+  }
+  // Types and constants, then macros, then functions.
+  const order = (u: Use) => (u.sym.kind === "macro" ? 1 : isFunction(u.sym) ? 2 : 0);
+  return out.sort((a, b) => order(a) - order(b) || a.sym.kind.localeCompare(b.sym.kind) || a.sym.name.localeCompare(b.sym.name));
+}
+
+/** Put text on the clipboard (with a fallback for webviews without the async API). */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const t = document.createElement("textarea");
+    t.value = text;
+    t.style.position = "fixed";
+    t.style.opacity = "0";
+    document.body.appendChild(t);
+    t.select();
+    const ok = document.execCommand("copy");
+    t.remove();
+    return ok;
+  }
+}
+
+/** Ctrl/Cmd+click (with or without Shift) or a middle click: open in a new tab. */
+export const wantsNewTab = (e: { ctrlKey: boolean; metaKey: boolean; button?: number }) => e.ctrlKey || e.metaKey || e.button === 1;
+
+/** Plain-text list of exits, for the clipboard. */
+export function exitsText(x: Exits, name: string): string {
+  const head = `${name}${x.signature ? `\n${x.signature}` : ""}\nreturns${x.returns ? ` ${x.returns}` : ""}:`;
+  const w = Math.max(6, ...x.exits.map((e) => exitLabel(e).length));
+  const rows = x.exits.map((e) => `  L${String(e.line).padEnd(5)} ${exitLabel(e).padEnd(w)}  ${e.value || "(nothing)"}`);
+  if (x.falls_through) rows.push("  …or runs to the end without a value");
+  return [head, ...(rows.length ? rows : ["  (no exits found)"])].join("\n");
+}
+
+/** Plain-text list of used definitions, for the clipboard. */
+export function usesText(uses: Use[], name: string, path: string): string {
+  const w = Math.max(4, ...uses.map((u) => u.sym.kind.length));
+  const n = Math.max(4, ...uses.map((u) => u.sym.name.length));
+  return [`Used by ${name} (${path}):`, ...uses.map((u) => `  ${u.sym.kind.padEnd(w)}  ${u.sym.name.padEnd(n)}  ${u.path}:${u.sym.start_line}${u.guess ? "  (by name)" : ""}`)].join("\n");
 }
 
 function lastChangeOf(client: Client, path: string, symbol: string): Promise<string | null> {

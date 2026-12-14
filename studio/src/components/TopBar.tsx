@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { shortId, type Info, type Status } from "../api";
 import { agentColor, leftOf, useCoord } from "../coord";
 import { useLens } from "../lens";
@@ -14,9 +15,11 @@ interface Props {
   setView: (v: View) => void;
   onClose?: () => void;
   onSettings?: () => void;
+  /** Extra controls, before the settings button. */
+  extra?: ReactNode;
 }
 
-export default function TopBar({ info, root, status, live, view, setView, onClose, onSettings }: Props) {
+export default function TopBar({ info, root, status, live, view, setView, onClose, onSettings, extra }: Props) {
   const repoName = (info?.root || root).split(/[\\/]/).filter(Boolean).pop() ?? "repo";
   const dirty = status && !status.clean ? status.files.length : 0;
   const coord = useCoord();
@@ -75,6 +78,7 @@ export default function TopBar({ info, root, status, live, view, setView, onClos
         <button className={`chip lens ${lens.heatOn ? "on heat" : ""}`} onClick={() => lens.setHeatOn(!lens.heatOn)} title="Color files by how often and how recently they changed">
           🔥 heat
         </button>
+        {extra}
         {onSettings && (
           <button className="chip lens settings-btn" onClick={onSettings} title="Customize the look of everything (Ctrl+,)">
             ⛭ settings

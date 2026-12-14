@@ -5,7 +5,8 @@ interface Props {
   file: FileNode | null;
   report?: FileReport;
   selected?: string;
-  onSelect: (symbolPath: string) => void;
+  /** `newTab`: Ctrl/Cmd+click or middle click. */
+  onSelect: (symbolPath: string, newTab: boolean) => void;
 }
 
 const SIGIL = { added: "+", modified: "~", removed: "−", renamed: "›" } as const;
@@ -51,7 +52,7 @@ export default function SymbolPanel({ file, report, selected, onSelect }: Props)
               const qual = dot > 0 ? s.path.slice(0, dot) : "";
               const ch = changed.get(s.path);
               return (
-                <div key={`${s.kind}:${s.path}:${s.start_line}`} className={`sym cls-${cls} ${selected === s.path ? "sel" : ""}`} onClick={() => onSelect(s.path)} title={s.signature}>
+                <div key={`${s.kind}:${s.path}:${s.start_line}`} className={`sym cls-${cls} ${selected === s.path ? "sel" : ""}`} onClick={(e) => onSelect(s.path, e.ctrlKey || e.metaKey)} onAuxClick={(e) => e.button === 1 && onSelect(s.path, true)} title={s.signature}>
                   <span className={`sw bg-${cls}`} />
                   <span className="nm">
                     {ch && <span className={`chg st ${ch}`}>{SIGIL[ch]}</span>}

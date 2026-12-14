@@ -16,6 +16,18 @@ import { LensContext, type FileHeat, type Lens, type Profile } from "./lens";
 import { EMPTY_ORG, OrgContext, type LocalEdit, type Org, type OrgEvent } from "./org";
 import OrgView from "./components/OrgView";
 import SettingsPanel from "./components/SettingsPanel";
+import CodeTabs, { type CodeTab } from "./components/CodeTabs";
+import { Dock, DropZones, Splitter } from "./components/Dock";
+import { defaultLayout, dockOf, floatPanel, hidePanel, loadLayout, movePanel, PANELS, saveLayout, showPanel, type DockId, type Layout, type PanelId } from "./layout";
+import PanelWindow from "./components/PanelWindow";
+import { channel, openPopout, popoutPanel, type PopMsg } from "./popout";
+
+/** How to open a place: in the current code tab (default) or a new one. */
+export interface NavHow {
+  newTab?: boolean;
+}
+
+const newTabId = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 export interface Nav {
   path: string;
@@ -38,6 +50,8 @@ function paneSide(role: Nav["role"], i: number): "caller" | "callee" | undefined
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(() => sessionFromUrl());
+  const [panel] = useState(popoutPanel);
+  if (session && panel) return <PanelWindow session={session} panel={panel} />;
   if (!session) return <StartScreen onOpen={setSession} />;
   return <Workspace key={`${session.port}:${session.token}`} session={session} onClose={() => setSession(null)} />;
 }
@@ -50,15 +64,79 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState(false);
   const [view, setView] = useState<View>("map");
-  const [nav, setNav] = useState<Nav | null>(null);
-  // Where you have been, for back/forward (Alt+←/→, mouse side buttons).
+  // Open code tabs, kept per repository; `nav` is the active tab's place.
+  const tabsKey = `hacx.tabs:${session.root}`;
+  const [tabs, setTabs] = useState<CodeTab[]>(() => {
+    try {
+      const t = JSON.parse(localStorage.getItem(tabsKey) ?? "") as { tabs: CodeTab[]; active: string };
+      return Array.isArray(t.tabs) ? t.tabs.filter((x) => x && typeof x.id === "string" && x.nav?.path) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    try {
+      return (JSON.parse(localStorage.getItem(tabsKey) ?? "") as { active: string }).active ?? "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => localStorage.setItem(tabsKey, JSON.stringify({ tabs, active: activeTab })), [tabs, activeTab, tabsKey]);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeRef = useRef(activeTab);
+  activeRef.current = activeTab;
+  const nav = tabs.find((t) => t.id === activeTab)?.nav ?? null;
+  /** Show `n` in tab `id` (the active tab by default; a new one if there is none). */
+  const setNav = useCallback((n: Nav, id = activeRef.current) => {
+    if (id && tabsRef.current.some((t) => t.id === id)) {
+      setTabs((ts) => ts.map((t) => (t.id === id ? { ...t, nav: n } : t)));
+      return;
+    }
+    const t = { id: newTabId(), nav: n };
+    tabsRef.current = [...tabsRef.current, t];
+    activeRef.current = t.id;
+    setTabs((ts) => [...ts, t]);
+    setActiveTab(t.id);
+  }, []);
+  /** Open `n` in a new tab right of the active one, and switch to it. */
+  const openTab = useCallback((n: Nav) => {
+    const t = { id: newTabId(), nav: n };
+    const after = activeRef.current;
+    const ts = [...tabsRef.current];
+    const i = ts.findIndex((x) => x.id === after);
+    ts.splice(i < 0 ? ts.length : i + 1, 0, t);
+    tabsRef.current = ts;
+    activeRef.current = t.id;
+    setTabs(ts);
+    setActiveTab(t.id);
+  }, []);
+  const closeTab = useCallback((id: string) => {
+    const ts = tabsRef.current;
+    const i = ts.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const rest = ts.filter((t) => t.id !== id);
+    tabsRef.current = rest;
+    setTabs(rest);
+    if (activeRef.current === id) {
+      const next = rest[Math.min(i, rest.length - 1)]?.id ?? "";
+      activeRef.current = next;
+      setActiveTab(next);
+    }
+  }, []);
+  // Where you have been, for back/forward (Alt+←/→, mouse side buttons): a tab and its place.
   const navRef = useRef<Nav | null>(null);
   navRef.current = nav;
-  const [past, setPast] = useState<Nav[]>([]);
-  const [future, setFuture] = useState<Nav[]>([]);
+  const [past, setPast] = useState<{ tab: string; nav: Nav }[]>([]);
+  const [future, setFuture] = useState<{ tab: string; nav: Nav }[]>([]);
   // The function the inspector shows: the selected one, then the cursor's.
   const [focus, setFocus] = useState<Target | null>(null);
-  const [rightTab, setRightTab] = useState<"inspect" | "symbols">("inspect");
+  // Docked panels around the main view.
+  const [layout, setLayout] = useState<Layout>(loadLayout);
+  useEffect(() => saveLayout(layout), [layout]);
+  const [dragging, setDragging] = useState<PanelId | null>(null);
+  const [split, setSplit] = useState(0.5);
+  const splitBox = useRef<HTMLDivElement>(null);
   // path -> time of last live edit (drives pulses and line flashes)
   const [liveEdits, setLiveEdits] = useState<Map<string, number>>(new Map());
   const [revision, setRevision] = useState(0);
@@ -249,31 +327,45 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
     return m;
   }, [status]);
 
-  const navigate = useCallback((n: Nav, openCode = true) => {
-    const cur = navRef.current;
-    if (cur && openCode && (cur.path !== n.path || cur.symbol !== n.symbol || cur.line !== n.line)) {
-      setPast((p) => [...p.slice(-99), cur]);
-      setFuture([]);
-    }
-    setNav(n);
-    if (openCode) setView("code");
-  }, []);
+  const navigate = useCallback(
+    (n: Nav, openCode = true, newTab = false) => {
+      const cur = navRef.current;
+      if (cur && openCode && (newTab || cur.path !== n.path || cur.symbol !== n.symbol || cur.line !== n.line)) {
+        setPast((p) => [...p.slice(-99), { tab: activeRef.current, nav: cur }]);
+        setFuture([]);
+      }
+      if (newTab) openTab(n);
+      else setNav(n);
+      if (openCode) setView("code");
+    },
+    [openTab, setNav],
+  );
+  /** For panels: show `n` in the current tab, or in a new one. */
+  const go = useCallback((n: Nav, how?: NavHow) => navigate(n, true, !!how?.newTab), [navigate]);
+  /** Go back to a remembered place: its own tab if still open, else the current one. */
+  const restore = (to: { tab: string; nav: Nav }) => {
+    if (tabsRef.current.some((t) => t.id === to.tab)) {
+      activeRef.current = to.tab;
+      setActiveTab(to.tab);
+      setNav(to.nav, to.tab);
+    } else setNav(to.nav);
+    setView("code");
+  };
+  const here = () => (navRef.current ? [{ tab: activeRef.current, nav: navRef.current }] : []);
   const back = past.length
     ? () => {
         const to = past[past.length - 1];
         setPast((p) => p.slice(0, -1));
-        if (navRef.current) setFuture((f) => [navRef.current!, ...f]);
-        setNav(to);
-        setView("code");
+        setFuture((f) => [...here(), ...f]);
+        restore(to);
       }
     : undefined;
   const forward = future.length
     ? () => {
         const to = future[0];
         setFuture((f) => f.slice(1));
-        if (navRef.current) setPast((p) => [...p, navRef.current!]);
-        setNav(to);
-        setView("code");
+        setPast((p) => [...p, ...here()]);
+        restore(to);
       }
     : undefined;
   const historyRef = useRef({ back, forward });
@@ -296,6 +388,47 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
 
   const file = graph?.files.find((f) => f.path === nav?.path) ?? null;
 
+  // Panels popped out into their own windows (other monitors): they follow
+  // this window and navigate it.
+  const bc = useMemo(() => channel(session.root), [session.root]);
+  const stateRef = useRef<PopMsg>({ t: "state", nav: null, focus: null, view: "map" });
+  stateRef.current = { t: "state", nav, focus, view };
+  const popRef = useRef({ go, openSide });
+  popRef.current = { go, openSide };
+  useEffect(() => {
+    bc.onmessage = (e: MessageEvent<PopMsg>) => {
+      const m = e.data;
+      if (m.t === "hello") bc.postMessage(stateRef.current);
+      if (m.t === "navigate") popRef.current.go(m.nav, m.how);
+      if (m.t === "side") popRef.current.openSide(m.nav, m.role);
+      if (m.t === "closed") setLayout((l) => (l.floating.includes(m.panel) ? showPanel({ ...l, floating: l.floating.filter((p) => p !== m.panel) }, m.panel) : l));
+    };
+    const bye = () => bc.postMessage({ t: "bye" } satisfies PopMsg);
+    window.addEventListener("beforeunload", bye);
+    return () => {
+      window.removeEventListener("beforeunload", bye);
+      bc.onmessage = null;
+    };
+  }, [bc]);
+  useEffect(() => bc.postMessage({ t: "state", nav, focus, view } satisfies PopMsg), [bc, nav, focus, view]);
+  const popout = useCallback(
+    (p: PanelId) => {
+      setLayout((l) => floatPanel(l, p));
+      openPopout(session, p).then((ok) => {
+        if (!ok) setLayout((l) => showPanel({ ...l, floating: l.floating.filter((x) => x !== p) }, p));
+      });
+    },
+    [session],
+  );
+  // Reopen the windows that were out when Studio last closed, where they were.
+  useEffect(() => {
+    for (const p of loadLayout().floating)
+      openPopout(session, p).then((ok) => {
+        if (!ok) setLayout((l) => showPanel({ ...l, floating: l.floating.filter((x) => x !== p) }, p));
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   if (error && !graph) {
     return (
       <div className="start">
@@ -309,82 +442,153 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   }
 
   const lens: Lens = { profiles, profile, setProfile, heatOn, setHeatOn, heat: heatOn ? heat : null };
-  const showRight = view !== "history" && view !== "org";
+  // Which panels this view has something to show in.
+  const available = (p: PanelId) => p === "files" || (p === "inspector" ? view === "code" : view === "code" || view === "map");
+  const dockShown = (d: DockId) => layout.docks[d].some(available);
+  const resize = (d: DockId, delta: number) =>
+    setLayout((l) => ({ ...l, size: { ...l.size, [d]: Math.max(160, Math.min(d === "bottom" ? 800 : 900, l.size[d] + delta)) } }));
+  const renderPanel = (p: PanelId) => {
+    if (p === "files")
+      return (
+        <>
+          {!importing && <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(path) => navigate({ path })} />}
+          <FileList graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(path, newTab) => navigate({ path }, view !== "map" || newTab, newTab)} />
+        </>
+      );
+    if (p === "inspector") return <Inspector client={client} graph={graph} focus={focus} revision={revision} onNavigate={go} onSide={openSide} />;
+    return (
+      <SymbolPanel
+        file={file}
+        report={nav ? statusByPath.get(nav.path) : undefined}
+        selected={focus && focus.path === nav?.path ? focus.symbol : nav?.symbol}
+        onSelect={(sym, newTab) => nav && navigate({ path: nav.path, symbol: sym }, true, newTab)}
+      />
+    );
+  };
+  const dock = (d: DockId) => (
+    <Dock
+      dock={d}
+      panels={layout.docks[d]}
+      active={layout.active[d]}
+      available={available}
+      render={renderPanel}
+      onActivate={(p) => setLayout((l) => showPanel(l, p))}
+      onMove={(p, to, i) => setLayout((l) => movePanel(l, p, to, i))}
+      onHide={(p) => setLayout((l) => hidePanel(l, p))}
+      onPopout={popout}
+      dragging={dragging}
+      setDragging={setDragging}
+    />
+  );
+  const codePane = (n: Nav, i: number | null) => (
+    <CodeView
+      key={i ?? "one"}
+      client={client}
+      nav={n}
+      file={graph?.files.find((f) => f.path === n.path) ?? null}
+      graph={graph}
+      revision={revision}
+      liveAt={liveEdits.get(n.path)}
+      liveAgent={localEdits.get(n.path)?.agent}
+      head={info?.head}
+      onNavigate={go}
+      onClearSymbol={() =>
+        nav && setNav(i === null ? { path: nav.path } : i === 0 ? { path: nav.path, line: nav.line, pair: nav.pair } : { ...nav, pair: { path: nav.pair!.path } })
+      }
+      onClose={i === null || !nav ? undefined : () => setNav(i === 0 ? nav.pair! : { ...nav, pair: undefined })}
+      side={i === null || !nav?.pair ? undefined : paneSide(nav.pair.role, i)}
+      onFocus={setFocus}
+      onBack={back}
+      onForward={forward}
+    />
+  );
+  const panelsMenu = (
+    <PanelsMenu
+      layout={layout}
+      onToggle={(p) => {
+        if (layout.floating.includes(p)) {
+          bc.postMessage({ t: "bye", panel: p } satisfies PopMsg);
+          setLayout((l) => showPanel({ ...l, floating: l.floating.filter((x) => x !== p) }, p));
+        } else setLayout((l) => (dockOf(l, p) ? hidePanel(l, p) : showPanel(l, p)));
+      }}
+      onPopout={popout}
+      onReset={() => {
+        bc.postMessage({ t: "bye" } satisfies PopMsg);
+        setLayout(defaultLayout());
+      }}
+    />
+  );
   return (
     <OrgContext.Provider value={{ org, skew, feed, local: localEdits, me: info?.agent ?? "" }}>
     <CoordContext.Provider value={{ ...coord, me: info?.agent }}>
     <LensContext.Provider value={lens}>
     <div className="app">
-      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={importing ? null : status} onClose={inTauri() ? onClose : undefined} onSettings={() => setShowSettings((s) => !s)} />
+      <TopBar info={info} root={session.root} live={live} view={view} setView={setView} status={importing ? null : status} onClose={inTauri() ? onClose : undefined} onSettings={() => setShowSettings((s) => !s)} extra={panelsMenu} />
       {showSettings && <SettingsPanel onClose={() => setShowSettings(false)} />}
-      <div className={`main ${showRight ? "" : "no-right"}`}>
-        <aside className="pane pane-left">
-          {!importing && <CommitBox client={client} status={status} merge={merge} onChanged={refresh} onOpen={(p) => navigate({ path: p })} />}
-          <FileList graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, view !== "map")} />
-        </aside>
-        <section className="pane pane-center">
-          {view === "map" && !graph && <div className="empty">Building the code map…</div>}
-          {view === "map" && graph && (
-            <MapView client={client} revision={revision} repo={session.root.split(/[\\/]/).filter(Boolean).pop()} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} onNav={navigate} />
-          )}
-          {view === "code" &&
-            (nav ? (
-              nav.pair ? (
-                <div className="code-split">
-                  {[nav, nav.pair].map((n, i) => (
-                    <CodeView
-                      key={i}
-                      client={client}
-                      nav={n}
-                      file={graph?.files.find((f) => f.path === n.path) ?? null}
-                      graph={graph}
-                      revision={revision}
-                      liveAt={liveEdits.get(n.path)}
-                      liveAgent={localEdits.get(n.path)?.agent}
-                      head={info?.head}
-                      onNavigate={navigate}
-                      onClearSymbol={() => setNav(i === 0 ? { path: nav.path, line: nav.line, pair: nav.pair } : { ...nav, pair: { path: nav.pair!.path } })}
-                      onClose={() => setNav(i === 0 ? nav.pair! : { ...nav, pair: undefined })}
-                      side={paneSide(nav.pair!.role, i)}
-                      onFocus={setFocus}
-                      onBack={back}
-                      onForward={forward}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} liveAgent={localEdits.get(nav.path)?.agent} head={info?.head} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} onFocus={setFocus} onBack={back} onForward={forward} />
-              )
-            ) : (
-              <div className="empty">Pick a file on the left or on the map.</div>
-            ))}
-          {view === "org" && <OrgView onOpen={(p) => navigate({ path: p })} />}
-          {view === "history" && <HistoryView client={client} revision={info?.head ?? ""} tagsRev={tagsRev} onOpen={(p) => navigate({ path: p })} />}
-        </section>
-        {showRight && (
-          <aside className="pane pane-right">
+      <div className="main">
+        {dockShown("left") && (
+          <>
+            <aside className="pane dock-slot side" style={{ width: layout.size.left }}>
+              {dock("left")}
+            </aside>
+            <Splitter axis="x" onResize={(d) => resize("left", d)} />
+          </>
+        )}
+        <div className="center-col">
+          <section className="pane pane-center">
+            {view === "map" && !graph && <div className="empty">Building the code map…</div>}
+            {view === "map" && graph && (
+              <MapView client={client} revision={revision} repo={session.root.split(/[\\/]/).filter(Boolean).pop()} graph={graph} statusByPath={statusByPath} selected={nav?.path ?? null} liveEdits={liveEdits} onSelect={(p) => navigate({ path: p }, false)} onOpen={(p) => navigate({ path: p })} onNav={navigate} />
+            )}
             {view === "code" && (
-              <div className="right-tabs">
-                <button className={rightTab === "inspect" ? "on" : ""} onClick={() => setRightTab("inspect")} title="Returns, callers, callees and references of the function at the cursor">
-                  Inspector
-                </button>
-                <button className={rightTab === "symbols" ? "on" : ""} onClick={() => setRightTab("symbols")} title="Every definition in this file">
-                  Symbols
-                </button>
+              <div className="code-area">
+                {tabs.length > 0 && (
+                  <CodeTabs
+                    tabs={tabs}
+                    active={activeTab}
+                    onSelect={(id) => {
+                      activeRef.current = id;
+                      setActiveTab(id);
+                    }}
+                    onClose={closeTab}
+                  />
+                )}
+                {nav ? (
+                  nav.pair ? (
+                    <div className="code-split" ref={splitBox} style={{ gridTemplateColumns: `${split}fr 5px ${1 - split}fr` }}>
+                      {codePane(nav, 0)}
+                      <Splitter axis="x" onResize={(d) => setSplit((s) => Math.max(0.15, Math.min(0.85, s + d / (splitBox.current?.clientWidth || 1000))))} />
+                      {codePane(nav.pair, 1)}
+                    </div>
+                  ) : (
+                    codePane(nav, null)
+                  )
+                ) : (
+                  <div className="empty">Pick a file in the Files panel or on the map. Ctrl+click anything to open it in a new tab.</div>
+                )}
               </div>
             )}
-            {view === "code" && rightTab === "inspect" ? (
-              <Inspector client={client} graph={graph} focus={focus} revision={revision} onNavigate={navigate} onSide={openSide} />
-            ) : (
-              <SymbolPanel
-                file={file}
-                report={nav ? statusByPath.get(nav.path) : undefined}
-                selected={focus && focus.path === nav?.path ? focus.symbol : nav?.symbol}
-                onSelect={(sym) => nav && navigate({ path: nav.path, symbol: sym })}
-              />
-            )}
-          </aside>
+            {view === "org" && <OrgView onOpen={(p) => navigate({ path: p })} />}
+            {view === "history" && <HistoryView client={client} revision={info?.head ?? ""} tagsRev={tagsRev} onOpen={(p) => navigate({ path: p })} />}
+          </section>
+          {dockShown("bottom") && (
+            <>
+              <Splitter axis="y" onResize={(d) => resize("bottom", -d)} />
+              <aside className="pane dock-slot bottom" style={{ height: layout.size.bottom }}>
+                {dock("bottom")}
+              </aside>
+            </>
+          )}
+        </div>
+        {dockShown("right") && (
+          <>
+            <Splitter axis="x" onResize={(d) => resize("right", -d)} />
+            <aside className="pane dock-slot side" style={{ width: layout.size.right }}>
+              {dock("right")}
+            </aside>
+          </>
         )}
+        <DropZones dragging={dragging} empty={(["left", "right", "bottom"] as DockId[]).filter((d) => !dockShown(d))} onDrop={(p, d) => setLayout((l) => movePanel(l, p, d))} setDragging={setDragging} />
       </div>
       {importing && (
         <div className="git-import" role="status">
@@ -436,3 +640,57 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   );
 }
 
+
+/** Top-bar menu: show or hide each panel, or put them all back. */
+function PanelsMenu({ layout, onToggle, onPopout, onReset }: { layout: Layout; onToggle: (p: PanelId) => void; onPopout: (p: PanelId) => void; onReset: () => void }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [open]);
+  return (
+    <span className="panels-menu" onPointerDown={(e) => e.stopPropagation()}>
+      <button className="chip lens" onClick={() => setOpen((o) => !o)} title="Show, hide or reset the docked panels (drag a panel's tab to dock it elsewhere)">
+        ▦ panels
+      </button>
+      {open && (
+        <div className="dock-menu panels-pop">
+          {(Object.keys(PANELS) as PanelId[]).map((p) => {
+            const d = dockOf(layout, p);
+            const out = layout.floating.includes(p);
+            return (
+              <div key={p} className="panels-row">
+                <label title={out ? "Uncheck to put it back in this window" : undefined}>
+                  <input type="checkbox" checked={!!d || out} onChange={() => onToggle(p)} /> {PANELS[p].title}
+                  <span className="faint">{out ? " · own window" : d ? ` · ${d}` : " · hidden"}</span>
+                </label>
+                {!out && (
+                  <button
+                    className="dock-menu-btn"
+                    title="Pop out to its own window (for another monitor)"
+                    onClick={() => {
+                      onPopout(p);
+                      setOpen(false);
+                    }}
+                  >
+                    ⧉
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <button
+            onClick={() => {
+              onReset();
+              setOpen(false);
+            }}
+          >
+            Reset layout
+          </button>
+        </div>
+      )}
+    </span>
+  );
+}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { baseName, CLASS_LABEL, symbolClass, type Calls, type Client, type Graph } from "../api";
-import type { Nav } from "../App";
-import { exitLabel, isFunction, returnsOf, symbolOf, type Exits, type Place, type Target } from "../codeintel";
+import type { Nav, NavHow } from "../App";
+import { copyText, exitLabel, exitsText, isFunction, returnsOf, symbolOf, textOf, usesOf, usesText, wantsNewTab, type Exits, type Place, type Target, type Use } from "../codeintel";
 
 interface Props {
   client: Client;
@@ -9,7 +9,8 @@ interface Props {
   /** The function the cursor is in (or the selected one). */
   focus: Target | null;
   revision: number;
-  onNavigate: (n: Nav) => void;
+  /** Show a place in the current code tab, or (`newTab`) in a new one. */
+  onNavigate: (n: Nav, how?: NavHow) => void;
   /** Open a place beside the current file, as its caller or callee. */
   onSide: (n: Nav, role?: "caller" | "callee") => void;
 }
@@ -26,10 +27,35 @@ interface Rel {
   guess: boolean;
 }
 
-/** A link: click opens, Shift+click opens beside. */
+/** A small button that copies `text()` and says so for a moment. */
+function Copy({ text, title }: { text: () => string; title: string }) {
+  const [done, setDone] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (done === null) return;
+    const t = setTimeout(() => setDone(null), 1400);
+    return () => clearTimeout(t);
+  }, [done]);
+  return (
+    <button className={`ins-copy ${done ? "ok" : ""}`} title={title} onClick={() => copyText(text()).then(setDone)}>
+      {done === null ? "copy" : done ? "copied" : "failed"}
+    </button>
+  );
+}
+
+/** A link: click shows it in this tab, Ctrl+click (or middle click) in a new tab, Shift+click beside. */
 function Link({ n, role, onNavigate, onSide, children, title }: { n: Nav; role?: "caller" | "callee"; onNavigate: Props["onNavigate"]; onSide: Props["onSide"]; children: React.ReactNode; title?: string }) {
   return (
-    <button className="ins-link" title={`${title ?? `${n.path}${n.line ? `:${n.line}` : ""}`} · Shift+click opens beside`} onClick={(e) => (e.shiftKey ? onSide(n, role) : onNavigate(n))}>
+    <button
+      className="ins-link"
+      title={`${title ?? `${n.path}${n.line ? `:${n.line}` : ""}`}\nClick: show here · Ctrl+click: new tab · Shift+click: beside`}
+      onClick={(e) => (wantsNewTab(e) ? onNavigate(n, { newTab: true }) : e.shiftKey ? onSide(n, role) : onNavigate(n))}
+      onAuxClick={(e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          onNavigate(n, { newTab: true });
+        }
+      }}
+    >
       {children}
     </button>
   );
@@ -77,7 +103,7 @@ function Callee({ r, from, client, graph, onNavigate, onSide }: { r: Rel; from: 
           </span>
         </Link>
         {r.sites.slice(0, 3).map((l) => (
-          <button key={l} className="ins-site" title="The call, in this function" onClick={() => onNavigate({ path: from.path, symbol: from.symbol, line: l })}>
+          <button key={l} className="ins-site" title="The call, in this function (Ctrl+click: new tab)" onClick={(e) => onNavigate({ path: from.path, symbol: from.symbol, line: l }, { newTab: wantsNewTab(e) })}>
             L{l}
           </button>
         ))}
@@ -105,6 +131,19 @@ export default function Inspector({ client, graph, focus, revision, onNavigate, 
   const [exact, setExact] = useState<{ calls: Calls; note: string | null } | "loading" | null>(null);
   const [refs, setRefs] = useState<{ server: string; refs: Place[]; note: string | null; total?: number } | "loading" | null>(null);
   const [byName, setByName] = useState(false);
+  const [uses, setUses] = useState<Use[] | null>(null);
+
+  // Definitions the function's body names.
+  useEffect(() => {
+    setUses(null);
+    if (!focus || !sym || !graph) return;
+    let cancelled = false;
+    textOf(client, focus.path).then((t) => !cancelled && setUses(t === null ? [] : usesOf(graph, focus.path, sym, t)));
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, key, revision, graph, !!sym]);
 
   // Returns of the focused function.
   useEffect(() => {
@@ -208,12 +247,32 @@ export default function Inspector({ client, graph, focus, revision, onNavigate, 
         </div>
         {sym.signature && <div className="ins-sig">{sym.signature}</div>}
         {sym.doc && <div className="ins-doc">{sym.doc}</div>}
+        <div className="ins-actions">
+          <Copy
+            title="Copy everything shown here (signature, doc, returns, callers, calls, uses) as plain text"
+            text={() =>
+              [
+                `${sym.path}  (${focus.path}:${sym.start_line})`,
+                sym.signature,
+                sym.doc ?? "",
+                ex && ex !== "loading" ? exitsText(ex, sym.path).split("\n").slice(sym.signature ? 2 : 1).join("\n") : "",
+                callers.length ? ["called by:", ...callers.map((r) => `  ${r.symbol ?? r.name}  ${r.path}${r.line ? `:${r.line}` : ""}`)].join("\n") : "",
+                callees.length ? ["calls:", ...callees.map((r) => `  ${r.symbol ?? r.name}  ${r.path}${r.sites.length ? `  (L${r.sites.join(", L")})` : ""}`)].join("\n") : "",
+                uses?.length ? usesText(uses, sym.path, focus.path).replace(/^Used by .*\n/, "uses:\n") : "",
+              ]
+                .filter(Boolean)
+                .join("\n\n")
+            }
+          />
+          <span className="faint">all as text</span>
+        </div>
       </div>
       <div className="scroll">
         {isFunction(sym) && (
           <section className="ins-sec">
             <div className="ins-h">
               Returns {ex && ex !== "loading" && ex.returns && <code className="ins-type">{ex.returns}</code>}
+              {ex && ex !== "loading" && <Copy title="Copy the returns as plain text" text={() => exitsText(ex, sym.path)} />}
             </div>
             {ex === "loading" && <div className="faint">Reading…</div>}
             {ex === null && <div className="faint">Not readable for this language.</div>}
@@ -248,6 +307,29 @@ export default function Inspector({ client, graph, focus, revision, onNavigate, 
           {callees.map((r, i) => (
             <Callee key={`${r.path}::${r.symbol ?? r.name}:${i}`} r={r} from={focus} client={client} graph={graph} onNavigate={onNavigate} onSide={onSide} />
           ))}
+        </section>
+        <section className="ins-sec">
+          <div className="ins-h">
+            Uses <span className="n">{uses?.length ?? ""}</span>
+            <span className="faint ins-tip">macros, types, constants, functions</span>
+            {uses && uses.length > 0 && <Copy title="Copy the symbols this function uses as plain text" text={() => usesText(uses, sym.path, focus.path)} />}
+          </div>
+          {uses === null && <div className="faint">Reading…</div>}
+          {uses && uses.length === 0 && <div className="faint">Uses nothing defined in this repository.</div>}
+          {uses && uses.length > 0 && (
+            <div className="ins-uses">
+              {uses.map((u) => (
+                <Link key={`${u.path}::${u.sym.path}`} n={{ path: u.path, symbol: u.sym.path }} onNavigate={onNavigate} onSide={onSide} title={u.sym.signature || `${u.path}:${u.sym.start_line}`}>
+                  <span className={`kchip cls-${symbolClass(u.sym)}`}>{u.sym.kind}</span>
+                  <span className="nm">{u.sym.name}</span>
+                  <span className="f">
+                    {baseName(u.path)}
+                    {u.guess ? " ?" : ""}
+                  </span>
+                </Link>
+              ))}
+            </div>
+          )}
         </section>
         <section className="ins-sec">
           <div className="ins-h">

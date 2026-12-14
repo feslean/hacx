@@ -76,6 +76,12 @@ function ago(ms: number): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
+/** Scroll at once (a smooth scroll stops halfway when the editor resizes). */
+function scrollTo(ed: monaco.editor.IStandaloneCodeEditor, line: number, center: boolean) {
+  if (center) ed.revealLineInCenter(line, monaco.editor.ScrollType.Immediate);
+  else ed.revealLineNearTop(line, monaco.editor.ScrollType.Immediate);
+}
+
 const fence = (lines: string[]) => "```\n" + (lines.length > 14 ? [...lines.slice(0, 14), "…"] : lines).join("\n") + "\n```";
 
 export default function CodeView({ client, nav, file, graph, revision, liveAt, liveAgent, head, onNavigate, onClearSymbol, onClose, side, onFocus, onBack, onForward }: Props) {
@@ -136,6 +142,13 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
   const historyRef = useRef({ onBack, onForward });
   historyRef.current = { onBack, onForward };
   const [cursor, setCursor] = useState<{ line: number; user: boolean } | null>(null);
+  // The last jump (a symbol's first line at the top, or a line centered), redone on layout changes for a moment.
+  const pendingJump = useRef<{ line: number; center: boolean; until: number } | null>(null);
+  const goTo = (ed: monaco.editor.IStandaloneCodeEditor, line: number, center: boolean) => {
+    pendingJump.current = { line, center, until: Date.now() + 800 };
+    scrollTo(ed, line, center);
+    requestAnimationFrame(() => scrollTo(ed, line, center));
+  };
   useEffect(() => syncCaches(revision), [revision]);
 
   // One editor for the component's lifetime.
@@ -156,6 +169,12 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
       lineDecorationsWidth: 10,
       smoothScrolling: true,
       stickyScroll: { enabled: true },
+    });
+    // A jump keeps its place while the layout settles (the banner above
+    // appearing resizes the editor and would stop a scroll halfway).
+    ed.onDidLayoutChange(() => {
+      const r = pendingJump.current;
+      if (r && Date.now() < r.until) scrollTo(ed, r.line, r.center);
     });
     ed.onMouseDown((e) => {
       const t = e.target.type;
@@ -592,13 +611,13 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     const ed = editor.current;
     if (!ed) return;
     if (symbol) {
-      ed.revealLineNearTop(symbol.start_line, monaco.editor.ScrollType.Smooth);
+      goTo(ed, symbol.start_line, false);
       selDecor.current?.set([
         { range: new monaco.Range(symbol.start_line, 1, symbol.end_line, 1), options: { isWholeLine: true, className: "origin-line" } },
       ]);
     } else {
       selDecor.current?.clear();
-      if (nav.line) ed.revealLineInCenter(nav.line);
+      if (nav.line) goTo(ed, nav.line, true);
     }
     // The call site inside the caller.
     if (symbol && nav.line) {
@@ -619,13 +638,8 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
       if (symbol.end_line < n) hide.push(new monaco.Range(symbol.end_line + 1, 1, n, 1));
     }
     (ed as unknown as { setHiddenAreas(r: monaco.IRange[]): void }).setHiddenAreas(hide);
-    if (symbol) ed.revealLineNearTop(locked ? symbol.start_line : symbol.start_line);
-    // A line inside the symbol (a call site, an exit): center it, after the
-    // banner above has taken its height.
-    if (symbol && nav.line) {
-      const l = nav.line;
-      requestAnimationFrame(() => ed.revealLineInCenter(l, monaco.editor.ScrollType.Smooth));
-    }
+    // The symbol's first line at the top, or a line inside it (a call site, an exit) centered.
+    if (symbol) goTo(ed, nav.line && nav.line >= symbol.start_line && nav.line <= symbol.end_line ? nav.line : symbol.start_line, !!nav.line);
   }, [locked, symbol, nav.line, loaded]);
 
   const crumbs = chainAt(file, cursor?.line ?? nav.line ?? symbol?.start_line ?? 0);
