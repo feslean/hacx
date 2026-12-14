@@ -762,10 +762,17 @@ body.resizing-x iframe, body.resizing-y iframe, body.resizing-x canvas, body.res
 .ins-uses .kchip { font-size: 9.5px; padding: 0 5px; min-width: 52px; text-align: center; }
 .inspector .ins-sig, .inspector .ins-doc { user-select: text; cursor: text; }
 
-/* A panel in its own window */
+/* Other windows, and moving things between them */
 .panels-row { display: flex; align-items: center; }
 .panels-row label { flex: 1; }
-.panel-window { display: flex; flex-direction: column; height: 100vh; background: var(--panel); }
-.panel-window-bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex: none; font-size: 12px; }
-.panel-window-title { font-weight: 600; flex: 1; }
-.panel-window-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.studio-window { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.studio-window > .main { flex: 1; min-height: 0; }
+.dock-slot.whole { flex: 1; max-width: none; }
+.panel-view { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+.code-tabs.drop-ok { box-shadow: inset 0 -2px 0 var(--accent, #7c9cff); }
+.code-tab.drop-before { box-shadow: inset 2px 0 0 var(--accent, #7c9cff); }
+.code-tabs-fill { flex: 1; min-width: 12px; align-self: stretch; }
+.code-tab-win { background: none; border: 0; color: var(--muted, #888); cursor: pointer; padding: 0 8px; font-size: 13px; }
+.code-tab-win:hover { color: var(--text); }
+/* With editors in several windows: the one links open in. */
+.pane-center.editor-in-use .code-tabs { box-shadow: inset 0 2px 0 var(--accent, #7c9cff); }
