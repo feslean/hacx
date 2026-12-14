@@ -506,7 +506,7 @@ For C/C++/C# (`#if`/`#ifdef`) and Rust (`#[cfg]`): describe your builds in a ver
 ```toml
 [profile.release]
 description = "Linux release build"
-defines = ["NDEBUG", "USE_SIMD=1"]
+defines = { NDEBUG = "1", USE_SIMD = "1" }
 undefines = ["TRACE"]
 strict = true                       # unknown macros count as undefined
 compile_commands = "build/compile_commands.json"   # merge per-file -D/-U flags

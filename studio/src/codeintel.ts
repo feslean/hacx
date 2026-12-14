@@ -5,12 +5,14 @@ import { monaco, languageFor } from "./monaco";
 import type { Nav } from "./App";
 import { authorName, fmtDate, type Client, type FileNode, type Graph, type Symbol } from "./api";
 
-export type ExitKind = "return" | "tail" | "try" | "throw" | "panic" | "bail" | "yield";
+export type ExitKind = "return" | "tail" | "try" | "throw" | "panic" | "bail" | "yield" | "macro";
 
 export interface Exit {
   kind: ExitKind;
   line: number;
   value: string;
+  /** The returning macro, for kind "macro". */
+  via?: string;
 }
 
 export interface Exits {
@@ -51,7 +53,11 @@ export const EXIT_LABEL: Record<ExitKind, string> = {
   panic: "panics",
   bail: "error",
   yield: "yields",
+  macro: "macro",
 };
+
+/** An exit's tag: the macro's name for a returning macro (`SH_CHECK`). */
+export const exitLabel = (e: Exit): string => (e.kind === "macro" && e.via ? e.via : EXIT_LABEL[e.kind]);
 
 const FN_KINDS = new Set(["function", "method", "macro", "constructor"]);
 export const isFunction = (s: Symbol) => FN_KINDS.has(s.kind);
@@ -153,7 +159,7 @@ export function lspLanguages(client: Client): Promise<Set<string>> {
 export function exitsMarkdown(x: Exits, max = 8): string {
   const head = x.returns ? `**Returns** \`${x.returns}\`` : "**Returns**";
   if (!x.exits.length) return `${head}: ${x.falls_through ? "nothing (runs to the end)" : "—"}`;
-  const lines = x.exits.slice(0, max).map((e) => `- L${e.line} · ${EXIT_LABEL[e.kind]}${e.value ? ` \`${e.value.replace(/`/g, "ˋ")}\`` : ""}`);
+  const lines = x.exits.slice(0, max).map((e) => `- L${e.line} · ${exitLabel(e)}${e.value ? ` \`${e.value.replace(/`/g, "ˋ")}\`` : ""}`);
   if (x.exits.length > max) lines.push(`- … ${x.exits.length - max} more`);
   if (x.falls_through) lines.push("- or runs to the end without a value");
   return `${head}:\n${lines.join("\n")}`;

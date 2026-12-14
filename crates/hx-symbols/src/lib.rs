@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
-pub use exits::{Exit, ExitKind, Exits, exits};
+pub use exits::{Exit, ExitKind, Exits, ReturningMacro, exits, exits_with, returning_macros};
 pub use lang::{Lang, language_for, language_for_path};
 pub use meta::Visibility;
 

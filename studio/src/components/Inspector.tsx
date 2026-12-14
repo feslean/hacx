@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { baseName, CLASS_LABEL, symbolClass, type Calls, type Client, type Graph } from "../api";
 import type { Nav } from "../App";
-import { EXIT_LABEL, isFunction, returnsOf, symbolOf, type Exits, type Place, type Target } from "../codeintel";
+import { exitLabel, isFunction, returnsOf, symbolOf, type Exits, type Place, type Target } from "../codeintel";
 
 interface Props {
   client: Client;
@@ -41,7 +41,7 @@ function ExitList({ ex, path, onNavigate, onSide }: { ex: Exits; path: string; o
       {ex.exits.length === 0 && <div className="faint">{ex.falls_through ? "Returns nothing: runs to the end." : "No exits found."}</div>}
       {ex.exits.map((e, i) => (
         <Link key={i} n={{ path, symbol: ex.symbol, line: e.line }} onNavigate={onNavigate} onSide={onSide}>
-          <span className={`ex-k ex-${e.kind}`}>{EXIT_LABEL[e.kind]}</span>
+          <span className={`ex-k ex-${e.kind}`} title={e.kind === "macro" ? `${e.via} returns early here` : undefined}>{exitLabel(e)}</span>
           <span className="ex-v">{e.value || "(nothing)"}</span>
           <span className="ex-l">L{e.line}</span>
         </Link>

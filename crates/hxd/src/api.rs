@@ -38,7 +38,7 @@
 //! Writes act as the workspace's own identity (`hx` config / git user), i.e.
 //! the person at Studio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -395,7 +395,8 @@ async fn returns(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
             .find(|s| s.path == symbol)
             .or_else(|| syms.iter().find(|s| hx_engine::symbol_matches(&s.path, symbol)))
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no symbol {symbol} in {path}")))?;
-        let ex = hx_symbols::exits(path, &data, sym.start_byte, sym.end_byte)
+        let macros = included_macros(repo, path, &data);
+        let ex = hx_symbols::exits_with(path, &data, sym.start_byte, sym.end_byte, &macros)
             .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{path}: unsupported language")))?;
         let mut v = to_json(ex)?;
         v["path"] = json!(path);
@@ -404,6 +405,79 @@ async fn returns(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
         Ok(v)
     })
     .await
+}
+
+/// Returning macros (`CHECK(x)` that does `return`) from the headers a C/C++
+/// file includes, following includes from header to header.
+fn included_macros(repo: &Repo, path: &str, data: &[u8]) -> Vec<hx_symbols::ReturningMacro> {
+    const MAX_FILES: usize = 48;
+    if !matches!(path.rsplit('.').next(), Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "inl")) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::from([path.to_string()]);
+    let mut queue: VecDeque<(String, Vec<u8>)> = VecDeque::from([(path.to_string(), data.to_vec())]);
+    while let Some((from, text)) = queue.pop_front() {
+        if from != path {
+            out.extend(hx_symbols::returning_macros(&from, &text));
+        }
+        for name in include_names(&text) {
+            if seen.len() >= MAX_FILES {
+                return out;
+            }
+            if let Some((p, d)) = resolve_include(repo, &from, &name)
+                && seen.insert(p.clone())
+            {
+                queue.push_back((p, d));
+            }
+        }
+    }
+    out
+}
+
+/// Targets of `#include "x"` and `#include <x>` lines.
+fn include_names(text: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(text)
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start().strip_prefix('#')?.trim_start().strip_prefix("include")?.trim();
+            let (open, close) = match l.chars().next()? {
+                '"' => ('"', '"'),
+                '<' => ('<', '>'),
+                _ => return None,
+            };
+            let rest = l.strip_prefix(open)?;
+            Some(rest[..rest.find(close)?].to_string())
+        })
+        .collect()
+}
+
+/// A repository file for an include: next to the including file, from the
+/// root, or under an `include/` folder of the file's folder or any parent.
+fn resolve_include(repo: &Repo, from: &str, name: &str) -> Option<(String, Vec<u8>)> {
+    let dir = from.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut cands = vec![format!("{dir}/{name}"), name.to_string()];
+    let mut d = Some(dir);
+    while let Some(cur) = d {
+        cands.push(if cur.is_empty() { format!("include/{name}") } else { format!("{cur}/include/{name}") });
+        d = if cur.is_empty() { None } else { Some(cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("")) };
+    }
+    cands.into_iter().filter_map(|c| normalize_rel(&c)).find_map(|c| worktree::read_file(repo, &c).ok().map(|d| (c, d)))
+}
+
+/// `a/./b/../c` as `a/c`; None when it climbs out of the repository.
+fn normalize_rel(p: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Line text and enclosing definition for each place, reading each file once.

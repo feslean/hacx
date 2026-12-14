@@ -687,7 +687,7 @@ html:not(.tauri) { background: #000; }
 .ins-exits .ins-link { gap: 8px; }
 .ex-k { flex: none; font-size: 10px; padding: 0 6px; border-radius: 999px; border: 1px solid currentColor; font-family: var(--sans, inherit); }
 .ex-return, .ex-tail { color: #4ade80; }
-.ex-try, .ex-bail { color: #fbbf24; }
+.ex-try, .ex-bail, .ex-macro { color: #fbbf24; }
 .ex-throw, .ex-panic { color: #f87171; }
 .ex-yield { color: #60a5fa; }
 .ex-v { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
