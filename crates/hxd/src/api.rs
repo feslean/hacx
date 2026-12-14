@@ -13,6 +13,10 @@
 //! | GET  /api/graph                         | files, symbols, import + call edges       |
 //! | GET  /api/coord                         | leases, lanes, marks, agents present      |
 //! | GET  /api/calls?path=&symbol=&names=    | callers/callees (language server or names)|
+//! | GET  /api/returns?path=&symbol=&rev=    | return type and every exit of a function  |
+//! | GET  /api/refs?path=&symbol=&names=     | references (language server or names)     |
+//! | GET  /api/definition?path=&line=&col=   | where the name there is defined (server)  |
+//! | GET  /api/lsp                           | language servers running and available    |
 //! | GET  /api/heat?limit=&since=&path=      | churn per file and symbol (since: secs)   |
 //! | GET  /api/builds                        | build profiles (hacx.builds.toml)         |
 //! | GET  /api/regions?path=&profile=&rev=   | #if / #[cfg] regions under a profile      |
@@ -105,6 +109,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/graph", get(graph))
         .route("/api/coord", get(coord))
         .route("/api/calls", get(calls))
+        .route("/api/returns", get(returns))
+        .route("/api/refs", get(refs))
+        .route("/api/definition", get(definition))
+        .route("/api/lsp", get(lsp_status))
         .route("/api/heat", get(heat))
         .route("/api/builds", get(builds))
         .route("/api/regions", get(regions))
@@ -360,7 +368,7 @@ async fn calls(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
         let timeout = std::time::Duration::from_secs(q.get("timeout").and_then(|t| t.parse().ok()).unwrap_or(90));
         let lsp = hx_symbols::language_for_path(&path).and_then(hx_engine::lsp::server_for).filter(|_| !names);
         let mut note = None;
-        let c = match lsp.map(|_| hx_engine::lsp::calls(repo, &path, &symbol, timeout)) {
+        let c = match lsp.map(|_| st.lsp.calls(repo, &path, &symbol, timeout)) {
             Some(Ok(c)) => c,
             other => {
                 if let Some(Err(e)) = other {
@@ -373,6 +381,157 @@ async fn calls(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
         Ok(json!({ "calls": c, "note": note }))
     })
     .await
+}
+
+/// How a function can end: declared return type and each exit with its value.
+async fn returns(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    blocking(s, move |repo| {
+        let path = param(&q, "path")?;
+        let symbol = param(&q, "symbol")?;
+        let data = read_at(repo, path, q.get("rev").map(String::as_str))?;
+        let syms = hx_symbols::extract(path, &data).unwrap_or_default();
+        let sym = syms
+            .iter()
+            .find(|s| s.path == symbol)
+            .or_else(|| syms.iter().find(|s| hx_engine::symbol_matches(&s.path, symbol)))
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no symbol {symbol} in {path}")))?;
+        let ex = hx_symbols::exits(path, &data, sym.start_byte, sym.end_byte)
+            .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{path}: unsupported language")))?;
+        let mut v = to_json(ex)?;
+        v["path"] = json!(path);
+        v["symbol"] = json!(sym.path);
+        v["signature"] = json!(sym.signature);
+        Ok(v)
+    })
+    .await
+}
+
+/// Line text and enclosing definition for each place, reading each file once.
+/// `word`: for places without a column (0), the column of that whole word on the line.
+fn describe(repo: &Repo, places: impl IntoIterator<Item = (String, usize, usize)>, word: Option<&str>) -> Vec<Value> {
+    type Parsed = Option<(Vec<String>, Vec<hx_symbols::Symbol>)>;
+    let mut files: HashMap<String, Parsed> = HashMap::new();
+    places
+        .into_iter()
+        .map(|(path, line, col)| {
+            let f = files.entry(path.clone()).or_insert_with(|| {
+                let data = worktree::read_file(repo, &path).ok()?;
+                let syms = hx_symbols::extract(&path, &data).unwrap_or_default();
+                Some((String::from_utf8_lossy(&data).lines().map(str::to_string).collect(), syms))
+            });
+            let raw = f.as_ref().and_then(|(lines, _)| lines.get(line.wrapping_sub(1)));
+            let col = match (col, word, raw) {
+                (0, Some(w), Some(l)) => word_col(l, w).unwrap_or(1),
+                (0, _, _) => 1,
+                (c, _, _) => c,
+            };
+            let (text, sym) = match f {
+                Some((lines, syms)) => (
+                    lines.get(line.wrapping_sub(1)).map(|l| l.trim().chars().take(200).collect::<String>()),
+                    syms.iter().filter(|s| s.start_line <= line && line <= s.end_line).min_by_key(|s| s.end_line - s.start_line).map(|s| s.path.clone()),
+                ),
+                None => (None, None),
+            };
+            json!({ "path": path, "line": line, "col": col, "text": text, "in": sym })
+        })
+        .collect()
+}
+
+/// 1-based column (UTF-16 units, as Monaco counts) of `word` as a whole word in `line`.
+fn word_col(line: &str, word: &str) -> Option<usize> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(word)
+        .find(|(i, _)| !line[..*i].chars().next_back().is_some_and(is_word) && !line[i + word.len()..].chars().next().is_some_and(is_word))
+        .map(|(i, _)| line[..i].encode_utf16().count() + 1)
+}
+
+/// References to a symbol: the language server's, or whole-word name matches.
+async fn refs(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    let st = s.clone();
+    blocking(s, move |repo| {
+        let path = param(&q, "path")?.to_string();
+        let symbol = param(&q, "symbol")?.to_string();
+        let names = q.get("names").is_some_and(|v| v == "1" || v == "true");
+        let timeout = std::time::Duration::from_secs(q.get("timeout").and_then(|t| t.parse().ok()).unwrap_or(90));
+        let lsp = hx_symbols::language_for_path(&path).and_then(hx_engine::lsp::server_for).filter(|_| !names);
+        let mut note = None;
+        if lsp.is_some() {
+            match st.lsp.references(repo, &path, &symbol, timeout) {
+                Ok((server, locs)) => {
+                    let refs = describe(repo, locs.into_iter().map(|l| (l.path, l.line, l.col)), None);
+                    return Ok(json!({ "server": server, "refs": refs, "note": null }));
+                }
+                Err(e) => note = Some(format!("language server failed: {e:#}")),
+            }
+        }
+        // By name: whole-word matches of the bare name, minus the definition itself.
+        let data = worktree::read_file(repo, &path)?;
+        let syms = hx_symbols::extract(&path, &data).unwrap_or_default();
+        let sym = syms
+            .iter()
+            .find(|s| s.path == symbol)
+            .or_else(|| syms.iter().find(|s| hx_engine::symbol_matches(&s.path, &symbol)))
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no symbol {symbol} in {path}")))?;
+        let opts = hx_engine::nav::GrepOpts { pattern: sym.name.clone(), paths: Vec::new(), ignore_case: false, word: true, fixed: true, max: 500, per_file: 200 };
+        let out = hx_engine::nav::grep(repo, &opts)?;
+        let mut places = Vec::new();
+        for f in &out.files {
+            for g in &f.groups {
+                for h in &g.hits {
+                    if f.path == path && h.line == sym.start_line {
+                        continue;
+                    }
+                    places.push((f.path.clone(), h.line, 0));
+                }
+            }
+        }
+        let refs = describe(repo, places, Some(&sym.name));
+        Ok(json!({ "server": "names", "refs": refs, "note": note, "total": out.total }))
+    })
+    .await
+}
+
+/// Where the name at a position is defined, from the language server.
+/// `server: null` when there is none for the language: callers then match by name.
+async fn definition(State(s): State<Arc<AppState>>, Query(q): Q) -> ApiResult {
+    let st = s.clone();
+    blocking(s, move |repo| {
+        let path = param(&q, "path")?.to_string();
+        let num = |k: &str| -> Result<usize, ApiError> { param(&q, k)?.parse().map_err(|_| ApiError(StatusCode::BAD_REQUEST, format!("bad {k}"))) };
+        let (line, col) = (num("line")?, num("col")?);
+        let timeout = std::time::Duration::from_secs(q.get("timeout").and_then(|t| t.parse().ok()).unwrap_or(30));
+        if hx_symbols::language_for_path(&path).and_then(hx_engine::lsp::server_for).is_none() {
+            return Ok(json!({ "server": null, "locations": [], "note": "no language server for this language" }));
+        }
+        match st.lsp.definition(repo, &path, line, col, timeout) {
+            Ok((server, locs)) => {
+                let locations = describe(repo, locs.into_iter().map(|l| (l.path, l.line, l.col)), None);
+                Ok(json!({ "server": server, "locations": locations, "note": null }))
+            }
+            Err(e) => Ok(json!({ "server": null, "locations": [], "note": format!("language server failed: {e:#}") })),
+        }
+    })
+    .await
+}
+
+/// Language servers: which are running, and which languages have one installed.
+async fn lsp_status(State(s): State<Arc<AppState>>) -> ApiResult {
+    let running = to_json(s.lsp.status())?;
+    let available: Vec<Value> = [
+        hx_symbols::Lang::Rust,
+        hx_symbols::Lang::C,
+        hx_symbols::Lang::Cpp,
+        hx_symbols::Lang::Go,
+        hx_symbols::Lang::Python,
+        hx_symbols::Lang::TypeScript,
+        hx_symbols::Lang::JavaScript,
+        hx_symbols::Lang::Java,
+        hx_symbols::Lang::CSharp,
+    ]
+    .into_iter()
+    .map(|l| json!({ "language": l, "server": hx_engine::lsp::server_for(l).map(|(c, _)| c) }))
+    .collect();
+    Ok(Json(json!({ "running": running, "available": available })))
 }
 
 fn to_json<T: serde::Serialize>(v: T) -> Result<Value, ApiError> {

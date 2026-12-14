@@ -12,6 +12,7 @@
 //! wait up to the given timeout for the server to finish loading.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -181,9 +182,14 @@ impl Server {
                 "rootUri": root_uri,
                 "workspaceFolders": [{ "uri": root_uri, "name": "root" }],
                 "capabilities": {
-                    "textDocument": { "callHierarchy": { "dynamicRegistration": false }, "synchronization": { "didSave": false } },
+                    "textDocument": {
+                        "callHierarchy": { "dynamicRegistration": false },
+                        "synchronization": { "didSave": false },
+                        "definition": { "linkSupport": true },
+                        "references": {},
+                    },
                     "window": { "workDoneProgress": true },
-                    "workspace": { "configuration": true, "workspaceFolders": true },
+                    "workspace": { "configuration": true, "workspaceFolders": true, "didChangeWatchedFiles": { "dynamicRegistration": false } },
                 },
             }),
             Duration::from_secs(60),
@@ -307,19 +313,24 @@ fn rel(root: &Path, uri: &str) -> String {
     if pr.starts_with(&format!("{rr}/")) { full[rr.len() + 1..].to_string() } else { full }
 }
 
-/// Callers and callees of `symbol` in `path` (working copy) from the
-/// language server, waiting up to `timeout` for it to load the project.
-pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result<Calls> {
-    let bytes = worktree::read_file(repo, path)?;
-    let text = String::from_utf8(bytes).context("not UTF-8")?;
-    let lang = hx_symbols::language_for(path, text.as_bytes()).ok_or_else(|| anyhow!("{path}: unsupported language"))?;
+/// A place in the working copy, from a language server.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Location {
+    /// Repository-relative path (absolute when outside the repository).
+    pub path: String,
+    /// 1-based line and column (UTF-16 code units, as the server counts).
+    pub line: usize,
+    pub col: usize,
+}
+
+/// The symbol's name token, as an LSP position (line, UTF-16 column).
+fn symbol_position(text: &str, path: &str, symbol: &str) -> Result<((usize, usize), String)> {
     let syms = hx_symbols::extract(path, text.as_bytes()).unwrap_or_default();
     let s = syms
         .iter()
         .find(|s| s.path == symbol)
         .or_else(|| syms.iter().find(|s| crate::symbol_matches(&s.path, symbol)))
         .ok_or_else(|| anyhow!("no symbol {symbol} in {path}"))?;
-    // The name token inside the definition.
     let body = &text[s.start_byte..s.end_byte];
     let name_off = body
         .match_indices(&s.name)
@@ -330,23 +341,37 @@ pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result
         })
         .map(|(i, _)| s.start_byte + i)
         .unwrap_or(s.start_byte);
-    let (line, col) = position(&text, name_off);
+    Ok((position(text, name_off), s.path.clone()))
+}
 
-    let root = repo.root().to_path_buf();
-    let file = root.join(path);
-    let mut srv = Server::start(&root, lang)?;
-    srv.open(&file, lang, &text)?;
-    let deadline = Instant::now() + timeout;
-    let pos = json!({ "textDocument": { "uri": path_to_uri(&file) }, "position": { "line": line, "character": col } });
-    // A cold server answers null / errors until it has loaded the project.
-    let items = loop {
+fn read_text(repo: &Repo, path: &str) -> Result<(String, Lang)> {
+    let bytes = worktree::read_file(repo, path)?;
+    let text = String::from_utf8(bytes).context("not UTF-8")?;
+    let lang = hx_symbols::language_for(path, text.as_bytes()).ok_or_else(|| anyhow!("{path}: unsupported language"))?;
+    Ok((text, lang))
+}
+
+/// Ask until the server has loaded the project: a cold one answers null or
+/// errors at first. `ready` skips the waiting once it has answered before.
+fn ask_until(srv: &mut Server, method: &str, params: &Value, deadline: Instant, ready: bool) -> Result<Value> {
+    loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match srv.request("textDocument/prepareCallHierarchy", pos.clone(), left.max(Duration::from_secs(1))) {
-            Ok(Value::Array(a)) if !a.is_empty() => break a,
+        match srv.request(method, params.clone(), left.max(Duration::from_secs(1))) {
+            Ok(v) if ready || !(v.is_null() || v.as_array().is_some_and(Vec::is_empty)) => return Ok(v),
             Ok(_) | Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
-            Ok(_) => bail!("{} found no call hierarchy for {symbol}", srv.name),
+            Ok(v) => return Ok(v),
             Err(e) => return Err(e),
         }
+    }
+}
+
+fn calls_on(srv: &mut Server, root: &Path, path: &str, text: &str, symbol: &str, deadline: Instant, ready: bool) -> Result<Calls> {
+    let ((line, col), qualified) = symbol_position(text, path, symbol)?;
+    let file = root.join(path);
+    let pos = json!({ "textDocument": { "uri": path_to_uri(&file) }, "position": { "line": line, "character": col } });
+    let items = match ask_until(srv, "textDocument/prepareCallHierarchy", &pos, deadline, ready)? {
+        Value::Array(a) if !a.is_empty() => a,
+        _ => bail!("{} found no call hierarchy for {symbol}", srv.name),
     };
     let item = items[0].clone();
     let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
@@ -364,7 +389,7 @@ pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result
             for l in lines {
                 callers.push(CallSite {
                     name: from["name"].as_str().unwrap_or("?").to_string(),
-                    path: rel(&root, uri),
+                    path: rel(root, uri),
                     line: l + 1,
                     detail: from["detail"].as_str().map(str::to_string),
                 });
@@ -377,14 +402,12 @@ pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result
             let to = &c["to"];
             callees.push(CallSite {
                 name: to["name"].as_str().unwrap_or("?").to_string(),
-                path: rel(&root, to["uri"].as_str().unwrap_or("")),
+                path: rel(root, to["uri"].as_str().unwrap_or("")),
                 line: to.pointer("/selectionRange/start/line").and_then(Value::as_u64).unwrap_or(0) as usize + 1,
                 detail: to["detail"].as_str().map(str::to_string),
             });
         }
     }
-    let name = srv.name.clone();
-    srv.shutdown();
     let dedup = |v: &mut Vec<CallSite>| {
         let mut seen = HashMap::new();
         v.retain(|c| seen.insert((c.path.clone(), c.line, c.name.clone()), ()).is_none());
@@ -392,7 +415,226 @@ pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result
     };
     dedup(&mut callers);
     dedup(&mut callees);
-    Ok(Calls { path: path.to_string(), symbol: s.path.clone(), server: name, callers, callees })
+    Ok(Calls { path: path.to_string(), symbol: qualified, server: srv.name.clone(), callers, callees })
+}
+
+/// Locations in a definition/references answer (Location, Location[] or LocationLink[]).
+fn locations(root: &Path, v: &Value) -> Vec<Location> {
+    let one = |l: &Value| {
+        let uri = l.get("targetUri").or_else(|| l.get("uri"))?.as_str()?;
+        let r = l.get("targetSelectionRange").or_else(|| l.get("range"))?;
+        Some(Location {
+            path: rel(root, uri),
+            line: r.pointer("/start/line")?.as_u64()? as usize + 1,
+            col: r.pointer("/start/character")?.as_u64()? as usize + 1,
+        })
+    };
+    let mut out: Vec<Location> = match v {
+        Value::Array(a) => a.iter().filter_map(one).collect(),
+        Value::Object(_) => one(v).into_iter().collect(),
+        _ => Vec::new(),
+    };
+    out.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
+    out.dedup();
+    out
+}
+
+/// Callers and callees of `symbol` in `path` (working copy) from the
+/// language server, waiting up to `timeout` for it to load the project.
+/// Starts a server for this one question; [`Pool`] keeps them running.
+pub fn calls(repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result<Calls> {
+    let (text, lang) = read_text(repo, path)?;
+    let root = repo.root().to_path_buf();
+    let mut srv = Server::start(&root, lang)?;
+    srv.open(&root.join(path), lang, &text)?;
+    let r = calls_on(&mut srv, &root, path, &text, symbol, Instant::now() + timeout, false);
+    srv.shutdown();
+    r
+}
+
+/// A server kept running between questions, with the documents it was sent.
+struct Warm {
+    srv: Server,
+    /// Open documents: version and the text the server has.
+    docs: HashMap<String, (i64, String)>,
+    used: Instant,
+    /// It has answered a question with something: the project is loaded.
+    ready: bool,
+}
+
+impl Warm {
+    /// Make the server's copy of `path` match `text`.
+    fn sync(&mut self, root: &Path, path: &str, lang: Lang, text: &str) -> Result<()> {
+        let uri = path_to_uri(&root.join(path));
+        match self.docs.get_mut(path) {
+            Some((_, t)) if t == text => Ok(()),
+            Some((v, t)) => {
+                *v += 1;
+                *t = text.to_string();
+                let v = *v;
+                self.srv.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": v }, "contentChanges": [{ "text": text }] }))
+            }
+            None => {
+                self.srv.open(&root.join(path), lang, text)?;
+                self.docs.insert(path.to_string(), (1, text.to_string()));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Language servers kept running for a repository, one per language, so
+/// questions after the first are answered at once. Idle ones are stopped
+/// by [`Pool::reap`].
+pub struct Pool {
+    root: PathBuf,
+    servers: Mutex<HashMap<Lang, Arc<Mutex<Option<Warm>>>>>,
+}
+
+/// State of one language's server, for display.
+#[derive(Debug, Clone, Serialize)]
+pub struct PoolEntry {
+    pub language: Lang,
+    pub server: String,
+    pub ready: bool,
+    pub documents: usize,
+    pub idle_secs: u64,
+}
+
+impl Pool {
+    pub fn new(root: &Path) -> Pool {
+        Pool { root: root.to_path_buf(), servers: Mutex::new(HashMap::new()) }
+    }
+
+    fn slot(&self, lang: Lang) -> Arc<Mutex<Option<Warm>>> {
+        let mut m = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(lang).or_default().clone()
+    }
+
+    /// Run `f` on the running server for `path`'s language (started if
+    /// needed), with `path` synced to its working-copy text.
+    fn with<T>(&self, repo: &Repo, path: &str, f: impl FnOnce(&mut Warm, &str) -> Result<T>) -> Result<T> {
+        let (text, lang) = read_text(repo, path)?;
+        server_for(lang).ok_or_else(|| anyhow!("no language server for {lang:?}"))?;
+        let slot = self.slot(lang);
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        // A server that exited is started again.
+        if g.as_mut().is_some_and(|w| w.srv.child.try_wait().ok().flatten().is_some()) {
+            *g = None;
+        }
+        if g.is_none() {
+            let srv = Server::start(&self.root, lang)?;
+            *g = Some(Warm { srv, docs: HashMap::new(), used: Instant::now(), ready: false });
+        }
+        let w = g.as_mut().expect("started");
+        w.used = Instant::now();
+        w.sync(&self.root, path, lang, &text)?;
+        let r = f(w, &text);
+        if r.is_err() && w.srv.child.try_wait().ok().flatten().is_some() {
+            *g = None;
+        }
+        r
+    }
+
+    pub fn calls(&self, repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result<Calls> {
+        let root = self.root.clone();
+        self.with(repo, path, |w, text| {
+            let r = calls_on(&mut w.srv, &root, path, text, symbol, Instant::now() + timeout, w.ready)?;
+            w.ready = true;
+            Ok(r)
+        })
+    }
+
+    /// Where the name at `line`:`col` (1-based, UTF-16 column) is defined.
+    pub fn definition(&self, repo: &Repo, path: &str, line: usize, col: usize, timeout: Duration) -> Result<(String, Vec<Location>)> {
+        let root = self.root.clone();
+        self.with(repo, path, |w, _| {
+            let p = json!({ "textDocument": { "uri": path_to_uri(&root.join(path)) }, "position": { "line": line.saturating_sub(1), "character": col.saturating_sub(1) } });
+            let v = ask_until(&mut w.srv, "textDocument/definition", &p, Instant::now() + timeout, w.ready)?;
+            let l = locations(&root, &v);
+            w.ready |= !l.is_empty();
+            Ok((w.srv.name.clone(), l))
+        })
+    }
+
+    /// Every reference to `symbol` (its definition excluded).
+    pub fn references(&self, repo: &Repo, path: &str, symbol: &str, timeout: Duration) -> Result<(String, Vec<Location>)> {
+        let root = self.root.clone();
+        self.with(repo, path, |w, text| {
+            let ((line, col), _) = symbol_position(text, path, symbol)?;
+            let p = json!({
+                "textDocument": { "uri": path_to_uri(&root.join(path)) },
+                "position": { "line": line, "character": col },
+                "context": { "includeDeclaration": false },
+            });
+            let v = ask_until(&mut w.srv, "textDocument/references", &p, Instant::now() + timeout, w.ready)?;
+            let l = locations(&root, &v);
+            w.ready |= !l.is_empty();
+            Ok((w.srv.name.clone(), l))
+        })
+    }
+
+    /// Files changed on disk: tell every running server, and resend the
+    /// text of documents it has open.
+    pub fn changed(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let slots: Vec<_> = self.servers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for slot in slots {
+            // Busy answering a question: it gets the news with the next one's sync.
+            let Ok(mut g) = slot.try_lock() else { continue };
+            let Some(w) = g.as_mut() else { continue };
+            let changes: Vec<Value> = paths.iter().map(|p| json!({ "uri": path_to_uri(&self.root.join(p)), "type": 2 })).collect();
+            let _ = w.srv.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes }));
+            for p in paths {
+                if !w.docs.contains_key(p) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(self.root.join(p)) else { continue };
+                let Ok(text) = String::from_utf8(bytes) else { continue };
+                if let Some(lang) = hx_symbols::language_for(p, text.as_bytes()) {
+                    let _ = w.sync(&self.root, p, lang, &text);
+                }
+            }
+        }
+    }
+
+    /// Stop servers idle for longer than `idle`.
+    pub fn reap(&self, idle: Duration) {
+        let slots: Vec<_> = self.servers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for slot in slots {
+            let Ok(mut g) = slot.try_lock() else { continue };
+            if g.as_ref().is_some_and(|w| w.used.elapsed() > idle)
+                && let Some(w) = g.take()
+            {
+                w.srv.shutdown();
+            }
+        }
+    }
+
+    pub fn status(&self) -> Vec<PoolEntry> {
+        let m = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<PoolEntry> = m
+            .iter()
+            .filter_map(|(lang, slot)| {
+                let g = slot.try_lock().ok()?;
+                let w = g.as_ref()?;
+                Some(PoolEntry { language: *lang, server: w.srv.name.clone(), ready: w.ready, documents: w.docs.len(), idle_secs: w.used.elapsed().as_secs() })
+            })
+            .collect();
+        out.sort_by_key(|e| format!("{:?}", e.language));
+        out
+    }
+
+    pub fn shutdown(&self) {
+        let slots: Vec<_> = self.servers.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, s)| s).collect();
+        for slot in slots {
+            if let Some(w) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                w.srv.shutdown();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +667,7 @@ def send(m):
     sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); sys.stdout.buffer.flush()
 tries = 0
 root = None
+texts = {}
 while True:
     m = read()
     meth, i = m.get("method"), m.get("id")
@@ -443,6 +686,17 @@ while True:
     elif meth == "callHierarchy/outgoingCalls":
         pos = m["params"]["item"]["data"]
         send({"jsonrpc": "2.0", "id": i, "result": [{"to": {"name": "helper", "kind": 12, "uri": root + "/src/lib.rs", "detail": "line %d col %d" % (pos["line"], pos["character"]), "range": {"start": {"line": 6, "character": 0}, "end": {"line": 6, "character": 1}}, "selectionRange": {"start": {"line": 6, "character": 3}, "end": {"line": 6, "character": 9}}}, "fromRanges": []}]})
+    elif meth == "textDocument/didOpen":
+        texts[m["params"]["textDocument"]["uri"]] = m["params"]["textDocument"]["text"]
+    elif meth == "textDocument/didChange":
+        texts[m["params"]["textDocument"]["uri"]] = m["params"]["contentChanges"][0]["text"]
+    elif meth == "textDocument/definition":
+        u = m["params"]["textDocument"]["uri"]
+        send({"jsonrpc": "2.0", "id": i, "result": [{"targetUri": u, "targetRange": {"start": {"line": 6, "character": 0}, "end": {"line": 6, "character": 1}}, "targetSelectionRange": {"start": {"line": 6, "character": 3}, "end": {"line": 6, "character": 9}}}]})
+    elif meth == "textDocument/references":
+        u = m["params"]["textDocument"]["uri"]
+        # The line is the number of lines the server has for the file: proves syncing.
+        send({"jsonrpc": "2.0", "id": i, "result": [{"uri": u, "range": {"start": {"line": len(texts[u].splitlines()) - 1, "character": 4}, "end": {"line": 0, "character": 0}}}]})
     elif meth == "shutdown":
         send({"jsonrpc": "2.0", "id": i, "result": None})
     elif meth == "exit":
@@ -469,5 +723,22 @@ while True:
         assert_eq!((c.callees[0].name.as_str(), c.callees[0].path.as_str(), c.callees[0].line), ("helper", "src/lib.rs", 7));
         // The cursor was put on the name: line 1 (0-based), column 7.
         assert_eq!(c.callees[0].detail.as_deref(), Some("line 1 col 7"));
+
+        // The pool keeps one server running and keeps its copy of files current.
+        let pool = Pool::new(repo.root());
+        let c = pool.calls(&repo, "src/lib.rs", "target", Duration::from_secs(20)).unwrap();
+        assert_eq!(c.callers.len(), 1);
+        let (srv, d) = pool.definition(&repo, "src/lib.rs", 3, 6, Duration::from_secs(5)).unwrap();
+        assert_eq!(srv, py);
+        assert_eq!(d, vec![Location { path: "src/lib.rs".into(), line: 7, col: 4 }]);
+        let (_, r) = pool.references(&repo, "src/lib.rs", "target", Duration::from_secs(5)).unwrap();
+        assert_eq!(r[0].line, 7);
+        std::fs::write(tmp.path().join("src/lib.rs"), "/// doc\npub fn target() {\n    helper();\n}\n\nfn helper() {}\n").unwrap();
+        pool.changed(&["src/lib.rs".to_string()]);
+        let (_, r) = pool.references(&repo, "src/lib.rs", "target", Duration::from_secs(5)).unwrap();
+        assert_eq!(r[0].line, 6);
+        assert_eq!(pool.status().len(), 1);
+        pool.reap(Duration::ZERO);
+        assert!(pool.status().is_empty());
     }
 }

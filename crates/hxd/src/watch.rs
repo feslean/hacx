@@ -241,7 +241,9 @@ fn rescan(state: &AppState, repo: &Repo, last: &mut FlatTree, seen: &mut HashMap
             json!({ "path": e.path, "edit": e.status, "vs_head": vs_head, "delta": delta, "by": by, "agent": agent })
         })
         .collect();
+    let paths: Vec<String> = changes.iter().filter_map(|c| c["path"].as_str().map(str::to_string)).collect();
     state.emit(json!({ "type": "files_changed", "changes": changes }));
+    state.lsp.changed(&paths);
     for v in violations {
         state.emit(v);
     }

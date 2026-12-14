@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { monaco, languageFor } from "../monaco";
-import { authorName, symbolClass, type Client, type FileNode, type Graph } from "../api";
+import { authorName, baseName, symbolClass, type Client, type FileNode, type Graph } from "../api";
+import { attachPane, chainAt, focusAt, syncCaches, type Target } from "../codeintel";
 import { diffLines, mapLine, type Hunk } from "../lineDiff";
 import type { Nav } from "../App";
 import Banner from "./Banner";
@@ -26,6 +27,11 @@ interface Props {
   /** In a side-by-side pair: close this pane. */
   onClose?: () => void;
   side?: "caller" | "callee";
+  /** The function at the cursor changed (drives the inspector). */
+  onFocus?: (t: Target | null) => void;
+  /** Navigation history: Alt+← / Alt+→. */
+  onBack?: () => void;
+  onForward?: () => void;
 }
 
 /** Live edits stay marked this long (matches the live feed). */
@@ -72,7 +78,7 @@ function ago(ms: number): string {
 
 const fence = (lines: string[]) => "```\n" + (lines.length > 14 ? [...lines.slice(0, 14), "…"] : lines).join("\n") + "\n```";
 
-export default function CodeView({ client, nav, file, graph, revision, liveAt, liveAgent, head, onNavigate, onClearSymbol, onClose, side }: Props) {
+export default function CodeView({ client, nav, file, graph, revision, liveAt, liveAgent, head, onNavigate, onClearSymbol, onClose, side, onFocus, onBack, onForward }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const text = useRef<string>("");
@@ -116,6 +122,21 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
   const hot = editors.find((e) => e.active);
   const [liveCopy, setLiveCopy] = useState<Editor | null>(null);
   useEffect(() => setLiveCopy(null), [nav.path]);
+  // This pane's models get their own URIs (hx://<pane>/<path>), so hovers and
+  // definitions know which file they are in.
+  const paneId = useRef(`p${Math.random().toString(36).slice(2, 10)}`);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const fileRef = useRef(file);
+  fileRef.current = file;
+  const navigateRef = useRef(onNavigate);
+  navigateRef.current = onNavigate;
+  const focusRef = useRef(onFocus);
+  focusRef.current = onFocus;
+  const historyRef = useRef({ onBack, onForward });
+  historyRef.current = { onBack, onForward };
+  const [cursor, setCursor] = useState<{ line: number; user: boolean } | null>(null);
+  useEffect(() => syncCaches(revision), [revision]);
 
   // One editor for the component's lifetime.
   useEffect(() => {
@@ -144,6 +165,16 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     });
     // Ctrl/Cmd+S saves while editing.
     ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current());
+    // Back and forward through where you have been (also the mouse's side buttons).
+    ed.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => historyRef.current.onBack?.());
+    ed.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArrow, () => historyRef.current.onForward?.());
+    // The function at the cursor: the inspector follows it when you move.
+    let moved: ReturnType<typeof setTimeout> | undefined;
+    ed.onDidChangeCursorPosition((e) => {
+      clearTimeout(moved);
+      const user = e.source === "mouse" || e.source === "keyboard";
+      moved = setTimeout(() => setCursor({ line: e.position.lineNumber, user }), 120);
+    });
     ed.onDidChangeModelContent(() => {
       const v = ed.getModel()?.getValue();
       setDirty(v !== undefined && v !== text.current);
@@ -184,8 +215,14 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
         text.current = t;
         hash.current = r.hash;
         const old = editor.current.getModel();
-        editor.current.setModel(monaco.editor.createModel(t, languageFor(nav.path)));
-        old?.dispose();
+        const uri = monaco.Uri.from({ scheme: "hx", authority: paneId.current, path: "/" + nav.path });
+        if (old && old.uri.toString() === uri.toString()) {
+          editor.current.setModel(null);
+          old.dispose();
+        }
+        editor.current.setModel(monaco.editor.createModel(t, languageFor(nav.path), uri));
+        if (!old?.isDisposed()) old?.dispose();
+        setCursor(null);
         shown.current = nav.path;
         noteRecent(nav.path, t);
         setLoaded((n) => n + 1);
@@ -197,6 +234,31 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, nav.path]);
+
+  // Hovers, Ctrl+click / F12, Alt+F12 peek and Shift+F12 references for this file.
+  useEffect(() => {
+    const m = editor.current?.getModel();
+    if (!m) return;
+    return attachPane(m, {
+      path: nav.path,
+      client,
+      graph: () => graphRef.current,
+      file: () => fileRef.current,
+      navigate: (n) => navigateRef.current(n),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, loaded]);
+
+  // The inspector follows the selected symbol, then the cursor.
+  useEffect(() => {
+    focusRef.current?.(nav.symbol ? { path: nav.path, symbol: nav.symbol } : null);
+    setCursor(null);
+  }, [nav.path, nav.symbol, nav.line]);
+  useEffect(() => {
+    if (!cursor?.user) return;
+    const s = focusAt(fileRef.current, cursor.line);
+    if (s) focusRef.current?.({ path: path.current, symbol: s.path });
+  }, [cursor]);
 
   // Live edit of this file: update in place, keep scroll, flash changed lines.
   useEffect(() => {
@@ -558,8 +620,15 @@ export default function CodeView({ client, nav, file, graph, revision, liveAt, l
     }
     (ed as unknown as { setHiddenAreas(r: monaco.IRange[]): void }).setHiddenAreas(hide);
     if (symbol) ed.revealLineNearTop(locked ? symbol.start_line : symbol.start_line);
-    if (symbol && nav.line) ed.revealLineInCenterIfOutsideViewport(nav.line);
+    // A line inside the symbol (a call site, an exit): center it, after the
+    // banner above has taken its height.
+    if (symbol && nav.line) {
+      const l = nav.line;
+      requestAnimationFrame(() => ed.revealLineInCenter(l, monaco.editor.ScrollType.Smooth));
+    }
   }, [locked, symbol, nav.line, loaded]);
+
+  const crumbs = chainAt(file, cursor?.line ?? nav.line ?? symbol?.start_line ?? 0);
 
   return (
     <div className="code-wrap">
@@ -628,7 +697,27 @@ Its lines have violet line numbers${heatOn ? " (hidden while the heat lens is on
           </button>
         )}
       </div>
-      {symbol && file && graph && <Banner client={client} file={file} symbol={symbol} graph={graph} onNavigate={onNavigate} onClose={onClearSymbol} />}
+      <div className="crumbs">
+        {(onBack || onForward) && (
+          <span className="crumb-nav">
+            <button className="btn small" disabled={!onBack} onClick={onBack} title="Back (Alt+←)">←</button>
+            <button className="btn small" disabled={!onForward} onClick={onForward} title="Forward (Alt+→)">→</button>
+          </span>
+        )}
+        <button className="crumb" onClick={() => onNavigate({ path: nav.path })} title={nav.path}>
+          {baseName(nav.path)}
+        </button>
+        {crumbs.map((s) => (
+          <span key={`${s.path}:${s.start_line}`} className="crumb-wrap">
+            <span className="crumb-sep">›</span>
+            <button className={`crumb cls-${symbolClass(s)}`} onClick={() => onNavigate({ path: nav.path, symbol: s.path })} title={s.signature}>
+              {s.name}
+            </button>
+          </span>
+        ))}
+        <span className="crumb-help faint">Ctrl+click or F12: definition · Alt+F12: peek · Shift+F12: references · hover a call for its returns</span>
+      </div>
+      {symbol && file && <Banner client={client} file={file} symbol={symbol} onClose={onClearSymbol} />}
       {error && <div className="error" style={{ padding: 14 }}>{error}</div>}
       {binary && <div className="empty">Binary file</div>}
       <div

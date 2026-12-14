@@ -319,6 +319,12 @@ export class Client {
   checkpoints = () => this.get<Checkpoints>("/api/checkpoints");
   calls = (path: string, symbol: string, names = false) =>
     this.get<{ calls: Calls; note: string | null }>("/api/calls", { path, symbol, names: names ? 1 : undefined });
+  returns = (path: string, symbol: string) => this.get<import("./codeintel").Exits>("/api/returns", { path, symbol });
+  refs = (path: string, symbol: string, names = false) =>
+    this.get<{ server: string; refs: import("./codeintel").Place[]; note: string | null; total?: number }>("/api/refs", { path, symbol, names: names ? 1 : undefined });
+  definition = (path: string, line: number, col: number, timeout?: number) =>
+    this.get<{ server: string | null; locations: import("./codeintel").Place[]; note: string | null }>("/api/definition", { path, line, col, timeout });
+  lsp = () => this.get<import("./codeintel").LspStatus>("/api/lsp");
   merge = () => this.get<MergeInfo>("/api/merge");
   org = () => this.get<import("./org").Org>("/api/org");
   orgFile = (session: string, path: string) =>

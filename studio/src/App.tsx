@@ -7,6 +7,8 @@ import FileList from "./components/FileList";
 import MapView from "./components/MapView";
 import CodeView from "./components/CodeView";
 import SymbolPanel from "./components/SymbolPanel";
+import Inspector from "./components/Inspector";
+import type { Target } from "./codeintel";
 import HistoryView from "./components/HistoryView";
 import CommitBox from "./components/CommitBox";
 import { CoordContext, EMPTY_COORD, type Coord } from "./coord";
@@ -23,6 +25,15 @@ export interface Nav {
   lock?: boolean;
   /** A second file beside this one: the other end of a relation. */
   pair?: Nav;
+  /** On a pair: what it is to the first pane (default: its callee). */
+  role?: "caller" | "callee" | "beside";
+}
+
+/** The label on each of a pair of panes, from what the second is to the first. */
+function paneSide(role: Nav["role"], i: number): "caller" | "callee" | undefined {
+  if (role === "beside") return undefined;
+  if (role === "caller") return i === 0 ? "callee" : "caller";
+  return i === 0 ? "caller" : "callee";
 }
 
 export default function App() {
@@ -40,6 +51,14 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   const [live, setLive] = useState(false);
   const [view, setView] = useState<View>("map");
   const [nav, setNav] = useState<Nav | null>(null);
+  // Where you have been, for back/forward (Alt+←/→, mouse side buttons).
+  const navRef = useRef<Nav | null>(null);
+  navRef.current = nav;
+  const [past, setPast] = useState<Nav[]>([]);
+  const [future, setFuture] = useState<Nav[]>([]);
+  // The function the inspector shows: the selected one, then the cursor's.
+  const [focus, setFocus] = useState<Target | null>(null);
+  const [rightTab, setRightTab] = useState<"inspect" | "symbols">("inspect");
   // path -> time of last live edit (drives pulses and line flashes)
   const [liveEdits, setLiveEdits] = useState<Map<string, number>>(new Map());
   const [revision, setRevision] = useState(0);
@@ -231,9 +250,49 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
   }, [status]);
 
   const navigate = useCallback((n: Nav, openCode = true) => {
+    const cur = navRef.current;
+    if (cur && openCode && (cur.path !== n.path || cur.symbol !== n.symbol || cur.line !== n.line)) {
+      setPast((p) => [...p.slice(-99), cur]);
+      setFuture([]);
+    }
     setNav(n);
     if (openCode) setView("code");
   }, []);
+  const back = past.length
+    ? () => {
+        const to = past[past.length - 1];
+        setPast((p) => p.slice(0, -1));
+        if (navRef.current) setFuture((f) => [navRef.current!, ...f]);
+        setNav(to);
+        setView("code");
+      }
+    : undefined;
+  const forward = future.length
+    ? () => {
+        const to = future[0];
+        setFuture((f) => f.slice(1));
+        if (navRef.current) setPast((p) => [...p, navRef.current!]);
+        setNav(to);
+        setView("code");
+      }
+    : undefined;
+  const historyRef = useRef({ back, forward });
+  historyRef.current = { back, forward };
+  useEffect(() => {
+    // Mouse side buttons (3: back, 4: forward).
+    const up = (e: MouseEvent) => {
+      if (e.button === 3) historyRef.current.back?.();
+      else if (e.button === 4) historyRef.current.forward?.();
+    };
+    window.addEventListener("mouseup", up);
+    return () => window.removeEventListener("mouseup", up);
+  }, []);
+  /** Open `n` beside the current file (replacing the second pane). */
+  const openSide = useCallback((n: Nav, role: "caller" | "callee" | "beside" = "beside") => {
+    const cur = navRef.current;
+    if (!cur) return navigate(n);
+    navigate({ path: cur.path, symbol: cur.symbol, line: cur.line, pair: { ...n, role } });
+  }, [navigate]);
 
   const file = graph?.files.find((f) => f.path === nav?.path) ?? null;
 
@@ -286,12 +345,15 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
                       onNavigate={navigate}
                       onClearSymbol={() => setNav(i === 0 ? { path: nav.path, line: nav.line, pair: nav.pair } : { ...nav, pair: { path: nav.pair!.path } })}
                       onClose={() => setNav(i === 0 ? nav.pair! : { ...nav, pair: undefined })}
-                      side={i === 0 ? "caller" : "callee"}
+                      side={paneSide(nav.pair!.role, i)}
+                      onFocus={setFocus}
+                      onBack={back}
+                      onForward={forward}
                     />
                   ))}
                 </div>
               ) : (
-                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} liveAgent={localEdits.get(nav.path)?.agent} head={info?.head} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} />
+                <CodeView client={client} nav={nav} file={file} graph={graph} revision={revision} liveAt={liveEdits.get(nav.path)} liveAgent={localEdits.get(nav.path)?.agent} head={info?.head} onNavigate={navigate} onClearSymbol={() => setNav({ path: nav.path })} onFocus={setFocus} onBack={back} onForward={forward} />
               )
             ) : (
               <div className="empty">Pick a file on the left or on the map.</div>
@@ -301,7 +363,26 @@ function Workspace({ session, onClose }: { session: Session; onClose: () => void
         </section>
         {showRight && (
           <aside className="pane pane-right">
-            <SymbolPanel file={file} report={nav ? statusByPath.get(nav.path) : undefined} selected={nav?.symbol} onSelect={(sym) => nav && navigate({ path: nav.path, symbol: sym })} />
+            {view === "code" && (
+              <div className="right-tabs">
+                <button className={rightTab === "inspect" ? "on" : ""} onClick={() => setRightTab("inspect")} title="Returns, callers, callees and references of the function at the cursor">
+                  Inspector
+                </button>
+                <button className={rightTab === "symbols" ? "on" : ""} onClick={() => setRightTab("symbols")} title="Every definition in this file">
+                  Symbols
+                </button>
+              </div>
+            )}
+            {view === "code" && rightTab === "inspect" ? (
+              <Inspector client={client} graph={graph} focus={focus} revision={revision} onNavigate={navigate} onSide={openSide} />
+            ) : (
+              <SymbolPanel
+                file={file}
+                report={nav ? statusByPath.get(nav.path) : undefined}
+                selected={focus && focus.path === nav?.path ? focus.symbol : nav?.symbol}
+                onSelect={(sym) => nav && navigate({ path: nav.path, symbol: sym })}
+              />
+            )}
           </aside>
         )}
       </div>

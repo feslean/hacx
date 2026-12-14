@@ -60,6 +60,8 @@ pub struct AppState {
     pub hub_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<hub::Edit>>>,
     /// A git history import in progress: (commits done, total).
     pub importing: std::sync::Mutex<Option<(usize, usize)>>,
+    /// Language servers kept running between questions (calls, definition, references).
+    pub lsp: hx_engine::lsp::Pool,
 }
 
 #[derive(Default)]
@@ -145,6 +147,7 @@ async fn main() -> Result<()> {
         org: Default::default(),
         hub_tx: Default::default(),
         importing: Default::default(),
+        lsp: hx_engine::lsp::Pool::new(&root),
     });
 
     let info_path = repo.local_dir().join("daemon.json");
@@ -162,6 +165,14 @@ async fn main() -> Result<()> {
         std::thread::Builder::new().name("hxd-git".into()).spawn(move || watch::git_sync(&st))?;
     }
     hub::start(state.clone());
+    {
+        // Stop language servers nobody asked anything for ten minutes.
+        let st = state.clone();
+        std::thread::Builder::new().name("hxd-lsp-reaper".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            st.lsp.reap(std::time::Duration::from_secs(600));
+        })?;
+    }
     println!("hxd: serving {} on http://127.0.0.1:{port}", root.display());
 
     let app = api::router(state.clone());
@@ -177,7 +188,11 @@ async fn main() -> Result<()> {
 
     {
         let st = state.clone();
-        let _ = tokio::task::spawn_blocking(move || hub::leave(&st)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            hub::leave(&st);
+            st.lsp.shutdown();
+        })
+        .await;
     }
     // Only remove the file if it is still ours.
     if let Ok(cur) = std::fs::read(&info_path).map(|b| serde_json::from_slice::<DaemonInfo>(&b))

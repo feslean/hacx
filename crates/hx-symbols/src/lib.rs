@@ -5,6 +5,7 @@
 //! grammars that ship none. Names are qualified by enclosing definitions and
 //! by language-specific containers (e.g. Rust `impl` blocks, C++ namespaces).
 
+mod exits;
 mod gdscript;
 mod lang;
 mod meta;
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser, QueryCursor, StreamingIterator};
 
+pub use exits::{Exit, ExitKind, Exits, exits};
 pub use lang::{Lang, language_for, language_for_path};
 pub use meta::Visibility;
 
