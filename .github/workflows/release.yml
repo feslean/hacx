@@ -97,13 +97,31 @@ jobs:
       # hxd and hx ship inside the installer, next to the Studio executable.
       - run: node scripts/sidecars.mjs ${{ matrix.target }}
         working-directory: studio
+      # Installed Studios update themselves from latest.json on the latest
+      # published release; the files it lists are signed with this key, and
+      # the public half is in tauri.conf.json.
+      - name: Check the update signing key
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::Set the TAURI_SIGNING_PRIVATE_KEY repository secret (the private half of the key in studio/src-tauri/tauri.conf.json's updater.pubkey)."
+            exit 1
+          fi
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: studio
           releaseId: ${{ needs.draft.outputs.id }}
           args: --target ${{ matrix.target }}
+          # latest.json: every platform's update, for the updater in Studio.
+          # Windows installs come from the setup .exe, so it updates with that.
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
 
   cli:
     name: CLI (${{ matrix.target }})

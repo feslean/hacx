@@ -22,14 +22,17 @@ use hx_symbols::Symbol;
 const MAX_FILE: usize = 4 << 20;
 /// Definitions longer than this are shown as signature + matching lines.
 const WHOLE_LINES: usize = 60;
-const CHARS_PER_TOKEN: usize = 4;
+// Code paths and identifiers are denser than prose. This is a byte limit,
+// not a tokenizer dependency or a guarantee for every model's vocabulary.
+const BYTES_PER_TOKEN: usize = 3;
+const COMPACT_TOKENS: usize = 1500;
 
 #[derive(Debug, Clone)]
 pub struct ExploreOpts {
     pub terms: Vec<String>,
     /// Repo-relative path prefixes; empty = everything.
     pub paths: Vec<String>,
-    /// Output size, in tokens (≈ 4 characters each).
+    /// Output size, in tokens (estimated at 3 bytes each).
     pub budget: usize,
 }
 
@@ -112,6 +115,17 @@ const RULE_WORDS: &[&str] = &["test", "translat", "i18n", "l10n", "lint", "forma
 
 /// Run the exploration; the result is text for the agent.
 pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
+    explore_with_detail(repo, opts, Detail::Auto)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Auto,
+    Compact,
+    Full,
+}
+
+pub fn explore_with_detail(repo: &Repo, opts: &ExploreOpts, detail: Detail) -> Result<String> {
     let terms: Vec<String> = opts.terms.iter().map(|t| t.trim().to_lowercase()).filter(|t| t.len() >= 2).collect();
     if terms.is_empty() {
         anyhow::bail!("give a few words about the task, e.g. hx explore login rate limit");
@@ -215,6 +229,15 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         let len = (s.end_line + 1 - s.start_line) as f64;
         score /= 1.0 + 0.8 * (len / 40.0).sqrt();
         let path = files[fi].path.as_str();
+        // A file stem plus an exact symbol is a stronger signal than a
+        // consumer which happens to mention many of the same fields.
+        let file_name = stem(path);
+        if !COMMON_STEMS.contains(&file_name)
+            && terms.iter().any(|t| file_name.eq_ignore_ascii_case(t))
+            && terms.iter().any(|t| !file_name.eq_ignore_ascii_case(t) && s.name.eq_ignore_ascii_case(t))
+        {
+            score *= 2.0;
+        }
         if path.split('/').any(|c| c.starts_with('.') || matches!(c, "qa" | "tools" | "scripts_dev" | "bench" | "benches" | "examples" | "vendor" | "third_party")) {
             score *= 0.4;
         }
@@ -262,22 +285,89 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         }
     }
 
-    let budget = opts.budget.max(500) * CHARS_PER_TOKEN;
+    // C++ direct initialization can be parsed as a nested prototype. Its
+    // qualified name inherits every match on the enclosing function.
+    // Keep such locals discoverable without letting them displace the body.
+    defs.sort_by_key(|d| {
+        let f = &files[d.file];
+        let sym = &f.syms[d.sym];
+        let named = terms.iter().any(|t| sym.name.eq_ignore_ascii_case(t) || sym.path.eq_ignore_ascii_case(t));
+        let nested = sym.path.contains("::") && f.syms.iter().any(|parent| {
+            matches!(parent.kind.as_str(), "function" | "method")
+                && parent.start_line < sym.start_line && parent.end_line >= sym.end_line
+        });
+        // Preserve the existing relevance score within tiers. An exact
+        // match on one generic word must not put a module declaration
+        // ahead of a body matching several independent terms.
+        if nested && !named {
+            2
+        } else if !nested && (sym.kind == "prototype" || (sym.kind == "module" && sym.start_line == sym.end_line)) {
+            1
+        } else {
+            0
+        }
+    });
+
+    let budget = opts.budget.saturating_mul(BYTES_PER_TOKEN);
+    // The short form is mostly paths, underscores and line numbers.
+    let compact_budget = budget.saturating_sub(opts.budget / 2);
     let mut out = String::new();
     let nfiles = defs.iter().map(|d| d.file).collect::<HashSet<_>>().len();
     out.push_str(&format!("explore {}: {} definitions in {} files match\n", terms.join(" "), defs.len(), nfiles));
     if defs.is_empty() && docs.is_empty() {
         out.push_str("nothing matches; try other words, or hx grep <regex>\n");
-        return Ok(out);
+        return Ok(bounded(out, budget));
     }
 
     // 0. Memory: what earlier agents learned about this code or these words.
     let relevant: Vec<(String, String)> =
         defs.iter().take(24).map(|d| (files[d.file].path.clone(), files[d.file].syms[d.sym].path.clone())).collect();
-    out.push_str(&crate::memory::recall(repo, &terms, &relevant));
     crate::memory::note_explore(repo, &terms);
+    // Avoid building the repository-wide graph and precedent when they
+    // cannot fit. Each location stands alone even for very large files.
+    if detail == Detail::Compact || (detail == Detail::Auto && opts.budget <= COMPACT_TOKENS) {
+        let budget = compact_budget;
+        let mut compact = format!("MAP {} definitions in {nfiles} files\n", defs.len());
+        let mut add = |line: String, cap: usize| {
+            if compact.len() + line.len() <= cap {
+                compact.push_str(&line);
+            }
+        };
+        for (i, d) in defs.iter().take(24).enumerate() {
+            let file = &files[d.file];
+            let sym = &file.syms[d.sym];
+            let line = format!("{}::{} {}-{}\n", file.path, sym.path, sym.start_line, sym.end_line);
+            add(line, if i < 3 { budget } else { budget / 2 });
+        }
+        for rule in rules(repo, &terms, 1) {
+            add(format!("RULE {rule}\n"), budget);
+        }
+        for (kind, group) in [("TEST", &tests), ("DOC", &docs)] {
+            for (path, lines) in group {
+                if let Some(i) = lines.iter().position(|l| {
+                    let lower = l.to_lowercase();
+                    terms.iter().any(|t| lower.contains(t))
+                }) {
+                    add(format!("{kind} {path}:{} {}\n", i + 1, clip(&lines[i], 90)), budget);
+                    break;
+                }
+            }
+        }
+        let memory = crate::memory::recall(repo, &terms, &relevant);
+        if let Some(fact) = memory.lines().find(|l| l.starts_with("- ")) {
+            add(format!("MEMORY {}\n", clip(fact, 200)), budget);
+        }
+        for d in defs.iter().take(3) {
+            let file = &files[d.file];
+            for &n in d.hits.iter().take(3) {
+                add(format!("{}:{n} {}\n", file.path, clip(&file.lines[n - 1], 120)), budget);
+            }
+        }
+        return Ok(bounded(compact, budget));
+    }
+    out.push_str(&crate::memory::recall(repo, &terms, &relevant));
 
-    // 1. Map, best files first, capped to a fifth of the budget.
+    // 1. Map, best files first, capped to an eighth of the budget.
     let mut by_file: BTreeMap<usize, (f64, Vec<&Def>)> = BTreeMap::new();
     for d in &defs {
         let e = by_file.entry(d.file).or_insert((0.0, Vec::new()));
@@ -299,8 +389,16 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
         let ds = &by_file[&fi].1;
         let names: Vec<String> =
             ds.iter().take(10).map(|d| { let s = &f.syms[d.sym]; format!("{} {}-{}", s.path, s.start_line, s.end_line) }).collect();
-        let more = if ds.len() > 10 { format!(", +{} more", ds.len() - 10) } else { String::new() };
-        let line = format!("{} ({} lines): {}{more}\n", f.path, f.lines.len(), names.join(", "));
+        let remaining = map_cap.saturating_sub(out.len() - map_start);
+        let mut shown = names.len();
+        let line = loop {
+            let more = if ds.len() > shown { format!(", +{} more", ds.len() - shown) } else { String::new() };
+            let line = format!("{} ({} lines): {}{more}\n", f.path, f.lines.len(), names[..shown].join(", "));
+            if line.len() <= remaining || shown <= 1 {
+                break line;
+            }
+            shown -= 1;
+        };
         if out.len() - map_start + line.len() > map_cap {
             out.push_str(&format!("… {} more file(s)\n", order.len() - n));
             break;
@@ -689,7 +787,19 @@ pub fn explore(repo: &Repo, opts: &ExploreOpts) -> Result<String> {
     out.push_str(&recipe);
 
     out.push_str("\nnext: ONE hx code call with every other definition you need (several FILE::NAME targets), then ONE hx edit with all the changes and new files (no Read or editor calls needed; see hx --help)\n");
-    Ok(reorder(&out))
+    Ok(bounded(reorder(&out, budget), budget))
+}
+
+fn bounded(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        const MORE: &str = "…\n";
+        let stop = limit.saturating_sub(MORE.len());
+        text.truncate(text[..text.floor_char_boundary(stop)].rfind('\n').map_or(0, |i| i + 1));
+        if limit >= MORE.len() {
+            text.push_str(MORE);
+        }
+    }
+    text
 }
 
 
@@ -787,15 +897,20 @@ fn test_asserts(lines: &[String], file: &str) -> Vec<String> {
 
 /// Most useful sections first, for agents that read only the top of the
 /// output: rules, the recipe, code, tests, docs, then the map.
-fn reorder(out: &str) -> String {
+fn reorder(out: &str, budget: usize) -> String {
     const ORDER: &[&str] = &["\nMEMORY", "\nRULES", "\nWHERE", "\nPRECEDENT", "\nWIRING", "\nCODE", "\nTESTS", "\nDOCS", "\nMAP", "\nnext:"];
     let mut starts: Vec<(usize, usize)> = ORDER.iter().enumerate().filter_map(|(k, h)| out.find(h).map(|i| (i, k))).collect();
     starts.sort_unstable();
     let Some(&(first, _)) = starts.first() else { return out.to_string() };
     let mut parts: Vec<(usize, &str)> =
         starts.iter().enumerate().map(|(n, &(i, k))| (k, &out[i..starts.get(n + 1).map_or(out.len(), |s| s.0)])).collect();
-    parts.sort_by_key(|p| p.0);
+    // Move the map ahead of history before clipping an overflowing report.
+    let overflow = out.len().saturating_add(90) > budget;
+    parts.sort_by_key(|p| (overflow && ORDER[p.0] != "\nMAP", p.0));
     let body: String = parts.iter().map(|p| p.1).collect();
+    if overflow {
+        return format!("{}{body}", &out[..first]);
+    }
     let lines = out.lines().count();
     format!("{}({lines} lines, sized to be read whole: don't cut it with head)\n{body}", &out[..first])
 }
@@ -827,6 +942,56 @@ mod wiring_tests {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn small_budget_keeps_ranked_locations_and_bounds_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        let code = (0..20).map(|i| format!("def parallax_weapon_with_long_symbol_{i}():\n    return {i}\n")).collect::<String>();
+        fs::write(dir.path().join("weapons.py"), code).unwrap();
+        fs::write(dir.path().join("README.md"), "parallax 射撃".repeat(200)).unwrap();
+        crate::memory::remember(&repo, &format!("parallax {}", "🛰".repeat(300)), &[], "tester").unwrap();
+        for tokens in [0, 1, 8, 128, 580, 1500, 1501, 7000] {
+            let opts = ExploreOpts { terms: vec!["parallax".into()], paths: vec![], budget: tokens };
+            let out = explore(&repo, &opts).unwrap();
+            assert!(out.len() <= tokens * BYTES_PER_TOKEN, "{tokens}: {out}");
+            if tokens > COMPACT_TOKENS {
+                assert!(out.contains("parallax_weapon_with_long_symbol"), "{out}");
+            }
+            if (128..=1500).contains(&tokens) {
+                assert!(out.matches("weapons.py::parallax").count() >= 3, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn named_file_and_symbol_beat_a_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        fs::write(dir.path().join("metrics.py"), "def sample():\n    return cpu, ram, gpu\n").unwrap();
+        fs::write(dir.path().join("report.py"), "def report():\n    return sample(cpu, ram, gpu, status)\n").unwrap();
+        let terms = ["metrics", "sample", "cpu", "ram", "gpu", "status"].map(String::from).to_vec();
+        let out = explore(&repo, &ExploreOpts { terms, paths: vec![], budget: 580 }).unwrap();
+        assert!(out.lines().nth(1).unwrap().starts_with("metrics.py::sample "), "{out}");
+    }
+
+    #[test]
+    fn explicit_detail_and_nested_cpp_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        fs::write(dir.path().join("weapon.cpp"), "void ServerPrecision() {\n  Params Query(Seed);\n  fire(Query);\n}\n").unwrap();
+        let mut opts = ExploreOpts { terms: vec!["serverprecision".into()], paths: vec![], budget: 4000 };
+        let compact = explore_with_detail(&repo, &opts, Detail::Compact).unwrap();
+        assert!(compact.starts_with("MAP "), "{compact}");
+        assert!(compact.lines().nth(1).unwrap().starts_with("weapon.cpp::ServerPrecision "), "{compact}");
+        opts.budget = 580;
+        let full = explore_with_detail(&repo, &opts, Detail::Full).unwrap();
+        assert!(full.starts_with("explore ") && full.contains("weapon.cpp"), "{full}");
+        assert!(full.len() <= 580 * BYTES_PER_TOKEN);
+        opts.terms.push("Query".into());
+        let named = explore(&repo, &opts).unwrap();
+        assert!(named.contains("Query"), "{named}");
+    }
 
     #[test]
     fn explore_maps_code_tests_and_docs() {

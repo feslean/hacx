@@ -16,6 +16,7 @@ import { EditorArea } from "./components/Editor";
 import { useEditor } from "./useEditor";
 import { renderPanel, type PanelCtx } from "./components/Panels";
 import StudioWindow from "./components/StudioWindow";
+import Updater from "./components/Updater";
 import { ALL_PANELS, apply, DOCKS, loadLayout, PANELS, saveLayout, spotOf, type DockId, type Layout, type Op, type PanelId, type Spot, type Win } from "./layout";
 import { channel, forgetPlace, openWindow, tabsKey, windowId, type PopMsg, type Side } from "./popout";
 
@@ -40,8 +41,12 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(() => sessionFromUrl());
   const [win] = useState(windowId);
   if (session && win) return <StudioWindow session={session} id={win} />;
-  if (!session) return <StartScreen onOpen={setSession} />;
-  return <Workspace key={`${session.port}:${session.token}`} session={session} onClose={() => setSession(null)} />;
+  return (
+    <>
+      {session ? <Workspace key={`${session.port}:${session.token}`} session={session} onClose={() => setSession(null)} /> : <StartScreen onOpen={setSession} />}
+      <Updater />
+    </>
+  );
 }
 
 function Workspace({ session, onClose }: { session: Session; onClose: () => void }) {

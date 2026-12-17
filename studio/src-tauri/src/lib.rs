@@ -7,6 +7,8 @@
 //!   running `hxd` for the repository (found via `.hacx/daemon.json` and a
 //!   ping) or starts one, and returns `{port, token, root}`.
 //! * `recent_repos()` — the last opened repositories.
+//! * `update_prepare()` / `update_undo()` — around installing an update (the
+//!   updater plugin downloads and installs it; see `Updater.tsx`).
 //!
 //! Daemons this shell started are shut down when the app exits; daemons that
 //! were already running (started by an agent or `hxd` by hand) are left alone.
@@ -204,12 +206,72 @@ fn stop_daemons(app: &AppHandle) {
     }
 }
 
+/// Tools bundled next to the Studio executable, which an update replaces.
+const SIDECARS: [&str; 2] = ["hx", "hxd"];
+const ASIDE: &str = ".old-";
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// Right before an update installs: stop our daemons, then move the bundled
+/// tools aside. Windows can't overwrite a running program (an agent may be
+/// running `hx mcp` from here) but can rename it, so the installer always
+/// finds the way clear.
+#[tauri::command]
+fn update_prepare(app: AppHandle) {
+    // Elsewhere files in use can be replaced, and the restart stops daemons.
+    if !cfg!(windows) {
+        return;
+    }
+    stop_daemons(&app);
+    let Some(dir) = exe_dir() else { return };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    for s in SIDECARS {
+        let name = format!("{s}{}", std::env::consts::EXE_SUFFIX);
+        let from = dir.join(&name);
+        if from.is_file() {
+            let _ = std::fs::rename(&from, dir.join(format!("{name}{ASIDE}{stamp}")));
+        }
+    }
+}
+
+/// After an update (next start) or a failed install: a tool that is back
+/// drops its old copy, once nothing runs it any more; a tool that is
+/// missing gets its old copy back.
+#[tauri::command]
+fn update_undo() {
+    let Some(dir) = exe_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for e in entries.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        for s in SIDECARS {
+            let name = format!("{s}{}", std::env::consts::EXE_SUFFIX);
+            if !file.starts_with(&format!("{name}{ASIDE}")) {
+                continue;
+            }
+            let current = dir.join(&name);
+            if current.exists() {
+                let _ = std::fs::remove_file(e.path()); // fails while still running: next time
+            } else {
+                let _ = std::fs::rename(e.path(), current);
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(Daemons::default())
-        .invoke_handler(tauri::generate_handler![open_repo, recent_repos])
+        .setup(|_| {
+            update_undo();
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![open_repo, recent_repos, update_prepare, update_undo])
         .build(tauri::generate_context!())
         .expect("building hacx Studio")
         .run(|app, event| match event {

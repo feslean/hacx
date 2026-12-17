@@ -108,7 +108,7 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "hx_explore",
             description: "Start every coding task here, in ONE call: the code that best matches the task (source and callers), the tests that cover it, docs, the project's rules for agents, memory from earlier agents and a precedent change that did the same kind of thing.",
-            props: json!({ "terms": { "type": "array", "items": { "type": "string" }, "description": "6-10 words from the task (names, concepts)" }, "paths": { "type": "array", "items": { "type": "string" }, "description": "Only look under these paths" }, "budget": int_("Output size in tokens (default 7000)") }),
+            props: json!({ "terms": { "type": "array", "items": { "type": "string" }, "description": "6-10 words from the task (names, concepts)" }, "paths": { "type": "array", "items": { "type": "string" }, "description": "Only look under these paths" }, "budget": int_("Approximate token budget (default 7000)"), "detail": {"type": "string", "enum": ["auto", "compact", "full"], "default": "auto", "description": "Auto uses compact through 1500 tokens. Compact skips graph and precedent. Full runs all analysis within the same output budget."} }),
             required: &["terms"],
             argv: |a| {
                 let mut v = vec!["explore".to_string()];
@@ -116,6 +116,7 @@ fn tools() -> Vec<Tool> {
                     opt(&mut v, "--in", p.as_str().map(str::to_string));
                 }
                 opt(&mut v, "--budget", s(a, "budget"));
+                opt(&mut v, "--detail", s(a, "detail"));
                 v.push("--".into());
                 match a.get("terms") {
                     Some(Value::Array(ts)) => v.extend(ts.iter().filter_map(|t| t.as_str().map(str::to_string))),

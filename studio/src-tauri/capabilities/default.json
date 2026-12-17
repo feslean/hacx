@@ -1,14 +1,19 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window and extra windows (panels and editors on other monitors): core APIs, the folder picker, and opening, naming and closing extra windows.",
-  "windows": ["main", "win-*"],
+  "description": "Main window and extra windows (panels and editors on other monitors): core APIs, the folder picker, and opening, naming and closing extra windows, and installing updates.",
+  "windows": [
+    "main",
+    "win-*"
+  ],
   "permissions": [
     "core:default",
     "dialog:allow-open",
     "core:webview:allow-create-webview-window",
     "core:window:allow-set-focus",
     "core:window:allow-destroy",
-    "core:window:allow-set-title"
+    "core:window:allow-set-title",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

@@ -19,6 +19,7 @@ hx-symbols.workspace = true
 hx-git.workspace = true
 hx-engine.workspace = true
 hx-remote.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [dev-dependencies]
 tempfile.workspace = true

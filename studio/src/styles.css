@@ -776,3 +776,15 @@ body.resizing-x iframe, body.resizing-y iframe, body.resizing-x canvas, body.res
 .code-tab-win:hover { color: var(--text); }
 /* With editors in several windows: the one links open in. */
 .pane-center.editor-in-use .code-tabs { box-shadow: inset 0 2px 0 var(--accent, #7c9cff); }
+
+/* Update notice (main window, bottom right) */
+.updater {
+  position: fixed; right: 16px; bottom: 16px; z-index: 1000; max-width: 460px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: 10px; font-size: 12.5px; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line-2); box-shadow: 0 8px 30px rgb(0 0 0 / 0.45);
+}
+.updater span { flex: 1 1 200px; }
+.updater .muted { color: var(--muted); }
+.updater button { font: inherit; padding: 4px 10px; border-radius: 6px; cursor: pointer; border: 1px solid var(--line-2); background: transparent; color: var(--text); }
+.updater button.primary { background: var(--accent, #7c9cff); border-color: transparent; color: #0b0b10; font-weight: 600; }

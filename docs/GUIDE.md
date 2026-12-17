@@ -231,6 +231,8 @@ Fewer, bigger calls are the point: each tool call re-reads the agent's whole con
 
 ### Project rules for agents
 
+Choose analysis depth separately from response size. For example, `hx explore --detail compact --budget 900 payment retry invoice queue handler tests` returns ranked locations and snippets without computing the global graph or precedent. Use `--detail full` for the wider analysis and increase `--budget` if sections are clipped. The default `auto` chooses compact through 1,500 tokens and full above that. The default budget is 7,000. Budgets estimate tokens from UTF-8 bytes, so exact counts vary by model. MCP `hx_explore` accepts the same `detail` and `budget` fields. Each request runs a fresh search.
+
 `hx explore` and `hx brief` include the project's rules (from `CLAUDE.md`, `AGENTS.md` and similar): how strings are registered for translation, how tests are written, what to run before committing. Write them once; every agent gets them in its first call.
 
 ---

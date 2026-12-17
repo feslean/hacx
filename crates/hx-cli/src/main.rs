@@ -9,6 +9,7 @@ mod human;
 mod mcp;
 mod online;
 mod ops;
+mod update;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -285,7 +286,10 @@ enum Cmd {
         /// Only look under these paths (repeatable).
         #[arg(long = "in", value_name = "PATH")]
         paths: Vec<String>,
-        /// Output size in tokens.
+        /// Analysis depth. Auto uses compact through 1500 tokens and full above.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "compact", "full"])]
+        detail: String,
+        /// Approximate token budget, independent of explicit analysis depth.
         #[arg(long, default_value_t = 7000)]
         budget: usize,
     },
@@ -793,8 +797,13 @@ fn main() {
 }
 
 fn real_main() {
+    if std::env::args().nth(1).as_deref() == Some(update::CHECK_ARG) {
+        update::check();
+        return;
+    }
     let cli = Cli::parse();
     let json = cli.json;
+    let mcp = matches!(cli.cmd, Cmd::Mcp { .. });
     if let Some(a) = &cli.agent {
         // SAFETY: single-threaded at this point.
         unsafe { std::env::set_var("HX_AGENT", a) };
@@ -815,6 +824,7 @@ fn real_main() {
         }
         std::process::exit(1);
     }
+    update::after_command(json, mcp);
 }
 
 /// Commands that manage git following themselves don't trigger it.
@@ -1111,11 +1121,17 @@ fn run(cli: Cli) -> Result<()> {
             emit(json, serde_json::to_value(&out)?, || hx_engine::nav::grep_text(&out));
         }
 
-        Cmd::Explore { terms, paths, budget } => {
+        Cmd::Explore { terms, paths, budget, detail } => {
+            use hx_engine::explore::{Detail, ExploreOpts, explore_with_detail};
+            let mode = match detail.as_str() {
+                "compact" => Detail::Compact,
+                "full" => Detail::Full,
+                _ => Detail::Auto,
+            };
             let repo = open()?;
             let paths = paths.iter().map(|p| hx_engine::repo_rel(&repo, p)).collect::<Result<Vec<_>>>()?;
             let terms = terms.iter().flat_map(|t| t.split([',', ' '])).filter(|t| !t.is_empty()).map(str::to_string).collect();
-            let out = hx_engine::explore::explore(&repo, &hx_engine::explore::ExploreOpts { terms, paths, budget })?;
+            let out = explore_with_detail(&repo, &ExploreOpts { terms, paths, budget }, mode)?;
             emit(json, json!({ "text": out }), || out.clone());
         }
 
