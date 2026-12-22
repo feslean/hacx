@@ -153,6 +153,8 @@ pub enum Target {
     Symbol { file: String, name: String },
     /// `file:LINE` — the innermost definition around a line.
     Line { file: String, line: usize },
+    /// One-based inclusive source lines, even inside a large definition.
+    Range { file: String, start: usize, end: usize },
     /// `Name` — that definition wherever it is.
     Name(String),
     /// `file` — the whole file when it is short, else its outline.
@@ -167,6 +169,15 @@ impl Target {
             && f.contains(['.', '/', '\\'])
         {
             return Ok(Target::Symbol { file: rel(f)?, name: n.to_string() });
+        }
+        if let Some((f, n)) = s.rsplit_once(':')
+            && let Some((a, b)) = n.split_once('-')
+            && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+        {
+            if start == 0 || start > end {
+                bail!("invalid line range {n}: expected 1 <= start <= end");
+            }
+            return Ok(Target::Range { file: rel(f)?, start, end });
         }
         if let Some((f, n)) = s.rsplit_once(':')
             && let Ok(line) = n.parse::<usize>()
@@ -216,6 +227,31 @@ pub fn code(repo: &Repo, target: &Target, max_lines: usize) -> Result<Vec<Code>>
         Ok((data, a.symbols))
     };
     match target {
+        Target::Range { file, start, end } => {
+            if *start == 0 || start > end {
+                bail!("invalid line range {start}-{end}");
+            }
+            let data = worktree::read_file(repo, file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+            let text = String::from_utf8_lossy(&data);
+            let mut lines = Vec::new();
+            let mut count = 0;
+            for line in text.lines().skip(start - 1).take(end - start + 1) {
+                if count < max_lines.max(1) {
+                    lines.push(line.to_owned());
+                }
+                count += 1;
+            }
+            if count == 0 {
+                bail!("{file}: line {start} is beyond the end of the file");
+            }
+            Ok(vec![Code {
+                file: file.clone(),
+                symbol: SymRef { kind: "range".into(), path: format!("{start}-{end}"), start_line: *start, end_line: start + count - 1 },
+                signature: String::new(),
+                cut: count - lines.len(),
+                lines,
+            }])
+        }
         Target::File(file) => {
             let data = worktree::read_file(repo, file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
             let text = String::from_utf8_lossy(&data);
@@ -350,7 +386,9 @@ pub fn code_text(cs: &[Code]) -> String {
             s.push_str(&format!("{} {l}\n", c.symbol.start_line + i));
         }
         if c.cut > 0 {
-            s.push_str(&format!("… {} more line(s) (--max-lines, or hx symbols {} to pick a smaller piece)\n", c.cut, c.file));
+            let next = c.symbol.start_line + c.lines.len();
+            let end = c.symbol.end_line.min(next.saturating_add(99));
+            s.push_str(&format!("… {} more line(s). Continue with {}:{next}-{end} or raise --max-lines\n", c.cut, c.file));
         }
     }
     s.trim_end().to_string()

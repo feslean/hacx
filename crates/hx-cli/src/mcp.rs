@@ -127,13 +127,14 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "hx_code",
-            description: "Source of definitions, all in ONE call: FILE::NAME, FILE:LINE, a bare NAME, or a FILE (whole if short, else its outline). A target that fails doesn't stop the others. Definitions already shown in this session and unchanged are named, not repeated (again: true prints them).",
-            props: json!({ "targets": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME, FILE:LINE or NAME" }, "max_lines": int_("Lines per definition (default 400)"), "again": bool_("Print definitions already shown") }),
+            description: "Source of definitions, all in ONE call: FILE::NAME, FILE:LINE, FILE:START-END (inclusive), a bare NAME, or a FILE (whole if short, else its outline). A target that fails doesn't stop the others. Definitions already shown in this session and unchanged are named, not repeated (again: true prints them).",
+            props: json!({ "targets": { "type": "array", "items": { "type": "string" }, "description": "FILE::NAME, FILE:LINE, FILE:START-END or NAME" }, "max_lines": int_("Lines per definition (default 400)"), "again": bool_("Print definitions already shown"), "stats": bool_("Append delivery counts, bytes and elapsed time") }),
             required: &["targets"],
             argv: |a| {
                 let mut v = vec!["code".to_string()];
                 opt(&mut v, "--max-lines", s(a, "max_lines"));
                 flag(&mut v, "--again", b(a, "again"));
+                flag(&mut v, "--stats", b(a, "stats"));
                 v.push("--".into());
                 match a.get("targets") {
                     Some(Value::Array(ts)) => v.extend(ts.iter().filter_map(|t| t.as_str().map(str::to_string))),

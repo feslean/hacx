@@ -329,7 +329,7 @@ enum Cmd {
         #[arg(long, value_name = "ID")]
         forget: Option<String>,
     },
-    /// Print one definition's source: FILE::NAME, FILE:LINE or NAME.
+    /// Print source for FILE::NAME, FILE:LINE, FILE:START-END (inclusive) or NAME.
     Code {
         #[arg(required = true)]
         targets: Vec<String>,
@@ -339,6 +339,9 @@ enum Cmd {
         /// Print definitions this session was already shown, unchanged.
         #[arg(long)]
         again: bool,
+        /// Report delivery counts, bytes and elapsed time on stderr.
+        #[arg(long)]
+        stats: bool,
     },
     /// A short project brief, the same for every agent on this repository
     /// state (layout, rules for agents, memory): for the cached part of a
@@ -1205,7 +1208,8 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Cmd::Code { targets, max_lines, again } => {
+        Cmd::Code { targets, max_lines, again, stats } => {
+            let started = std::time::Instant::now();
             let repo = open()?;
             let mut all = Vec::new();
             hx_engine::memory::note_read(&repo, &targets);
@@ -1223,31 +1227,59 @@ fn run(cli: Cli) -> Result<()> {
             // In one agent session, a definition already shown unchanged is
             // named, not printed again: it is still in the agent's context.
             let session = std::env::var("HX_SESSION").unwrap_or_default();
-            let keyed: Vec<(String, String)> = all.iter().map(|c| (format!("{}::{}", c.file, c.symbol.path), c.lines.join("\n"))).collect();
-            let seen = hx_engine::memory::seen_before(&repo, &session, &keyed);
-            let shown_again: Vec<String> = if again { Vec::new() } else { seen };
-            let mut fresh = all;
-            fresh.retain(|c| !shown_again.contains(&format!("{}::{}", c.file, c.symbol.path)));
-            emit(json, serde_json::to_value(&fresh)?, || {
-                // Whole definitions while they fit what a tool shows inline;
-                // the rest by name, to ask for in a second call.
-                let budget = 26_000;
+            let shown = hx_engine::memory::Shown::load(&repo, &session);
+            let mut shown_again = Vec::new();
+            let mut cached_bytes = 0usize;
+            let mut fresh = Vec::new();
+            let mut keys = Vec::new();
+            let mut unique = std::collections::HashSet::new();
+            for c in all {
+                let label = if c.symbol.kind == "range" {
+                    format!("{}:{}", c.file, c.symbol.path)
+                } else {
+                    format!("{}::{}", c.file, c.symbol.path)
+                };
+                // Include source location so overloads and ranges cannot mask one another.
+                let key = format!("{}:{}-{}:{}", label, c.symbol.start_line, c.symbol.end_line, c.symbol.kind);
+                if !unique.insert(key.clone()) {
+                    continue;
+                }
+                let body = c.lines.join("\n");
+                if !again && shown.contains(&key, &body) {
+                    cached_bytes += body.len();
+                    shown_again.push(label);
+                } else {
+                    keys.push((key, body));
+                    fresh.push(c);
+                }
+            }
+            let (complete, output_bytes);
+            if json {
+                let output = serde_json::to_string(&fresh)?;
+                complete = fresh.len();
+                output_bytes = output.len() + 1;
+                println!("{output}");
+                shown.record(keys);
+            } else {
                 let mut t = String::new();
                 let mut later = Vec::new();
+                let mut delivered = Vec::new();
                 if fresh.len() > 1 {
                     t.push_str(&format!("{} definitions\n", fresh.len()));
                 }
-                for c in &fresh {
+                for (c, key) in fresh.iter().zip(keys) {
                     let one = hx_engine::nav::code_text(std::slice::from_ref(c));
-                    if t.len() + one.len() > budget && !t.is_empty() {
-                        later.push(format!("{}::{} (L{}-{})", c.file, c.symbol.path, c.symbol.start_line, c.symbol.end_line));
+                    if t.len() + one.len() > 26_000 && !delivered.is_empty() {
+                        later.push(format!("{}:{}-{} ({})", c.file, c.symbol.start_line, c.symbol.end_line, c.symbol.path));
                     } else {
+                        let begin = t.len();
                         t.push_str(&one);
+                        delivered.push((begin, t.len(), c, key));
                         t.push('\n');
                     }
                 }
                 if !later.is_empty() {
-                    t.push_str(&format!("\n(not printed, to stay under the ~30 KB a tool shows inline; ask for them in one more hx code call: {})", later.join(", ")));
+                    t.push_str(&format!("\n(not printed, request separately: {})", later.join(", ")));
                 }
                 if !failed.is_empty() {
                     t.push_str(&format!("\n(could not show: {})", failed.join("; ")));
@@ -1255,8 +1287,34 @@ fn run(cli: Cli) -> Result<()> {
                 if !shown_again.is_empty() {
                     t.push_str(&format!("\n(already shown earlier in this session and unchanged since: {}; ask with again (--again) to print them)", shown_again.join(", ")));
                 }
-                t.trim_start().to_string()
-            });
+                let visible = visible_bytes(&t);
+                // A clipped definition is still retryable. Count complete numbered
+                // lines only, excluding its header and any previous definitions.
+                let clipped = delivered.iter().find(|(begin, end, c, _)|
+                    *begin <= visible && visible < *end && c.symbol.kind != "outline");
+                let output = if let Some((begin, _, c, _)) = clipped {
+                    let rows = t[*begin..visible].lines().count().saturating_sub(1);
+                    let next = c.symbol.start_line + rows;
+                    let end = c.symbol.end_line.min(next.saturating_add(99));
+                    if next <= end {
+                        format!("{}\n[… source left out. Continue with {}:{next}-{end}]", &t[..visible], c.file)
+                    } else {
+                        cap_output(t)
+                    }
+                } else {
+                    cap_output(t)
+                };
+                println!("{}", output.trim());
+                let complete_keys: Vec<_> = delivered.into_iter()
+                    .take_while(|(_, end, _, _)| *end <= visible).map(|(_, _, _, key)| key).collect();
+                complete = complete_keys.len();
+                output_bytes = output.trim().len() + 1;
+                shown.record(complete_keys);
+            }
+            if stats {
+                eprintln!("hx code: delivered={complete} deferred={} cached={} cached_source_bytes={cached_bytes} stdout_bytes={output_bytes} elapsed_ms={}",
+                    fresh.len() - complete, shown_again.len(), started.elapsed().as_millis());
+            }
         }
 
         Cmd::Brief { write } => {
@@ -1613,12 +1671,19 @@ fn emit(json: bool, value: serde_json::Value, text: impl FnOnce() -> String) {
 /// output is saved to a file the agent then reads back whole, in an extra
 /// call. So text output stops at a line before that (HX_MAX_OUTPUT bytes,
 /// default 28000; 0 = no limit) and says what was left out.
-fn cap_output(text: String) -> String {
+fn visible_bytes(text: &str) -> usize {
     let cap = std::env::var("HX_MAX_OUTPUT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(28_000);
     if cap == 0 || text.len() <= cap {
+        return text.len();
+    }
+    text.as_bytes()[..cap].iter().rposition(|&b| b == b'\n').unwrap_or(0)
+}
+
+fn cap_output(text: String) -> String {
+    let cut = visible_bytes(&text);
+    if cut == text.len() {
         return text;
     }
-    let cut = text.as_bytes()[..cap].iter().rposition(|&b| b == b'\n').unwrap_or(0);
     let left = text[cut..].lines().count();
     format!(
         "{}\n[… {left} more line(s), {} KB, left out: a tool shows only ~30 KB inline. Ask for less (a narrower target or path) instead of re-reading this]",

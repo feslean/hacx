@@ -128,7 +128,8 @@ These answer the questions agents (and people) ask, in one call each.
 | Command | Answer |
 |---|---|
 | `hx explore <6-10 words>` | For a task: the best-matching definitions with source and callers, the tests that cover them (with their asserts), docs, the project's rules for agents, memory from earlier agents, and a **precedent**: the past change that did the same kind of thing, trimmed to its relevant parts |
-| `hx code T1 T2 …` | Exact source of definitions. A target is `FILE::NAME` (`src/parse.rs::Parser::parse`), `FILE:LINE`, a bare `NAME`, or `FILE:` (the whole file if short, else its outline) |
+| `hx code T1 T2 …` | Exact source of definitions. A target is `FILE::NAME` (`src/parse.rs::Parser::parse`), `FILE:LINE`, `FILE:START-END` (inclusive, numbered from 1), a bare `NAME`, or `FILE:` (the whole file if short, else its outline) |
+| `hx code --stats T1 T2` | Reports delivered, deferred and cached targets, cached source bytes, stdout bytes and elapsed milliseconds on stderr. In MCP use `stats: true`. Counts describe this call only. Deferred or clipped definitions remain available on retry. |
 | `hx precedent FILE::NAME` | The past change that last extended that code: a recipe for doing it again |
 | `hx grep REGEX [path…]` | Matches grouped by the definition they are in (`-w`, `-i`, `-F`) |
 | `hx symbols FILE` | Outline: every definition with its line range (`-g TEXT` filters) |
